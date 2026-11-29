@@ -75,41 +75,10 @@ def test_copy_true_survives_list_materialization(small_safetensors):
         torch.testing.assert_close(tensor.cpu(), expected[name])
 
 
-def test_copy_false_warns_when_buffer_smaller_than_total(ring_buffer_safetensors):
-    """Issue #9: small ring buffer + copy=False should warn."""
-    path, _ = ring_buffer_safetensors
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        with safe_open(
-            path, framework="pt", device=0,
-            copy=False, buffer_size=8 * 1024 * 1024,
-        ) as f:
-            assert f.buffer_size < f.total_tensor_size
-            for _ in f.tensors():
-                pass
-    msgs = [str(x.message) for x in w if issubclass(x.category, UserWarning)]
-    assert any("copy=False" in m for m in msgs), msgs
-
-
-@pytest.mark.parametrize("copy", [False, True])
-def test_filtered_copy_warning_includes_alignment_padding(small_safetensors, copy):
-    """Tensor bytes fitting in the buffer must not suppress filtered warnings."""
-    path, expected = small_safetensors
-    selected = ["w[0]", "w2", "w4", "w6"]
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with safe_open(path, "pt", 0, tensor_filter=selected,
-                       tensor_name_match_mode="exact", copy=copy,
-                       chunk_size=4096, io_depth=1, buffer_size=65536) as f:
-            assert f.buffer_size >= f.total_tensor_size
-            loaded = {}
-            for name, tensor in f.tensors():
-                loaded[name] = tensor.cpu()
-    assert set(loaded) == set(selected)
-    for name, tensor in loaded.items():
-        torch.testing.assert_close(tensor, expected[name])
-    messages = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
-    assert any("copy=False" in message for message in messages) is (not copy)
+def test_copy_false_is_rejected_before_loading(small_safetensors):
+    path, _ = small_safetensors
+    with pytest.raises(ValueError, match="copy=True"):
+        safe_open(path, framework="pt", device=0, copy=False)
 
 
 def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):

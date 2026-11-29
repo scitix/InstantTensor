@@ -1,4 +1,4 @@
-#include <instant_tensor/loader.hpp>
+#include <instant_tensor/io/context.hpp>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -18,7 +18,7 @@ public:
     void init_buffer() override;
     void destroy_buffer() override;
     void abort() override;
-    IORequest post_read_chunk(const ChunkIOParams &p) override;
+    IOSubmitStatus start_read_chunk(chunk_id_t id) override { return this->submit_read(id); }
     void poll(std::vector<IOCompletion> &completed) override;
     IOSubmitStatus submit_read(chunk_id_t id);
 
@@ -177,7 +177,7 @@ void UringBackend::open_file(FileInfo &f) {
     // URING uses O_DIRECT; URING_BUFFERED uses the page cache and io-wq
     // workers for asynchronous buffered reads.
     int open_flags = O_RDONLY;
-    if (this->loader.backend == Backend::URING) {
+    if (this->context.backend == Backend::URING) {
         open_flags |= O_DIRECT;
     }
     f.fd = ::open(f.filename.c_str(), open_flags);
@@ -192,24 +192,24 @@ void UringBackend::open_file(FileInfo &f) {
 
     // Hint sequential access so the VFS read-ahead fills the page cache ahead
     // of our reads and reduces the time spent in the io-wq workers.
-    if (this->loader.backend == Backend::URING_BUFFERED) {
+    if (this->context.backend == Backend::URING_BUFFERED) {
         posix_fadvise(f.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     }
 }
 
 void UringBackend::open_files() {
-    int ret = io_uring_queue_init((unsigned)this->loader.io_depth, &this->uring_ring, 0);
+    int ret = io_uring_queue_init((unsigned)this->context.io_depth, &this->uring_ring, 0);
     if (ret < 0) {
         throw std::runtime_error(
             "io_uring_queue_init failed: " + std::string(strerror(-ret)));
     }
     this->uring_context_initialized = true;
-    for (auto &f : this->loader.file_info) {
+    for (auto &f : this->context.file_info) {
         this->open_file(f);
     }
     if(this->uring_register_file) {
         vector<int> fds;
-        for(const auto &f : this->loader.file_info) {
+        for(const auto &f : this->context.file_info) {
             fds.push_back(f.fd);
         }
         int ret = io_uring_register_files(&this->uring_ring, fds.data(), fds.size());
@@ -221,7 +221,7 @@ void UringBackend::open_files() {
 }
 
 void UringBackend::close_files() {
-    for (auto &f : this->loader.file_info) {
+    for (auto &f : this->context.file_info) {
         ::close(f.fd);
     }
     this->destroy_context();
@@ -260,8 +260,8 @@ void UringBackend::abort() {
 
 void UringBackend::init_buffer() {
     if(this->uring_register_buffer) {
-        void *ptr = this->loader.host_buffer_entry.ptr;
-        size_t size = this->loader.host_buffer_entry.size;
+        void *ptr = this->context.host_buffer_entry.ptr;
+        size_t size = this->context.host_buffer_entry.size;
         vector<struct iovec> iovs;
         while(size > 0) {
             size_t iov_size = std::min(size, (size_t)IO_URING_REGISTER_BUFFER_SIZE);
@@ -287,29 +287,29 @@ void UringBackend::destroy_buffer() {
 // ─── chunk read ──────────────────────────────────────────────────────────────
 
 IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
-    Chunk &chunk = this->loader.chunks[id];
+    Chunk &chunk = this->context.chunks[id];
     const ChunkIOState &state = chunk.io_state;
     if (state.bytes_completed >= state.rank_size) {
         return IOSubmitStatus::Completed;
     }
-    size_t read_offset = ROUND_DOWN(state.bytes_completed, this->loader.rank_alignment);
+    size_t read_offset = ROUND_DOWN(state.bytes_completed, this->context.rank_alignment);
     size_t remaining_size = state.rank_size - read_offset;
-    size_t rank_size_aligned = ROUND_UP(remaining_size, this->loader.rank_alignment);
+    size_t rank_size_aligned = ROUND_UP(remaining_size, this->context.rank_alignment);
     bool unaligned_last_page = remaining_size != rank_size_aligned;
-    void *buf = (char*)this->loader.host_buffer + state.window_offset + read_offset;
+    void *buf = (char*)this->context.host_buffer + state.window_offset + read_offset;
     struct io_uring_sqe *sqe = io_uring_get_sqe(&this->uring_ring);
     if (!sqe) {
         throw std::runtime_error("io_uring SQ full");
     }
     int file_handle = this->uring_register_file
         ? static_cast<int>(chunk.file_index)
-        : this->loader.file_info[chunk.file_index].fd;
+        : this->context.file_info[chunk.file_index].fd;
     int buffer_index = -1;
     if (this->uring_register_buffer) {
-        size_t left = ((char*)buf - (char*)this->loader.host_buffer_entry.ptr) /
+        size_t left = ((char*)buf - (char*)this->context.host_buffer_entry.ptr) /
             IO_URING_REGISTER_BUFFER_SIZE;
         size_t right = ((char*)buf + rank_size_aligned - 1 -
-            (char*)this->loader.host_buffer_entry.ptr) / IO_URING_REGISTER_BUFFER_SIZE;
+            (char*)this->context.host_buffer_entry.ptr) / IO_URING_REGISTER_BUFFER_SIZE;
         if (left == right) {
             buffer_index = static_cast<int>(left);
         }
@@ -326,7 +326,7 @@ IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
     if (this->uring_register_file) {
         sqe->flags |= IOSQE_FIXED_FILE;
     }
-    if (this->loader.backend == Backend::URING_BUFFERED || unaligned_last_page) {
+    if (this->context.backend == Backend::URING_BUFFERED || unaligned_last_page) {
         sqe->flags |= IOSQE_ASYNC;
     }
     io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(id));
@@ -349,7 +349,7 @@ IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
 void UringBackend::poll(std::vector<IOCompletion> &completed) {
     struct io_uring_cqe *cqes[MAX_IO_DEPTH];
     unsigned count = io_uring_peek_batch_cqe(
-        &this->uring_ring, cqes, static_cast<unsigned>(this->loader.io_depth));
+        &this->uring_ring, cqes, static_cast<unsigned>(this->context.io_depth));
     if (count == 0) {
         // Batch peek hides CQ flush errors; preserve the single-peek error path.
         int ret = io_uring_peek_cqe(&this->uring_ring, &cqes[0]);
@@ -368,19 +368,8 @@ void UringBackend::poll(std::vector<IOCompletion> &completed) {
     this->uring_reads_pending -= count;
 }
 
-IORequest UringBackend::post_read_chunk(const ChunkIOParams &p) {
-    chunk_id_t id = p.chunk_id;
-    ChunkIOState &state = this->loader.chunks[id].io_state;
-    int request_id = this->loader.next_loader_task_id();
-    state.io_request_id = request_id;
-    state.bytes_completed = 0;
-    this->loader.io_thread->submit(request_id,
-        [this, id]() { return this->submit_read(id); });
-    return IORequest{this->loader.io_thread.get(), request_id, false};
-}
-
-std::unique_ptr<IOBackend> make_uring_backend(Loader &loader) {
-    return std::make_unique<UringBackend>(loader);
+std::unique_ptr<IOBackend> make_uring_backend(IOContext &context) {
+    return std::make_unique<UringBackend>(context);
 }
 
 } // namespace instanttensor

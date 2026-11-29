@@ -3,7 +3,7 @@ import random
 import unittest
 from unittest import mock
 
-from instanttensor import safe_open
+from instanttensor import Backend, safe_open
 import instanttensor._internal.loader as impl
 
 
@@ -140,8 +140,12 @@ class TensorFilterTest(unittest.TestCase):
         ]
         for kwargs, selected in cases:
             with self.subTest(kwargs=kwargs), \
-                 mock.patch.object(safe_open, "_determine_io_params"), \
-                 mock.patch.object(safe_open, "_finalize_buffer_size"), \
+                 mock.patch.object(safe_open, "_determine_io_params", side_effect=lambda config: None), \
+                 mock.patch.object(safe_open, "backend", Backend.URING, create=True), \
+                 mock.patch.object(safe_open, "chunk_size", 4096, create=True), \
+                 mock.patch.object(safe_open, "io_depth", 1, create=True), \
+                 mock.patch.object(safe_open, "host_memory_budget", 1 << 30, create=True), \
+                 mock.patch.object(safe_open, "device_memory_budget", 1 << 30, create=True), \
                  mock.patch.object(safe_open, "_read_metadata", return_value=[(None, metadata, 64)]):
                 loader = safe_open("mock.safetensors", "pt", "cuda:0", load_now=False, **kwargs)
                 self.assertEqual(loader.keys(), selected)

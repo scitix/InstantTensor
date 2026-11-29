@@ -122,7 +122,7 @@ def exercise_gpu(backend, ranks):
                                        tensor_name_match_mode=mode,
                                        backend=Backend[backend], chunk_size=4096, io_depth=8,
                                        concurrency=2 if backend == "MMAP" else 0,
-                                       buffer_size=65536, copy=False) as loader:
+                                       device_buffer_size=131072, copy=True) as loader:
                             assert set(loader.keys()) == set(selected)
                             assert loader.total_tensor_size == sum(t.numel() * t.element_size() for t in selected.values())
                             loaded = []

@@ -29,6 +29,8 @@ inline ncclResult_t (*ncclAllGather_fn)(const void* sendbuff, void* recvbuff, si
     ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream) = nullptr;
 inline ncclResult_t (*ncclCommUserRank_fn)(const ncclComm_t comm, int* rank) = nullptr;
 inline ncclResult_t (*ncclCommCount_fn)(const ncclComm_t comm, int* count) = nullptr;
+inline ncclResult_t (*ncclSend_fn)(const void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) = nullptr;
+inline ncclResult_t (*ncclRecv_fn)(void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) = nullptr;
 inline const char* (*ncclGetErrorString_fn)(ncclResult_t result) = nullptr;
 
 template <typename T>
@@ -64,6 +66,8 @@ inline bool init() {
     ncclAllGather_fn = resolve_nccl<decltype(ncclAllGather_fn)>("ncclAllGather");
     ncclCommUserRank_fn = resolve_nccl<decltype(ncclCommUserRank_fn)>("ncclCommUserRank");
     ncclCommCount_fn = resolve_nccl<decltype(ncclCommCount_fn)>("ncclCommCount");
+    ncclSend_fn = resolve_nccl<decltype(ncclSend_fn)>("ncclSend");
+    ncclRecv_fn = resolve_nccl<decltype(ncclRecv_fn)>("ncclRecv");
     ncclGetErrorString_fn = resolve_nccl<decltype(ncclGetErrorString_fn)>("ncclGetErrorString");
 
     return true;

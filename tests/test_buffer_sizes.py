@@ -1,0 +1,99 @@
+import pytest
+from instanttensor._internal.buffers import resolve_buffer_sizes
+
+
+def resolve(sizes, **kwargs):
+    options = dict(page_size=4096, chunk_size=4096, io_depth=2,
+                   staging_budget=1 << 30, device_budget=1 << 30,
+                   staging_size=None, device_size=None)
+    options.update(kwargs)
+    return resolve_buffer_sizes([(0, 4096, n) for n in sizes], [[0]] * len(sizes), **options)
+
+
+def test_default_uses_byte_weighted_quantile():
+    # 18 tensors of 2 pages are 83.7% of bytes; Q is 3 pages, not 2.
+    result = resolve([8192]*18 + [12288,16384])
+    assert result.staging == 24576
+    assert result.maximum_tensor == 16384
+    assert result.device == 32768 + (512 << 20)
+
+
+def test_staging_capped_by_budget_without_changing_io_depth():
+    assert resolve([16384], staging_budget=20000).staging == 16384
+    with pytest.raises(ValueError, match='staging_buffer_size'):
+        resolve([16384], staging_budget=16383)
+
+
+def test_padding_and_dtype_alignment_are_part_of_minimum():
+    with pytest.raises(ValueError, match='staging_buffer_size'):
+        resolve_buffer_sizes([(0,4095,4097)], [[0]], page_size=4096, chunk_size=4096,
+            io_depth=1, staging_budget=1<<20, device_budget=1<<20,
+            staging_size=4096, device_size=None)
+    assert resolve([17], device_size=64).maximum_tensor == 32
+    with pytest.raises(ValueError, match='b0 and b1'):
+        resolve([17], device_size=63)
+
+
+def test_explicit_sizes_are_preserved():
+    result=resolve([16], staging_size=8192, device_size=101)
+    assert (result.staging,result.device)==(8192,101)
+    with pytest.raises(ValueError, match='resource budget'):
+        resolve([16], device_size=(1<<30)+1)
+
+
+def test_empty_union_and_zero_tensors():
+    for sizes in ([],[0,0]):
+        result=resolve(sizes)
+        assert result.staging==result.device==result.maximum_tensor==0
+
+
+def test_union_does_not_count_filtered_or_duplicate_requests():
+    options=dict(page_size=4096,chunk_size=4096,io_depth=1,staging_budget=1<<30,
+                 device_budget=1<<30,staging_size=None,device_size=None)
+    a=resolve_buffer_sizes([(0,4096,4096),(0,8192,1<<29)],[[0,1],[]],**options)
+    b=resolve([4096],io_depth=1)
+    assert a==b
+
+
+def test_unaligned_explicit_pool_capacity_is_preserved():
+    result = resolve([16], staging_size=8193, device_size=97)
+    assert (result.staging, result.device) == (8193, 97)
+
+
+def prepared_loader(monkeypatch, **kwargs):
+    from instanttensor._internal import loader as impl
+    from instanttensor._internal.resources import ResourceBudget
+    monkeypatch.setattr(impl, 'file_in_memory', lambda _: False)
+    monkeypatch.setattr(impl, 'negotiate_resources', lambda *a, **k: ResourceBudget(8, 1<<30, 1<<30))
+    monkeypatch.setattr(impl, 'read_safetensors_metadata', lambda _: (None,
+        {'w': {'dtype': 'I8', 'shape': [16], 'data_offsets': [0,16]}}, 128))
+    return impl.safe_open('unused', 'pt', 'cuda:0', backend=impl.Backend.MMAP,
+                          load_now=False, **kwargs)
+
+
+def test_legacy_buffer_alias_and_precedence(monkeypatch):
+    monkeypatch.setenv('INSTANTTENSOR_DEVICE_BUFFER_SIZE', '128')
+    monkeypatch.setenv('INSTANTTENSOR_BUFFER_SIZE', '64')
+    loader = prepared_loader(monkeypatch, device_buffer_size=96)
+    assert loader.device_buffer_size == 96
+    with pytest.warns(DeprecationWarning):
+        loader = prepared_loader(monkeypatch, buffer_size=80)
+    assert loader.device_buffer_size == 80
+    assert prepared_loader(monkeypatch).device_buffer_size == 128
+    monkeypatch.delenv('INSTANTTENSOR_DEVICE_BUFFER_SIZE')
+    with pytest.warns(DeprecationWarning):
+        assert prepared_loader(monkeypatch).device_buffer_size == 64
+    with pytest.raises(ValueError, match='not both'):
+        prepared_loader(monkeypatch, buffer_size=64, device_buffer_size=96)
+
+
+def test_device_staging_uses_half_budget(monkeypatch):
+    from instanttensor._internal import loader as impl
+    monkeypatch.setattr(impl, 'select_distributed_backend', lambda *a: impl.Backend.CUFILE)
+    loader = prepared_loader(monkeypatch)
+    assert loader.device_buffer_size <= 1 << 29
+    assert loader.staging_buffer_size <= 1 << 29
+    with pytest.raises(ValueError, match='resource budget'):
+        prepared_loader(monkeypatch, staging_buffer_size=(1<<29)+1)
+    with pytest.raises(ValueError, match='resource budget'):
+        prepared_loader(monkeypatch, device_buffer_size=(1<<29)+1)

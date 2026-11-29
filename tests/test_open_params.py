@@ -21,6 +21,12 @@ def make_loader(process_group, device):
     loader.device_idx = device.index
     loader.filename = ['unused.safetensors']
     loader.loader_handle = None
+    loader.staging_buffer_size = 1 << 26
+    loader.device_buffer_size = 1 << 26
+    loader.maximum_tensor_size = 0
+    loader.tensor_ranges = []
+    loader.tensor_demand = []
+    loader.transport = None
     loader.buffer_size = 1 << 26
     loader.chunk_size = 1 << 23
     loader.concurrency = 0
@@ -35,7 +41,7 @@ class OpenParamsTest(unittest.TestCase):
     def test_local_open_skips_collective(self):
         loader = make_loader(None, torch.device('cpu'))
         with mock.patch.object(dist, 'all_gather_into_tensor') as gather, \
-             mock.patch.object(impl._C, 'open', return_value=123) as native_open:
+             mock.patch.object(impl._C, 'Loader', return_value=123) as native_open:
             loader._check_open_params()
             loader._open()
         gather.assert_not_called()
@@ -48,9 +54,8 @@ class OpenParamsTest(unittest.TestCase):
             with self.subTest(load_now=load_now), \
                  mock.patch.object(impl.safe_open, '_determine_io_params'), \
                  mock.patch.object(impl.safe_open, '_read_metadata', return_value=[(None, metadata, 128)]), \
-                 mock.patch.object(impl.safe_open, '_finalize_buffer_size'), \
                  mock.patch.object(impl.safe_open, '_check_open_params', side_effect=ValueError('mismatch')) as check, \
-                 mock.patch.object(impl._C, 'open') as native_open:
+                 mock.patch.object(impl._C, 'Loader') as native_open:
                 with self.assertRaisesRegex(ValueError, 'mismatch'):
                     impl.safe_open('unused.safetensors', 'pt', 'cuda:0', load_now=load_now)
                 check.assert_called_once()
@@ -81,6 +86,7 @@ def exercise_distributed(backend):
     dist.init_process_group(backend, timeout=timedelta(seconds=20))
     try:
         loader = make_loader(dist.group.WORLD, device)
+        loader.tensor_keep = [rank == 0, rank != 0]
         loader._check_open_params()
         loader.tensor_offsets, loader.tensor_keep = [], []
         loader._check_open_params()
@@ -91,7 +97,7 @@ def exercise_distributed(backend):
             # Only the upper 32 bits differ, so truncating offsets would miss this.
             ('tensor_offsets', [(0, 128), (0, 128), (1, 128), (1, 256)]),
             ('tensor_offsets', [(0, 128)]),
-            ('tensor_keep', [False, True]), ('tensor_keep', [True]),
+            ('staging_buffer_size', 1 << 27),
             ('page_size', os.sysconf('SC_PAGE_SIZE') * 2),
         ]
         for field, value in changes:
@@ -103,7 +109,7 @@ def exercise_distributed(backend):
                 else:
                     setattr(loader, field, value)
             with mock.patch.object(impl.os, 'sysconf', return_value=page_size), \
-                 mock.patch.object(impl._C, 'open') as native_open:
+                 mock.patch.object(impl._C, 'Loader') as native_open:
                 try:
                     loader._check_open_params()
                 except ValueError as error:

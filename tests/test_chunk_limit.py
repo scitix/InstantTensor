@@ -15,7 +15,6 @@ class ChunkLimitTest(unittest.TestCase):
         loader.device = torch.device("cuda:0")
 
         config = impl.resolve_open_config(
-            buffer_size=None,
             chunk_size=impl.MAX_CHUNK_SIZE + 1,
             concurrency=1,
             io_depth=1,

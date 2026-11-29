@@ -44,7 +44,7 @@ class AsyncErrorPropagationTest(unittest.TestCase):
                 os.unlink(path)
                 os.mkdir(path)
 
-                with self.assertRaisesRegex(RuntimeError, "read error|Failed to submit aio"):
+                with self.assertRaisesRegex(RuntimeError, "read error|Failed to submit aio|Tensor extends beyond end of file"):
                     with loader as opened:
                         next(opened.tensors())
 

@@ -1,4 +1,4 @@
-#include <instant_tensor/loader.hpp>
+#include <instant_tensor/io/context.hpp>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -18,7 +18,7 @@ public:
     void init_threads() override;
     void destroy_threads() override;
     void abort() override;
-    IORequest post_read_chunk(const ChunkIOParams &p) override;
+    IOSubmitStatus start_read_chunk(chunk_id_t id) override { return this->schedule_read(id); }
     void poll(std::vector<IOCompletion> &completed) override;
     IOSubmitStatus submit_read(chunk_id_t id);
     IOSubmitStatus schedule_read(chunk_id_t id);
@@ -63,7 +63,7 @@ void AIOBackend::abort() {
 
 void AIOBackend::open_file(FileInfo &f) {
     int open_flags = O_RDONLY;
-    if (this->loader.backend == Backend::AIO) {// != AIO_BUFFERED
+    if (this->context.backend == Backend::AIO) {// != AIO_BUFFERED
         open_flags |= O_DIRECT;
     }
     f.fd = ::open(f.filename.c_str(), open_flags);
@@ -74,30 +74,30 @@ void AIOBackend::open_file(FileInfo &f) {
     if (fstat(f.fd, &st) < 0) { throw std::runtime_error("Failed to fstat file: " + f.filename); }
     f.size = st.st_size;
 
-    if (this->loader.backend == Backend::AIO_BUFFERED) {
+    if (this->context.backend == Backend::AIO_BUFFERED) {
         posix_fadvise(f.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     }
 }
 
 void AIOBackend::open_files() {
-    int ret = io_setup(this->loader.io_depth, &this->aio_ctx);
+    int ret = io_setup(this->context.io_depth, &this->aio_ctx);
     if(ret < 0){
         print_and_throw(std::runtime_error("Failed to setup aio: " + std::string(strerror(-ret))));
     }
     this->aio_context_initialized = true;
-    this->aio_iocbs.resize(this->loader.io_depth);
-    this->aio_iocb_ptrs.resize(this->loader.io_depth);
-    for(size_t i = 0; i < this->loader.io_depth; i++) {
+    this->aio_iocbs.resize(this->context.io_depth);
+    this->aio_iocb_ptrs.resize(this->context.io_depth);
+    for(size_t i = 0; i < this->context.io_depth; i++) {
         this->aio_iocb_ptrs[i] = &this->aio_iocbs[i];
     }
-    this->aio_events.resize(this->loader.io_depth);
-    for (auto &f : this->loader.file_info) {
+    this->aio_events.resize(this->context.io_depth);
+    for (auto &f : this->context.file_info) {
         this->open_file(f);
     }
 }
 
 void AIOBackend::close_files() {
-    for (auto &f : this->loader.file_info) {
+    for (auto &f : this->context.file_info) {
         ::close(f.fd);
     }
     this->destroy_context();
@@ -113,15 +113,15 @@ void AIOBackend::destroy_context() {
 }
 
 IOSubmitStatus AIOBackend::submit_read(chunk_id_t id) {
-    Chunk &chunk = this->loader.chunks[id];
+    Chunk &chunk = this->context.chunks[id];
     const ChunkIOState &state = chunk.io_state;
-    size_t read_offset = ROUND_DOWN(state.bytes_completed, this->loader.rank_alignment);
+    size_t read_offset = ROUND_DOWN(state.bytes_completed, this->context.rank_alignment);
     size_t remaining_size = state.rank_size - read_offset;
-    size_t window_idx = id % this->loader.io_depth;
+    size_t window_idx = id % this->context.io_depth;
     struct iocb *iocb = this->aio_iocb_ptrs[window_idx];
-    io_prep_pread(iocb, this->loader.file_info[chunk.file_index].fd,
-        (char*)this->loader.host_buffer + state.window_offset + read_offset,
-        ROUND_UP(remaining_size, this->loader.rank_alignment),
+    io_prep_pread(iocb, this->context.file_info[chunk.file_index].fd,
+        (char*)this->context.host_buffer + state.window_offset + read_offset,
+        ROUND_UP(remaining_size, this->context.rank_alignment),
         state.rank_file_offset + read_offset);
     iocb->data = reinterpret_cast<void*>(static_cast<uintptr_t>(id));
     int ret = io_submit(this->aio_ctx, 1, this->aio_iocb_ptrs.data() + window_idx);
@@ -135,11 +135,11 @@ IOSubmitStatus AIOBackend::submit_read(chunk_id_t id) {
 }
 
 IOSubmitStatus AIOBackend::schedule_read(chunk_id_t id) {
-    Chunk &chunk = this->loader.chunks[id];
+    Chunk &chunk = this->context.chunks[id];
     ChunkIOState &state = chunk.io_state;
     if (state.bytes_completed >= state.rank_size) {
         return IOSubmitStatus::Completed;
-    } else if (state.rank_size % this->loader.rank_alignment != 0) {
+    } else if (state.rank_size % this->context.rank_alignment != 0) {
         int worker_request_id = this->next_io_worker_task_id();
         this->last_page_reader_thread->submit(worker_request_id,
             [this, id]() { return this->submit_read(id); });
@@ -155,7 +155,7 @@ void AIOBackend::poll(std::vector<IOCompletion> &completed) {
     while (this->last_page_reader_thread->try_reap_any(result)) {
         chunk_id_t id = this->aio_last_page_submissions.at(result.request_id);
         this->aio_last_page_submissions.erase(result.request_id);
-        ChunkIOState &state = this->loader.chunks[id].io_state;
+        ChunkIOState &state = this->context.chunks[id].io_state;
         if (result.value.type() == typeid(std::exception_ptr)) {
             completed.push_back({state.io_request_id,
                 std::any_cast<std::exception_ptr>(result.value)});
@@ -164,7 +164,7 @@ void AIOBackend::poll(std::vector<IOCompletion> &completed) {
         }
     }
     timespec timeout{0, 0};
-    int got = io_getevents(this->aio_ctx, 0, this->loader.io_depth, this->aio_events.data(), &timeout);
+    int got = io_getevents(this->aio_ctx, 0, this->context.io_depth, this->aio_events.data(), &timeout);
     if (got == -EAGAIN || got == -EINTR) return;
     if (got < 0) {
         throw std::runtime_error("Failed to get aio events: " + std::string(strerror(-got)));
@@ -191,19 +191,8 @@ void AIOBackend::drain_submissions() {
     }
 }
 
-IORequest AIOBackend::post_read_chunk(const ChunkIOParams &p) {
-    chunk_id_t id = p.chunk_id;
-    ChunkIOState &state = this->loader.chunks[id].io_state;
-    int request_id = this->loader.next_loader_task_id();
-    state.io_request_id = request_id;
-    state.bytes_completed = 0;
-    this->loader.io_thread->submit(request_id,
-        [this, id]() { return this->schedule_read(id); });
-    return IORequest{this->loader.io_thread.get(), request_id, false};
-}
-
-std::unique_ptr<IOBackend> make_aio_backend(Loader &loader) {
-    return std::make_unique<AIOBackend>(loader);
+std::unique_ptr<IOBackend> make_aio_backend(IOContext &context) {
+    return std::make_unique<AIOBackend>(context);
 }
 
 } // namespace instanttensor

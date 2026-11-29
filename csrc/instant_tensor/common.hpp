@@ -52,11 +52,6 @@ T ROUND_DOWN(T x, T y) {
     return x / y * y;
 }
 
-inline size_t required_buffer_size_for_io(
-    size_t chunk_size, size_t io_depth, size_t world_size) {
-    return ROUND_UP(chunk_size, PAGE_SIZE) * io_depth * world_size;
-}
-
 inline std::optional<string> get_env(const string& name) {
     if (const char* val = std::getenv(name.c_str())) {
         return string(val);

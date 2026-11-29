@@ -4,7 +4,7 @@
 #include <cstring>
 #include <thread>
 
-#include "../../csrc/instant_tensor/loader.cpp"
+#include <instant_tensor/io/context.hpp>
 #include "../../csrc/instant_tensor/io/backend.cpp"
 #include "../../csrc/instant_tensor/io/cufile.cpp"
 
@@ -47,13 +47,10 @@ ssize_t mock_read(CUfileHandle_t handle, void *buffer, size_t size,
 void check(vector<ssize_t> results, const string &expected_error = "", bool empty = false) {
     ReadCase test{std::move(results)};
     test.caller = std::this_thread::get_id();
-    Loader loader(nullptr, nullptr);
+    IOContext loader;
     loader.io_backend = make_cufile_backend(loader);
     auto& backend = static_cast<CuFileBackend&>(*loader.io_backend);
     backend.worker_threads = std::make_unique<ThreadPoolTaskExecutor>(1);
-    loader.io_thread = std::make_unique<IOExecutor>(
-        [&](auto& output) { loader.io_backend->poll(output); },
-        [&]() { loader.io_backend->abort(); });
     char buffer[64] = {};
     loader.device_buffer = buffer;
     loader.chunks.resize(1);
@@ -65,22 +62,23 @@ void check(vector<ssize_t> results, const string &expected_error = "", bool empt
     FileInfo file{};
     chunk.file_index = 1;
     backend.file_handles = {nullptr, &test};
-    ChunkIOParams params{0, chunk, file,
-                         0, buffer + 16, buffer, nullptr};
-    auto request = loader.io_backend->post_read_chunk(params);
-    assert(request.loaded_to_device);
+    loader.chunks[0] = chunk;
+    loader.chunks[0].io_state.io_request_id = 0;
+    auto status = backend.start_read_chunk(0);
     string error;
-    try {
-        request.executor->reap(request.wait_handle);
-    } catch (const std::runtime_error &exception) {
-        error = exception.what();
+    if (status == IOSubmitStatus::Submitted) {
+        std::vector<IOCompletion> completed;
+        while (completed.empty()) backend.poll(completed);
+        if (completed[0].error) {
+            try { std::rethrow_exception(completed[0].error); }
+            catch (const std::runtime_error &e) { error = e.what(); }
+        }
     }
     if (expected_error.empty()) {
         assert(error.empty());
     } else {
         assert(error.find(expected_error) != string::npos);
     }
-    loader.io_thread->join();
     backend.worker_threads->join();
     ThreadPoolTaskExecutor::ResultItem remaining;
     assert(!backend.worker_threads->try_reap_any(remaining));
@@ -90,53 +88,6 @@ void check(vector<ssize_t> results, const string &expected_error = "", bool empt
     }
 }
 
-void check_out_of_order_error_and_drain() {
-    std::atomic<bool> release{false}, entered{false};
-    ReadCase first{{3, 7}}, second{{-1}};
-    first.caller = second.caller = std::this_thread::get_id();
-    first.release = &release;
-    first.entered = &entered;
-    Loader loader(nullptr, nullptr);
-    loader.io_backend = make_cufile_backend(loader);
-    auto& backend = static_cast<CuFileBackend&>(*loader.io_backend);
-    backend.worker_threads = std::make_unique<ThreadPoolTaskExecutor>(2);
-    loader.io_thread = std::make_unique<IOExecutor>(
-        [&](auto& output) { loader.io_backend->poll(output); },
-        [&]() { loader.io_backend->abort(); });
-    char buffer[64] = {};
-    loader.device_buffer = buffer;
-    Chunk chunk{};
-    chunk.file_offset = 4096;
-    chunk.device_buffer_offset = 16;
-    chunk.io_state.rank_file_offset = 4096;
-    chunk.io_state.rank_size = 10;
-    FileInfo file{};
-    backend.file_handles = {&first, &second};
-    ChunkIOParams params{0, chunk, file, 0,
-                         buffer + 16, buffer, nullptr};
-    auto first_request = loader.io_backend->post_read_chunk(params);
-    chunk.file_index = 1;
-    params.chunk_id = 1;
-    auto second_request = loader.io_backend->post_read_chunk(params);
-    while (!entered) std::this_thread::yield();
-    bool failed = false;
-    try {
-        second_request.executor->reap(second_request.wait_handle);
-    } catch (const std::runtime_error &error) {
-        failed = std::string(error.what()).find("cuFileRead failed") != std::string::npos;
-    }
-    assert(failed);
-    std::any ignored;
-    assert(!first_request.executor->try_reap(first_request.wait_handle, ignored));
-    loader.io_thread->stop();
-    release = true;
-    loader.io_thread->join();
-    first_request.executor->reap(first_request.wait_handle);
-    backend.worker_threads->join();
-    assert(first.completed == 10 && first.index == 2 && second.index == 1);
-    for (size_t i = 16; i < 26; ++i) assert(buffer[i] == 42);
-}
-
 int main() {
     cufile_binding::cuFileRead_fn = mock_read;
     check({3, 2, 5});
@@ -144,7 +95,6 @@ int main() {
     check({3, 0}, "short read at EOF");
     check({3, -1}, "cuFileRead failed");
     check({3, -5}, "cuFile error code 5");
-    check({11}, "too many bytes");
+    check({11}, "invalid read length");
     check({}, "", true);
-    check_out_of_order_error_and_drain();
 }

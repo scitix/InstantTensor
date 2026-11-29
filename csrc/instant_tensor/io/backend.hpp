@@ -4,13 +4,13 @@
 
 namespace instanttensor {
 
-class Loader;
+struct IOContext;
 
-// One backend per Loader. Loader owns the common buffers, layout, and executors;
-// the backend owns its IO context, registrations, and any helper workers.
+// IOContext owns the common staging pool and reusable request slots.
+// Each backend owns its native context, registrations and helper workers.
 class IOBackend {
 public:
-    explicit IOBackend(Loader &loader) : loader(loader) {}
+    explicit IOBackend(IOContext &context) : context(context) {}
     virtual ~IOBackend() = default;
 
     virtual void validate_config() const {}
@@ -24,16 +24,16 @@ public:
     virtual void init_threads() {}
     virtual void destroy_threads() {}
 
-    // post_read_chunk runs on the loader thread; poll and abort on the IO thread.
+    // Submission, polling and abort all run on the IO thread.
     // abort must finish accepted IO before publishing errors and releasing buffers.
-    virtual IORequest post_read_chunk(const ChunkIOParams &params) = 0;
+    virtual IOSubmitStatus start_read_chunk(chunk_id_t id) = 0;
     virtual void poll(std::vector<IOCompletion> &completed) = 0;
     virtual void abort() = 0;
 
 protected:
     // Advance read progress and report logical completion, retry, or error.
     IOCompletion process_read_result(chunk_id_t id, ssize_t result);
-    Loader &loader;
+    IOContext &context;
 };
 
 // Synchronous APIs run in workers and share completion collection and draining.
@@ -53,12 +53,12 @@ protected:
     virtual void init_worker() {}
 };
 
-std::unique_ptr<IOBackend> make_io_backend(Backend backend, Loader &loader);
-std::unique_ptr<IOBackend> make_aio_backend(Loader &loader);
-std::unique_ptr<IOBackend> make_uring_backend(Loader &loader);
-std::unique_ptr<IOBackend> make_mmap_backend(Loader &loader);
-std::unique_ptr<IOBackend> make_cufile_backend(Loader &loader);
-std::unique_ptr<IOBackend> make_fgds_backend(Loader &loader);
+std::unique_ptr<IOBackend> make_io_backend(Backend backend, IOContext &context);
+std::unique_ptr<IOBackend> make_aio_backend(IOContext &context);
+std::unique_ptr<IOBackend> make_uring_backend(IOContext &context);
+std::unique_ptr<IOBackend> make_mmap_backend(IOContext &context);
+std::unique_ptr<IOBackend> make_cufile_backend(IOContext &context);
+std::unique_ptr<IOBackend> make_fgds_backend(IOContext &context);
 
 // Release process-wide backend resources at module shutdown.
 void cleanup_io_backends();

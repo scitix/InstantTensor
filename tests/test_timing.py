@@ -36,19 +36,19 @@ class LoaderTimingTest(unittest.TestCase):
                 side_effect=timed(5, [(None, metadata, 8)])))
             check = stack.enter_context(mock.patch.object(impl.safe_open, "_check_open_params",
                 side_effect=timed(4)))
-            stack.enter_context(mock.patch.object(impl._C, "open", side_effect=timed(7, 1)))
-            stack.enter_context(mock.patch.object(impl._C, "close", side_effect=timed(11)))
-            stack.enter_context(mock.patch.object(impl._C, "get_dl_tensor",
-                side_effect=lambda handle, index, size: torch.zeros(size, dtype=torch.uint8)))
+            native = mock.Mock()
+            native.close.side_effect = timed(11)
+            native.next.side_effect = [(i, torch.zeros(4, dtype=torch.uint8)) for i in range(2)]
+            stack.enter_context(mock.patch.object(impl._C, "Loader", side_effect=timed(7, native)))
             stream = mock.Mock()
             stream.synchronize.side_effect = timed(13)
             stack.enter_context(mock.patch.object(impl.torch.cuda, "current_stream", return_value=stream))
             loader = impl.safe_open("unused.safetensors", "pt", "cuda:0",
                 backend=impl.Backend.URING, load_now=load_now, chunk_size=4096,
                 io_depth=1, buffer_size=4096)
-            check.assert_called_once()
+            self.assertEqual(check.call_count, 2)
             yield loader, log
-            check.assert_called_once()
+            self.assertEqual(check.call_count, 2)
 
     def logged_values(self, log, prefix):
         return next(call.args[1:] for call in log.call_args_list if call.args[0].startswith(prefix))
@@ -67,9 +67,9 @@ class LoaderTimingTest(unittest.TestCase):
                         self.assertTrue(fail)
                         self.assertEqual(str(error), "consumer failed")
                     total, prepare, outside, opened, load, closed = self.logged_values(log, "Time:")
-                    self.assertEqual((prepare, outside, opened, load, closed), (14, 100, 7, 30, 11))
+                    self.assertEqual((prepare, outside, opened, load, closed), (18, 100, 7, 30, 11))
                     self.assertEqual(total, prepare + outside + opened + load + closed)
-                    self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 4))
+                    self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 8))
 
     def test_throughput_counts_only_yielded_tensors(self):
         for count in (0, 1, 2):

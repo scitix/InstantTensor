@@ -28,8 +28,7 @@ with safe_open("model.safetensors", framework="pt", device=0) as f:
         tensors[name] = tensor
 ```
 
-Yielded tensors own their memory by default (`copy=True`). For zero-copy
-streaming into preallocated storage, see [Zero-copy mode](#zero-copy-mode).
+Yielded tensors own their memory (`copy=True`) and arrive in readiness order.
 
 See [Usage](#usage) for multi-file and distributed usage.
 
@@ -44,7 +43,7 @@ See [Usage](#usage) for multi-file and distributed usage.
 - **Distributed:** Coordinate reads across GPUs with NCCL.
 - **Selective:** Load only the tensors you need.
 - **Flexible:** Support Direct I/O, Buffered I/O, MMAP, and GPUDirect Storage.
-- **Memory-aware:** Reuse configurable staging buffers, with optional zero-copy views.
+- **Memory-aware:** Reuse independently sized staging and GPU pools.
 
 ## When to Use InstantTensor
 
@@ -118,9 +117,9 @@ with safe_open(files, framework="pt", device=0,
         tensors[name] = tensor
 ```
 
-Filtering supports distributed loading when all ranks in the process group select
-the same tensors from the same files. Use `process_group=None` for independent
-selections on each GPU.
+Each rank may select different tensors from the same files. A tensor is read
+from storage once and forwarded only to ranks that need it. All other loading
+settings and file metadata must agree across the group.
 Use `tensor_name_match_mode` to choose how all entries in the list are interpreted:
 
 | Mode | Example | Matching |
@@ -133,8 +132,7 @@ Matching is case-sensitive by default and selects a tensor if any pattern matche
 whole name; the mode is never inferred from checkpoint contents. In glob mode,
 `*` can span dots, and names containing wildcard characters need escaping or
 `tensor_name_match_mode="exact"`. `None` selects all tensors and `[]` selects none.
-With `copy=False`, consume each tensor inline
-because alignment padding can cause buffer reuse even when tensor bytes fit.
+`tensors()` yields in readiness order; `keys()` retains static file-offset order.
 
 ### Buffered I/O
 
@@ -148,29 +146,17 @@ the `backend=BackendPolicy.BUFFERED` argument to `safe_open`, or, when
 `backend=None`, by setting the `INSTANTTENSOR_BACKEND=BUFFERED` environment
 variable.
 
-### Zero-copy mode
+### Tensor ownership and early exit
 
-Pass `copy=False` to yield views into the internal ring buffer. Tensors whose
-addresses are unaligned for their dtype fall back to a copy with a warning:
+Yielded tensors are independent clones and remain valid after the `with` block.
+`copy=False` is rejected: mutating a view into the internal pool could corrupt a
+concurrent transfer to another rank.
 
-```python
-with safe_open(files, framework="pt", device=0, copy=False) as f:
-    for name, tensor in f.tensors():
-        model_param[name].copy_(tensor)
-```
+Exiting early discards unconsumed local results, but continues loading and
+forwarding until all ranks finish. Every process-group member must participate,
+including ranks with an empty selection.
 
-Two rules:
-
-1. Consume each tensor before the next is yielded — retaining ring views can
-   silently corrupt data when the buffer is reused. Filtering introduces alignment
-   padding, so tensor bytes fitting in the buffer alone does not guarantee safety.
-2. Do not keep ring views past the `with` block — the buffer is freed on exit.
-
-A `UserWarning` fires when `copy=False` and either `tensor_filter` is specified
-or `buffer_size < total_tensor_size`. Both size attributes are public on the
-`safe_open` object. Fallback copies have independent storage.
-
-See `tests/test.py` for a full benchmark harness (TP/PP grouping, checksums, etc.).
+See `tests/test.py` for a benchmark harness with TP/PP grouping and checksums.
 
 ### Backend selection
 
@@ -252,27 +238,26 @@ argument takes precedence over its corresponding environment variable.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `INSTANTTENSOR_BACKEND` | Comma-separated backend or policy candidates, for example `URING,AIO` or `BUFFERED`. | Automatically select by filesystem type. |
-| `INSTANTTENSOR_BUFFER_SIZE` | Requested logical GPU tensor ring-buffer size in bytes. It constrains `io_depth` but may be enlarged to fit the largest tensor. | Automatically determined from tensor sizes and I/O settings. |
+| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Tensor sizes, IO settings and staging budget. |
+| `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Two maximum-sized tensors plus up to 512 MiB shared capacity. |
+| `INSTANTTENSOR_BUFFER_SIZE` | Deprecated alias for the final GPU pool size. | Unset. |
 | `INSTANTTENSOR_CHUNK_SIZE` | File I/O chunk size in bytes. | Automatically determined for the selected backend. |
 | `INSTANTTENSOR_CONCURRENCY` | Number of worker threads for `MMAP`, `CUFILE`, and `FGDS`; native-async backends override positive values to zero with a warning. | Automatically determined for the selected backend. |
 | `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight. Higher values can increase throughput and staging-memory usage; the maximum is 1024. | Automatically determined for the selected backend. |
-| `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; the device budget limits the logical GPU buffer and I/O depth. | `0.5` |
+| `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; both pools are constrained by their respective budgets. | `0.5` |
 | `INSTANTTENSOR_CACHE_BUFFER` | Set to `1` to cache pinned host staging buffers across loader opens. Cached memory remains pinned until process cleanup. | `0` |
 | `INSTANTTENSOR_DEBUG` | Set to `1` to print backend selection, buffer sizes, timing, and throughput diagnostics. | `0` |
 
-Integrated GPUs split the scaled host-memory budget equally between host and
-device. The host budget is currently reported but does not independently cap
-pinned staging allocations.
+Host-staging backends cap staging memory by the negotiated host budget and
+final storage by the device budget. CUFILE/FGDS divide the device budget equally
+between the two pools. Integrated GPUs first split the scaled host-memory
+budget equally between host and device.
 
-The I/O capacity required by a configuration is
-`round_up(chunk_size, page_size) * io_depth * world_size`. When `buffer_size`
-is omitted, InstantTensor chooses the larger of this value and the
-tensor-layout recommendation. When `buffer_size` and `io_depth` are both set,
-they must be compatible. When only `buffer_size` is set, InstantTensor reduces
-the default `io_depth` as needed. The internal device allocation includes a
-small additional alignment guard beyond the logical `buffer_size`. If the
-final logical buffer exceeds the resulting device-memory budget, opening fails
-before the native allocation is attempted.
+Both pools must fit the largest tensor selected anywhere in the group, with
+page padding for storage IO and dtype alignment for GPU storage. The final pool
+reserves space for two such tensors to keep forwarding progressing. Explicit
+sizes are never silently enlarged or reduced; unusable configurations fail.
+`buffer_size` is a deprecated alias for `device_buffer_size`.
 
 For example:
 

@@ -1,17 +1,9 @@
 #include <instant_tensor/loader.hpp>
-#include <cerrno>
-#include <cstring>
-#include <mutex>
+#include <deque>
+#include <set>
 
 namespace instanttensor {
 namespace {
-
-size_t rank_logical_size(
-    size_t chunk_size, size_t rank_offset, size_t padded_rank_size) {
-    return chunk_size > rank_offset
-        ? std::min(chunk_size - rank_offset, padded_rank_size)
-        : 0;
-}
 
 class HostBufferCache {// NOTE: do not cache too many entries since get() is O(n)
     std::mutex mutex;
@@ -49,626 +41,600 @@ void cleanup() {
     host_buffer_cache.reset();
 }
 
-int Loader::next_loader_task_id() {
-    int request_id = this->loader_task_id;
-    this->loader_task_id = static_cast<int>((static_cast<unsigned int>(request_id) + 1U) & 0x7fffffffU);
-    return request_id;
+namespace {
+
+void* aligned_pointer(void* pointer, size_t alignment) {
+    return reinterpret_cast<void*>(ROUND_UP(reinterpret_cast<uintptr_t>(pointer), alignment));
 }
 
-Loader::Loader(unique_ptr<SPSCQueue<RPCRequest>> input_queue, std::shared_ptr<SPSCQueue<RPCResponse>> output_queue) {
-    this->input_queue = std::move(input_queue);
-    this->output_queue = std::move(output_queue);
-}
-
-void Loader::init_buffer() {
-    this->rank_alignment = PAGE_SIZE;
-    this->world_chunk_alignment = this->rank_alignment * this->world_size;
-    if(this->rank_chunk_size % this->rank_alignment != 0) {
-        size_t new_chunk_size = ROUND_UP(this->rank_chunk_size, this->rank_alignment);
-        debug_log("Enlarge rank_chunk_size from %zu to %zu to align to %zu", this->rank_chunk_size, new_chunk_size, this->rank_alignment);
-        this->rank_chunk_size = new_chunk_size;
+// Streams/events belong to their worker. Event completion, not CPU submission,
+// authorizes returning a buffer to its allocator.
+class GPUStream {
+public:
+    cudaStream_t stream = nullptr;
+    GPUStream() { CUDA_CHECK(cudaStreamCreateWithFlags(&this->stream, cudaStreamNonBlocking)); }
+    ~GPUStream() { if (this->stream) cudaStreamDestroy(this->stream); }
+};
+class GPUEvent {
+public:
+    cudaEvent_t event = nullptr;
+    GPUEvent() { CUDA_CHECK(cudaEventCreateWithFlags(&this->event, cudaEventDisableTiming)); }
+    ~GPUEvent() { if (this->event) cudaEventDestroy_fn(this->event); }
+    bool ready() const {
+        auto result = cudaEventQuery(this->event);
+        if (cudaErrorIsNotReady(result)) return false;
+        CUDA_CHECK(result);
+        return true;
     }
-    this->world_chunk_size = this->rank_chunk_size * this->world_size;
+};
+}
 
-    size_t inflight_device_buffer_size = required_buffer_size_for_io(
-        this->rank_chunk_size, this->io_depth, this->world_size);
-    if (this->buffer_size < inflight_device_buffer_size) this->buffer_size = inflight_device_buffer_size;
-
-    // At most first_tensor_alignment bytes are padded both before and after the chunk
-    // At most rank_alignment bytes are padded before a chunk if the previous chunk's size < world_chunk_size
-    // At most world_chunk_alignment bytes are padded after a chunk if its size < world_chunk_size
-    // For three tensors, these paddings exist at most 3 times
-    size_t padded_size = 3 * (this->first_tensor_alignment + this->rank_alignment + this->world_chunk_alignment); // can be any value that >= 0
-    this->buffer_size += padded_size;
-
-    // Allocate page-aligned device buffer: over-allocate by (PAGE_SIZE-1) and adjust pointer
-    size_t alloc_size = this->buffer_size + PAGE_SIZE - 1;
-    CUDA_CHECK(cudaMalloc(&this->device_buffer_raw, alloc_size));
-    uintptr_t raw_addr = reinterpret_cast<uintptr_t>(this->device_buffer_raw);
-    uintptr_t aligned_addr = ROUND_UP(raw_addr, (uintptr_t)PAGE_SIZE);
-    this->device_buffer = reinterpret_cast<void*>(aligned_addr);
-    debug_log("device_buffer_raw=%p, aligned device_buffer=%p, buffer_size=%zu",
-              this->device_buffer_raw, this->device_buffer, this->buffer_size);
-
-    if (this->io_backend->needs_host_buffer()) {
-        size_t inflight_host_buffer_size = this->io_depth * this->rank_chunk_size;
-        size_t host_buffer_size = inflight_host_buffer_size;
-        this->host_buffer_entry = host_buffer_cache->get(host_buffer_size);
-        if (this->host_buffer_entry.ptr == NULL) {
-            // aligned_alloc + cudaHostRegister is faster than cudaHostAlloc
-            this->host_buffer_entry.ptr = aligned_alloc(this->rank_alignment, host_buffer_size);
-            if (this->host_buffer_entry.ptr == NULL) {
-                throw std::runtime_error("Failed to allocate host buffer: " + std::string(strerror(errno)));
+Loader::Loader(const vector<string>& filenames, int device, int rank, int world_size,
+    size_t communicator, size_t staging_size, size_t device_size, size_t maximum_tensor_size,
+    size_t chunk_size, size_t io_depth, size_t concurrency, int backend,
+    const vector<std::array<size_t, 3>>& tensor_ranges, const vector<vector<int>>& demand)
+    : rank(rank), world_size(world_size),
+      communicator(reinterpret_cast<ncclComm_t>(communicator)), staging_size(staging_size),
+      device_size(device_size), maximum_tensor_size(maximum_tensor_size) {
+    if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
+    if (world_size > 1 && (!communicator || !nccl_binding::init()))
+        throw std::invalid_argument("distributed loading requires a NCCL communicator");
+    if (rank < 0 || rank >= world_size || !io_depth || io_depth > MAX_IO_DEPTH ||
+        !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
+        maximum_tensor_size % 16 || maximum_tensor_size > device_size / 2 ||
+        demand.size() != tensor_ranges.size())
+        throw std::invalid_argument("invalid tensor pipeline configuration");
+    for (size_t i = 0; i < tensor_ranges.size(); ++i) {
+        const auto &t = tensor_ranges[i];
+        if (t[0] >= filenames.size() || t[1] > SIZE_MAX - t[2])
+            throw std::invalid_argument("invalid tensor file range");
+        if (!std::is_sorted(demand[i].begin(), demand[i].end()) ||
+            std::adjacent_find(demand[i].begin(), demand[i].end()) != demand[i].end())
+            throw std::invalid_argument("tensor demand must contain sorted unique ranks");
+        for (int peer : demand[i]) if (peer < 0 || peer >= world_size)
+            throw std::invalid_argument("invalid tensor demand rank");
+        if (!demand[i].empty() && (t[2] > maximum_tensor_size ||
+            (t[2] && ROUND_UP(t[1] % PAGE_SIZE + t[2], PAGE_SIZE) > staging_size)))
+            throw std::invalid_argument("buffer cannot hold largest tensor");
+        this->tensors.push_back({t[0], t[1], t[2], demand[i]});
+    }
+    auto &context = this->io_context;
+    context.device_idx = device;
+    context.backend = static_cast<Backend>(backend);
+    context.rank_alignment = PAGE_SIZE;
+    context.rank_chunk_size = chunk_size;
+    context.io_depth = io_depth;
+    context.concurrency = concurrency;
+    context.buffer_size = staging_size;
+    context.chunks.resize(io_depth);
+    for (const auto &filename : filenames) context.file_info.push_back({filename, -1, 0});
+    try {
+        CUDA_CHECK(cudaSetDevice(device));
+        context.io_backend = make_io_backend(context.backend, context);
+        this->host_staging = context.io_backend->needs_host_buffer();
+        context.io_backend->validate_config();
+        this->files_open = true;
+        context.io_backend->open_files();
+        for (const auto &t : this->tensors)
+            if (t.offset + t.size > static_cast<size_t>(context.file_info[t.file].size))
+                throw std::runtime_error("Tensor extends beyond end of file");
+        CUDA_CHECK(cudaMalloc(&this->device_raw, std::max(device_size, size_t(16))));
+        this->device_buffer = this->device_raw;
+        if (staging_size) {
+            if (this->host_staging) {
+                context.host_buffer_entry = host_buffer_cache->get(staging_size);
+                if (!context.host_buffer_entry.ptr) {
+                    if (posix_memalign(&this->staging_raw, PAGE_SIZE, staging_size)) throw std::bad_alloc();
+                    CUDA_CHECK(cudaHostRegister(this->staging_raw, staging_size, 0));
+                    context.host_buffer_entry = {this->staging_raw, staging_size, [](void *pointer) {
+                        CUDA_CHECK(cudaHostUnregister(pointer));
+                        free(pointer);
+                    }};
+                }
+                this->registered_host = true;
+                this->staging_raw = context.host_buffer_entry.ptr;
+                context.host_buffer = this->staging_raw;
+            } else {
+                CUDA_CHECK(cudaMalloc(&this->staging_raw, staging_size + PAGE_SIZE - 1));
+                context.device_buffer = aligned_pointer(this->staging_raw, PAGE_SIZE);
             }
-
-            // NOTE: cudaHostRegisterReadOnly is not used since the host buffer is writable for the CPU
-            CUDA_CHECK(cudaHostRegister(this->host_buffer_entry.ptr, host_buffer_size, this->cuda_host_register_flags));
-
-            this->host_buffer_entry.size = host_buffer_size;
-            this->host_buffer_entry.deleter = [](void *ptr) {
-                CUDA_CHECK(cudaHostUnregister(ptr));
-                free(ptr);
-            };
+            context.io_backend->init_buffer();
+            this->backend_buffer = true;
         }
-        this->host_buffer = (char*)this->host_buffer_entry.ptr;
+        context.io_backend->init_threads();
+        this->io_thread = this->worker(&Loader::run_io, false);
+        this->copy_thread = this->worker(&Loader::run_copy, true);
+        this->transfer_thread = this->worker(&Loader::run_transfer, true);
+        this->cuda_thread = this->worker(&Loader::run_cuda, false);
+        this->loader_thread = this->worker(&Loader::run_loader, false);
+    } catch (...) {
+        this->stopping = true;
+        this->cleanup();
+        throw;
     }
-
-    this->io_backend->init_buffer();
 }
 
-void Loader::destroy_buffer() {
-    this->io_backend->destroy_buffer();
+Loader::~Loader() {
+    try { this->close(); } catch (...) {}
+}
 
-    // device_buffer is an aligned offset; release the original allocation.
-    if (this->device_buffer_raw) {
-        CUDA_CHECK(cudaFree(this->device_buffer_raw));
-        this->device_buffer_raw = nullptr;
-        this->device_buffer = nullptr;
-    }
-    if (this->host_buffer_entry.ptr) {
-        if (_env_cache_buffer()) {
-            host_buffer_cache->put(std::move(this->host_buffer_entry));
+std::thread Loader::worker(void (Loader::*body)(), bool cuda) {
+    return std::thread([this, body, cuda]() {
+        try {
+            if (cuda) CUDA_CHECK(cudaSetDevice(this->io_context.device_idx));
+            (this->*body)();
+        } catch (...) {
+            this->record_error(std::current_exception());
+            if (body == &Loader::run_loader) {
+                for (int rank = 0; rank < this->world_size; ++rank)
+                    if (rank != this->rank) this->outgoing.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
+                this->finished = true;
+            }
         }
-        else {
-            this->host_buffer_entry.deleter(this->host_buffer_entry.ptr);
+    });
+}
+
+void Loader::record_error(std::exception_ptr error) {
+    std::lock_guard<std::mutex> guard(this->error_mutex);
+    if (!this->error) this->error = error;
+    this->failed.store(true);
+}
+void Loader::fail(const string& message) {
+    this->record_error(std::make_exception_ptr(std::runtime_error(message)));
+}
+void Loader::check_error() {
+    if (!this->failed.load()) return;
+    std::lock_guard<std::mutex> guard(this->error_mutex);
+    std::rethrow_exception(this->error);
+}
+TensorReady Loader::next() {
+    TensorReady result;
+    for (;;) {
+        this->check_error();
+        if (this->ready.pop(result)) return result;
+        if (this->finished || this->closing) throw std::runtime_error("No more tensors");
+        std::this_thread::yield();
+    }
+}
+void Loader::release(size_t id) { this->user_releases.push(id); }
+std::optional<RoutedMessage> Loader::take_control() {
+    RoutedMessage message;
+    while (!this->outgoing.pop(message)) {
+        if (this->finished.load()) {
+            if (this->outgoing.pop(message)) return message;
+            return std::nullopt;
         }
-        this->host_buffer_entry = {nullptr, 0, nullptr};
-        this->host_buffer = nullptr;
+        std::this_thread::yield();
+    }
+    return message;
+}
+void Loader::receive_control(ControlMessage message) { this->incoming.push(message); }
+
+void Loader::close() {
+    this->closing = true;
+    if (this->loader_thread.joinable()) this->loader_thread.join();
+    this->stopping = true;
+    this->cleanup();
+    this->check_error();
+}
+
+void Loader::cleanup() {
+    if (this->cleaned) return;
+    for (auto *thread : {&this->io_thread, &this->cuda_thread, &this->copy_thread, &this->transfer_thread})
+        if (thread->joinable()) thread->join();
+    CUDA_CHECK(cudaSetDevice(this->io_context.device_idx));
+    auto &context = this->io_context;
+    if (context.io_backend) {
+        context.io_backend->destroy_threads();
+        if (this->backend_buffer) {
+            context.io_backend->destroy_buffer();
+            this->backend_buffer = false;
+        }
+    }
+    if (this->staging_raw) {
+        if (this->host_staging) {
+            if (this->registered_host) {
+                if (_env_cache_buffer()) host_buffer_cache->put(std::move(context.host_buffer_entry));
+                else context.host_buffer_entry.deleter(this->staging_raw);
+                context.host_buffer_entry = {nullptr, 0, nullptr};
+                this->registered_host = false;
+            } else free(this->staging_raw);
+        } else CUDA_CHECK(cudaFree(this->staging_raw));
+        this->staging_raw = nullptr;
+    }
+    if (this->device_raw) {
+        CUDA_CHECK(cudaFree(this->device_raw));
+        this->device_raw = nullptr;
+    }
+    if (this->files_open) {
+        context.io_backend->close_files();
+        this->files_open = false;
+    }
+    this->cleaned = true;
+    if (_env_debug()) {
+        auto io = this->io_statistics.averages();
+        auto cuda = this->cuda_statistics.averages();
+        debug_log("Average queue depth: IO=%.3f, IO_READY=%.3f, CUDA=%.3f", io[0], cuda[0], cuda[1]);
     }
 }
 
-void Loader::init_threads() {
-    this->io_backend->init_threads();
-    if (!this->io_thread) {
-        this->io_thread = std::make_unique<IOExecutor>(
-            [this](auto &completed) { this->io_backend->poll(completed); },
-            [this]() { this->io_backend->abort(); },
-            _env_debug() ? &this->io_stats : nullptr);
-    }
-    if(!this->cuda_executor) {
-        this->cuda_executor = std::make_unique<CUDAExecutor>(
-            this->device_idx, _env_debug() ? &this->cuda_stats : nullptr);
-    }
-    if(!this->cuda_stream) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&this->cuda_stream, cudaStreamNonBlocking));
-    }
-    if(!this->nccl_stream) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&this->nccl_stream, cudaStreamNonBlocking));
-    }
-
-    this->cuda_events.resize(this->io_depth);
-    for(size_t i = 0; i < this->io_depth; i++) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&this->cuda_events[i], cudaEventDisableTiming));
-    }
-
-}
-
-void Loader::destroy_threads() {
-    if (this->cuda_executor) {
-        this->cuda_executor->join();
-    }
-    if (this->io_thread) {
-        this->io_thread->join();
-    }
-    this->io_backend->destroy_threads();
-    if (this->cuda_stream) {
-        CUDA_CHECK(cudaStreamDestroy(this->cuda_stream));
-    }
-    if (this->nccl_stream) {
-        CUDA_CHECK(cudaStreamDestroy(this->nccl_stream));
-    }
-}
-
-/*
- * Compute: 1) addresses of the tensors in the buffer, 2) each chunk's range, 3) prefetch chunk for each tensor
- */
-void Loader::compute_layout(const vector<pair<size_t, size_t>>& tensor_offsets,
-                            const vector<bool>& tensor_keep) {// list[(file_index, tensor_offset)]
-    // NOTE: One chunk is a group of contiguous tensors, may have left and right non-tensor paddings.
-    //       It may correspond to at most three types of storage: file, host buffer, device buffer.
-    //       The size and offset of the file storage and the host buffer of a chunk is aligned to rank_alignment (== PAGE_SIZE)
-    //       since libaio with O_DIRECT requres page-aligned I/O. (cuFile does not require this)
-    //       The size of the device buffer of a chunk is aligned to world_chunk_alignment for ncclAllGather, and the offset is set to let tensors aligned (see below).
-    // NOTE: We set the device buffer offset of the first chunk of a file properly
-    //       to let the device buffer offset of the first tensor be aligned to first_tensor_alignment.
-    //       Since for any dtype (FP32/FP16/...), first_tensor_alignment % sizeof(dtype) == 0, the first tensor is always dtype-aligned.
-    //       Consecutive tensors in current and consecutive chunks are then also dtype-aligned since the tensors
-    //       are listed in the order of decreasing dtype size (e.g., FP32->FP16/BF16->FP8/INT8) in safetensors files.
-    size_t chunk_file_index = 0;
-    size_t chunk_file_offset = 0; // The chunk offset from the beginning of the file, aligned to rank_alignment (typically == PAGE_SIZE)
-    size_t chunk_device_buffer_offset = 0;
-    size_t current_chunk_size = 0;
-    size_t current_chunk_payload_size = 0;
-
-    // Points to the current tensor
-    size_t tensor_id = 0;
-    // Points to the earliest tensor that is still in the device buffer
-    // in_buffer_tensor_id increases with tensor_id and satisfies in_buffer_tensor_id <= tensor_id
-    size_t in_buffer_tensor_id = 0;
-    // Points to the tensor with the smallest device memory address
-    // left_most_tensor_id increases with tensor_id and satisfies in_buffer_tensor_id <= left_most_tensor_id <= tensor_id
-    size_t left_most_tensor_id = 0;
-
-    size_t num_files = tensor_offsets[tensor_offsets.size() - 1].first + 1;
-    size_t num_tensors = tensor_offsets.size() - num_files; // for each file, num_offsets = num_tensors + 1
-    if (!tensor_keep.empty() && tensor_keep.size() != num_tensors) {
-        throw std::invalid_argument("tensor_keep must have one entry per tensor");
-    }
-    this->tensors.resize(tensor_keep.empty() ? num_tensors :
-                         std::count(tensor_keep.begin(), tensor_keep.end(), true));
-    size_t source_tensor_id = 0;
-
-    auto tensor_device_buffer_offset = [&](size_t tensor_file_offset) -> size_t {
-        return tensor_file_offset - chunk_file_offset + chunk_device_buffer_offset;
-        // assert(tensor_file_offset - chunk_file_offset == current_chunk_size);
+void Loader::run_io() {
+    struct Read { size_t offset, allocation_size, submitted = 0, pending = 0; };
+    BufferAllocator allocator(this->staging_size);
+    std::map<size_t, Read> reads;
+    std::deque<size_t> submitting;
+    std::optional<size_t> waiting;
+    auto &context = this->io_context;
+    vector<size_t> free_slots;
+    vector<size_t> slot_tensor(context.io_depth);
+    std::deque<size_t> retries;
+    for (size_t i = context.io_depth; i > 0; --i) free_slots.push_back(i - 1);
+    auto complete = [&](size_t slot) {
+        size_t id = slot_tensor[slot];
+        auto &read = reads.at(id);
+        --read.pending;
+        free_slots.push_back(slot);
+        if (!read.pending && read.submitted == read.allocation_size) {
+            this->io_ready.push({id, read.offset, 0});
+        }
     };
+    try {
+        while (!this->stopping && !this->failed) {
+            bool progress = false;
+            size_t id;
+            while (this->staging_releases.pop(id)) {
+                auto read = reads.at(id);
+                allocator.release(read.offset, read.allocation_size);
+                reads.erase(id);
+                progress = true;
+            }
+            if (!waiting && this->io_tasks.pop(id)) waiting = id;
+            if (waiting) {
+                id = *waiting;
+                const auto &tensor = this->tensors[id];
+                size_t size = tensor.size ? ROUND_UP(tensor.offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
+                if (auto offset = allocator.allocate(size, PAGE_SIZE)) {
+                    reads.emplace(id, Read{*offset, size});
+                    this->io_accepted.push(id);
+                    waiting.reset();
+                    if (size) submitting.push_back(id);
+                    else this->io_ready.push({id, *offset, 0});
+                    progress = true;
+                }
+            }
+            std::optional<size_t> slot;
+            if (!retries.empty()) {
+                slot = retries.front(); retries.pop_front();
+            } else if (!free_slots.empty() && !submitting.empty()) {
+                id = submitting.front();
+                auto &read = reads.at(id);
+                const auto &tensor = this->tensors[id];
+                slot = free_slots.back(); free_slots.pop_back();
+                size_t offset = ROUND_DOWN(tensor.offset, PAGE_SIZE) + read.submitted;
+                size_t size = std::min(context.rank_chunk_size, read.allocation_size - read.submitted);
+                // The final physical page can extend past EOF, but its logical
+                // bytes must exist. Native read retries stop at that logical end.
+                size_t logical = std::min(size, static_cast<size_t>(context.file_info[tensor.file].size) - offset);
+                Chunk chunk{};
+                chunk.file_index = tensor.file; chunk.file_offset = offset; chunk.size = logical;
+                chunk.device_buffer_offset = read.offset + read.submitted;
+                chunk.io_state.rank_size = logical;
+                chunk.io_state.rank_file_offset = offset;
+                chunk.io_state.window_offset = read.offset + read.submitted;
+                chunk.io_state.io_request_id = static_cast<int>(*slot);
+                context.chunks[*slot] = chunk;
+                slot_tensor[*slot] = id;
+                read.submitted += size; ++read.pending;
+                if (read.submitted == read.allocation_size) submitting.pop_front();
+            }
+            if (slot) {
+                auto result = context.io_backend->start_read_chunk(*slot);
+                if (result == IOSubmitStatus::Retry) retries.push_front(*slot);
+                else if (result == IOSubmitStatus::Completed) complete(*slot);
+                progress = true;
+            }
+            // Poll after every submission: io_submit/io_uring_submit can block.
+            vector<IOCompletion> completions;
+            context.io_backend->poll(completions);
+            for (auto &completion : completions) {
+                if (completion.error) std::rethrow_exception(completion.error);
+                if (completion.retry) retries.push_back(completion.request_id);
+                else complete(completion.request_id);
+                progress = true;
+            }
+            if (_env_debug()) this->io_statistics.observe({context.io_depth - free_slots.size()});
+            if (this->claims_done && reads.empty() && !waiting) {
+                this->io_done = true;
+                return;
+            }
+            if (!progress) std::this_thread::yield();
+        }
+        context.io_backend->abort();
+    } catch (...) {
+        auto error = std::current_exception();
+        context.io_backend->abort();
+        std::rethrow_exception(error);
+    }
+}
 
-    auto finish_chunk = [&]() {
-        // Between reset_chunk_file() and an immediate reset_chunk_buffer_offset(),
-        // this can run with only a page prefix and no tensor payload.
-        if(current_chunk_payload_size == 0) {
+void Loader::run_copy() {
+    GPUStream stream;
+    std::array<GPUEvent, 2> events;
+    struct Slice { size_t slot; bool last; CopyJob job; };
+    std::deque<Slice> pending;
+    std::optional<CopyJob> job;
+    size_t submitted = 0, sequence = 0;
+    while (!this->stopping && !this->failed) {
+        bool progress = false;
+        if (!pending.empty() && events[pending.front().slot].ready()) {
+            auto slice = pending.front(); pending.pop_front();
+            if (slice.last) {
+                this->staging_releases.push(slice.job.id);
+                this->copy_done.push(slice.job);
+            }
+            progress = true;
+        }
+        CopyJob next;
+        if (!job && this->copy_tasks.pop(next)) { job = next; submitted = 0; }
+        if (job && pending.size() < 2) {
+            const auto &tensor = this->tensors[job->id];
+            size_t size = std::min(size_t(16 << 20), tensor.size - submitted);
+            void *source = this->host_staging ? this->io_context.host_buffer : this->io_context.device_buffer;
+            if (size) CUDA_CHECK(cudaMemcpyAsync(
+                (char*)this->device_buffer + job->device_offset + submitted,
+                (char*)source + job->staging_offset + tensor.offset % PAGE_SIZE + submitted,
+                size, this->host_staging ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, stream.stream));
+            size_t slot = sequence++ % 2;
+            CUDA_CHECK(cudaEventRecord(events[slot].event, stream.stream));
+            submitted += size;
+            bool last = submitted == tensor.size;
+            pending.push_back({slot, last, *job});
+            if (last) job.reset();
+            progress = true;
+        }
+        if (!progress) std::this_thread::yield();
+    }
+    // H2D/D2D has no peer dependency; finish submitted reads before pool teardown.
+    for (const auto &slice : pending) CUDA_CHECK(cudaEventSynchronize(events[slice.slot].event));
+}
+
+void Loader::run_transfer() {
+    GPUStream stream;
+    GPUEvent event;
+    std::optional<TransferJob> active;
+    int64_t current_msn = 0;
+    while (!this->stopping && !this->failed) {
+        bool progress = false;
+        if (active && event.ready()) {
+            this->transfer_done.push(*active);
+            active.reset();
+            ++current_msn;
+            progress = true;
+        }
+        TransferJob job;
+        if (!active && this->transfer_tasks.pop(job)) {
+            if (job.msn != current_msn) throw std::logic_error("out-of-order NCCL MSN");
+            void *pointer = (char*)this->device_buffer + job.offset;
+            if (job.send) NCCL_CHECK(ncclSend_fn(pointer, this->tensors[job.id].size,
+                ncclInt8, job.peer, this->communicator, stream.stream));
+            else NCCL_CHECK(ncclRecv_fn(pointer, this->tensors[job.id].size,
+                ncclInt8, job.peer, this->communicator, stream.stream));
+            CUDA_CHECK(cudaEventRecord(event.event, stream.stream));
+            active = job;
+            progress = true;
+        }
+        if (!progress) std::this_thread::yield();
+    }
+}
+
+void Loader::run_cuda() {
+    struct Resident {
+        size_t offset;
+        int pool, phase, origin;
+        bool user_done = false, forwarding_done = false;
+    };
+    std::array<BufferAllocator, 3> pools{BufferAllocator(this->maximum_tensor_size),
+        BufferAllocator(this->maximum_tensor_size),
+        BufferAllocator(this->device_size - 2 * this->maximum_tensor_size)};
+    std::array<size_t, 3> bases{0, this->maximum_tensor_size, 2 * this->maximum_tensor_size};
+    std::map<size_t, Resident> residents;
+    std::deque<CopyJob> waiting_copies;
+    std::deque<ControlMessage> offers;
+    std::map<int64_t, ControlMessage> grants;
+    int64_t current_msn = 0;
+    bool transfer_active = false;
+    size_t delivered = 0, expected = 0, copies_pending = 0;
+    for (const auto &tensor : this->tensors)
+        expected += std::binary_search(tensor.ranks.begin(), tensor.ranks.end(), this->rank);
+
+    auto reserve = [&](size_t id, int phase, int origin) {
+        if (residents.count(id)) throw std::logic_error("duplicate tensor allocation");
+        // b0 dependencies increase rank; after the sole wrap they enter b1,
+        // whose dependencies again increase rank. Never borrow the other
+        // phase's reserved capacity: that would reintroduce a memory wait cycle.
+        for (int pool : {phase, 2}) {
+            if (auto offset = pools[pool].allocate(this->tensors[id].size, 16)) {
+                residents.emplace(id, Resident{bases[pool] + *offset, pool, phase, origin});
+                return true;
+            }
+        }
+        return false;
+    };
+    auto publish = [&](size_t id) {
+        auto &resident = residents.at(id);
+        ++delivered;
+        if (this->closing) resident.user_done = true;
+        else this->ready.push({id, (char*)this->device_buffer + resident.offset, this->tensors[id].size});
+        const auto &ranks = this->tensors[id].ranks;
+        auto position = std::find(ranks.begin(), ranks.end(), this->rank);
+        if (position == ranks.end()) throw std::logic_error("unsolicited tensor");
+        int next = ranks[(position - ranks.begin() + 1) % ranks.size()];
+        if (next == resident.origin) resident.forwarding_done = true;
+        else {
+            int phase = resident.phase + (this->rank > next);
+            if (phase > 1) throw std::logic_error("tensor crossed rank ring twice");
+            this->cuda_control.push({next, {Offer, static_cast<int64_t>(id), this->rank,
+                next, resident.origin, phase, 0, 0, 0}});
+        }
+    };
+    while (!this->stopping && !this->failed) {
+        bool progress = false;
+        size_t id;
+        while (this->user_releases.pop(id)) {
+            residents.at(id).user_done = true;
+            progress = true;
+        }
+        CopyJob copy;
+        while (this->copy_done.pop(copy)) { --copies_pending; publish(copy.id); progress = true; }
+        TransferJob transfer;
+        if (this->transfer_done.pop(transfer)) {
+            if (transfer.send) residents.at(transfer.id).forwarding_done = true;
+            else publish(transfer.id);
+            ++current_msn;
+            transfer_active = false;
+            progress = true;
+        }
+        for (auto it = residents.begin(); it != residents.end();) {
+            auto &resident = it->second;
+            if (this->closing) resident.user_done = true;
+            if (resident.user_done && resident.forwarding_done) {
+                pools[resident.pool].release(resident.offset - bases[resident.pool], this->tensors[it->first].size);
+                it = residents.erase(it);
+                progress = true;
+            } else ++it;
+        }
+        ControlMessage message;
+        while (this->cuda_messages.pop(message)) {
+            if (message[0] == Offer) offers.push_back(message);
+            else if (message[0] == SequenceGrant) {
+                int64_t msn = this->rank == message[2] ? message[6] : message[7];
+                if (msn < current_msn || !grants.emplace(msn, message).second)
+                    throw std::logic_error("duplicate or stale MSN grant");
+            } else throw std::logic_error("unexpected CUDA control message");
+            progress = true;
+        }
+        while (this->io_ready.pop(copy)) waiting_copies.push_back(copy);
+        // Try remote requests before local copies, preventing continuous local
+        // IO from starving a tensor that already occupies an upstream buffer.
+        for (auto it = offers.begin(); it != offers.end();) {
+            if (reserve((*it)[1], (*it)[5], (*it)[4])) {
+                auto request = *it;
+                request[0] = SequenceRequest;
+                // A numbered message already has both buffers reserved and its
+                // source data ready. Allocation must never block an MSN window.
+                this->cuda_control.push({0, request});
+                it = offers.erase(it);
+                progress = true;
+            } else ++it;
+        }
+        for (auto it = waiting_copies.begin(); it != waiting_copies.end();) {
+            if (reserve(it->id, 0, this->rank)) {
+                it->device_offset = residents.at(it->id).offset;
+                this->copy_tasks.push(*it);
+                ++copies_pending;
+                it = waiting_copies.erase(it);
+                progress = true;
+            } else ++it;
+        }
+        auto grant = grants.find(current_msn);
+        if (!transfer_active && grant != grants.end()) {
+            const auto &message = grant->second;
+            bool send = this->rank == message[2];
+            size_t tensor = message[1];
+            this->transfer_tasks.push({tensor, residents.at(tensor).offset,
+                static_cast<int>(send ? message[3] : message[2]), send, current_msn});
+            grants.erase(grant);
+            transfer_active = true;
+            progress = true;
+        }
+        if (_env_debug()) this->cuda_statistics.observe({waiting_copies.size(), copies_pending + transfer_active});
+        if (delivered == expected && residents.empty()) {
+            this->cuda_done = true;
             return;
         }
-        // ROUND_UP/DOWN make real effect only at the right most chunk
-        this->chunks.push_back(Chunk{current_chunk_size, chunk_file_index, chunk_file_offset, chunk_device_buffer_offset, {}});
+        if (!progress) std::this_thread::yield();
+    }
+}
 
-        if(chunk_file_offset % this->rank_alignment != 0) {
-            throw std::runtime_error("Internal error: Chunk alignment error.");
-        }
-
-        // may reread the last file page
-        chunk_file_offset += ROUND_DOWN(current_chunk_size, this->rank_alignment);
-        chunk_device_buffer_offset += ROUND_UP(current_chunk_size, this->world_chunk_alignment);
-        // equals to "current_chunk_size -= ROUND_DOWN(current_chunk_size, this->rank_alignment);""
-        current_chunk_size %= this->rank_alignment;
-        current_chunk_payload_size = 0;
-
-        chunk_id_t prev_chunk_id = (chunk_id_t)this->chunks.size() - 2;
-        while(in_buffer_tensor_id < left_most_tensor_id
-            && (this->tensors[in_buffer_tensor_id].size == 0 ||
-                this->chunks[this->tensors[in_buffer_tensor_id].first_chunk_id].device_buffer_offset < chunk_device_buffer_offset)) {
-            this->tensors[in_buffer_tensor_id].prefetch_chunk_id = prev_chunk_id;
-            in_buffer_tensor_id++;
-        }
+void Loader::run_loader() {
+    std::unique_ptr<TensorTaskPool> tasks;
+    std::unique_ptr<MessageSequencer> sequencer;
+    if (this->rank == 0) {
+        tasks = std::make_unique<TensorTaskPool>(this->tensors, this->world_size);
+        sequencer = std::make_unique<MessageSequencer>(this->world_size);
+    }
+    std::deque<ControlMessage> local;
+    std::set<int> done_ranks;
+    bool sent_done = false;
+    auto send = [&](int rank, ControlMessage message) {
+        if (rank == this->rank) local.push_back(message);
+        else this->outgoing.push({rank, message});
     };
-    auto reset_chunk_buffer_offset = [&](size_t new_left_most_tensor_id) {
-        if(current_chunk_size >= this->rank_alignment) {
-            print_and_throw(std::runtime_error("Internal error: Unchunked page detected when resetting chunk buffer offset."));
+    send(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
+    while (!this->stopping && !this->failed) {
+        bool progress = false;
+        ControlMessage message;
+        while (this->incoming.pop(message)) local.push_back(message);
+        RoutedMessage outgoing;
+        while (this->cuda_control.pop(outgoing)) send(outgoing.rank, outgoing.message);
+        size_t id;
+        if (this->io_accepted.pop(id)) {
+            send(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            progress = true;
         }
-        chunk_id_t latest_chunk_id = (chunk_id_t)this->chunks.size() - 1;
-        while(in_buffer_tensor_id < left_most_tensor_id) {
-            this->tensors[in_buffer_tensor_id].prefetch_chunk_id = latest_chunk_id;
-            in_buffer_tensor_id++;
-        }
-        chunk_device_buffer_offset = this->first_tensor_alignment - current_chunk_size % this->first_tensor_alignment; // make the first tensor address aligned to first_tensor_alignment
-        left_most_tensor_id = new_left_most_tensor_id;
-    };
-    auto reset_chunk_file = [&](size_t file_index, size_t file_offset) {
-        if(current_chunk_size >= this->rank_alignment) {
-            print_and_throw(std::runtime_error("Internal error: Unchunked page detected when resetting chunk file offset."));
-        }
-        chunk_file_index = file_index;
-        chunk_file_offset = ROUND_DOWN(file_offset, this->rank_alignment);
-        current_chunk_size = file_offset % this->rank_alignment;
-        chunk_device_buffer_offset = ROUND_UP(chunk_device_buffer_offset, this->first_tensor_alignment) + this->first_tensor_alignment - current_chunk_size % this->first_tensor_alignment; // make the first tensor address aligned to first_tensor_alignment
-    };
-
-    reset_chunk_file(tensor_offsets[0].first, tensor_offsets[0].second);
-
-    for (size_t i = 0; i < tensor_offsets.size() - 1; i++) {
-        size_t file_index = tensor_offsets[i].first;
-        size_t tensor_file_offset = tensor_offsets[i].second;
-        size_t next_file_index = tensor_offsets[i + 1].first;
-        size_t next_tensor_offset = tensor_offsets[i + 1].second;
-        if (file_index != next_file_index) {
-            finish_chunk();
-            reset_chunk_file(next_file_index, next_tensor_offset);
-            continue;
-        }
-        if (!tensor_keep.empty() && !tensor_keep[source_tensor_id++]) {
-            finish_chunk();
-            reset_chunk_file(file_index, next_tensor_offset);
-            continue;
-        }
-        if(current_chunk_size != tensor_file_offset - chunk_file_offset) {
-            throw std::runtime_error("Internal error: Unchunked file size mismatch.");
-        }
-        size_t tensor_size = next_tensor_offset - tensor_file_offset;
-        if (tensor_size > this->buffer_size) {
-            print_and_throw(std::runtime_error("Internal error: Buffer size is smaller than a single tensor size. This should be forbidden by the python frontend."));
-        }
-        if (chunk_device_buffer_offset + ROUND_UP(current_chunk_size + tensor_size, this->world_chunk_alignment) > this->buffer_size) {
-            finish_chunk();
-            // place the tensor at the beginning of the buffer
-            reset_chunk_buffer_offset(tensor_id);
-        }
-        // Finish a full chunk before assigning the next tensor's first chunk ID.
-        if (current_chunk_size == this->world_chunk_size) {
-            finish_chunk();
-        }
-        chunk_id_t next_chunk_id = static_cast<chunk_id_t>(this->chunks.size());
-        // Empty tensors anchor to the previous emitted chunk, or -1 if none exists.
-        chunk_id_t first_chunk_id = tensor_size ? next_chunk_id : next_chunk_id - 1;
-        size_t _tensor_device_buffer_offset = tensor_device_buffer_offset(tensor_file_offset);
-        size_t tensor_size_left = tensor_size;
-        while(current_chunk_size + tensor_size_left > this->world_chunk_size) {
-            size_t size_add = this->world_chunk_size - current_chunk_size;
-            current_chunk_size += size_add;
-            current_chunk_payload_size += size_add;
-            tensor_size_left -= size_add;
-            finish_chunk();
-        }
-        current_chunk_size += tensor_size_left;
-        current_chunk_payload_size += tensor_size_left;
-        chunk_id_t last_chunk_id = tensor_size ? static_cast<chunk_id_t>(this->chunks.size()) : first_chunk_id;
-        this->tensors[tensor_id] = TensorMetadate{tensor_size, file_index, tensor_file_offset, _tensor_device_buffer_offset, first_chunk_id, last_chunk_id, 0};
-
-        tensor_id ++;
-    }
-    finish_chunk();
-    // set prefetch_chunk_id of the remaining second-to-last layer tensors to the last chunk
-    reset_chunk_buffer_offset(tensor_id);
-    // set prefetch_chunk_id of all last layer tensors to the last chunk
-    reset_chunk_buffer_offset(tensor_id);
-
-    // // for debugging. Uncomment to print the layout of the tensors and chunks
-    // if(this->rank == 0) {
-    //     size_t min_alignment = this->tensors[0].file_offset & -this->tensors[0].file_offset;
-    //     for(size_t i = 0; i < this->tensors.size(); i++) {
-    //         min_alignment = std::min(min_alignment, this->tensors[i].file_offset & -this->tensors[i].file_offset);
-    //     }
-    //     fprintf(stderr, "min_alignment = %zu\n", min_alignment);
-    //     for(size_t i = 0; i < this->tensors.size(); i++) {
-    //         fprintf(stderr, "tensor %zu: size = %zu, file_index = %zu, file_offset = %zu, buffer_offset = %zu, last_chunk_id = %zu, prefetch_chunk_id = %zu\n", 
-    //             i, this->tensors[i].size, this->tensors[i].file_index, this->tensors[i].file_offset, this->tensors[i].device_buffer_offset, this->tensors[i].last_chunk_id, this->tensors[i].prefetch_chunk_id);
-    //     }
-    //     for(size_t i = 0; i < this->chunks.size(); i++) {
-    //         fprintf(stderr, "chunk %zu: size = %zu, file_index = %zu, file_offset = %zu, buffer_offset = %zu, file_page = %zu-%zu, buffer_page = %zu-%zu\n", 
-    //             i, this->chunks[i].size, this->chunks[i].file_index, this->chunks[i].file_offset, this->chunks[i].device_buffer_offset,
-    //             this->chunks[i].file_offset / PAGE_SIZE, (this->chunks[i].file_offset + this->chunks[i].size - 1) / PAGE_SIZE,
-    //             this->chunks[i].device_buffer_offset / PAGE_SIZE, (this->chunks[i].device_buffer_offset + this->chunks[i].size - 1) / PAGE_SIZE
-    //         );
-    //     }
-    // }
-}
-
-void Loader::open(OpenArgs args) {
-    this->file_info.resize(args.filenames.size());
-    for(size_t i = 0; i < args.filenames.size(); i++) {
-        this->file_info[i].filename = args.filenames[i];
-    }
-    this->device_idx = args.device_idx;
-    this->group_communicator = args.group_communicator;
-    this->rank = args.rank;
-    this->world_size = args.world_size;
-    this->buffer_size = args.buffer_size;
-    this->rank_chunk_size = args.chunk_size;
-    this->concurrency = args.concurrency;
-    this->io_depth = args.io_depth;
-    this->backend = args.backend;
-    this->io_backend = make_io_backend(this->backend, *this);
-
-    if(this->rank_chunk_size == 0) {
-        print_and_throw(std::invalid_argument("chunk_size must be greater than zero"));
-    }
-    if(ROUND_UP(this->rank_chunk_size, PAGE_SIZE) > MAX_CHUNK_SIZE) {
-        print_and_throw(std::invalid_argument(
-            "chunk_size must be no greater than " + std::to_string(MAX_CHUNK_SIZE) +
-            " bytes after page alignment"));
-    }
-    this->io_backend->validate_config();
-    if(this->io_depth == 0 || this->io_depth > MAX_IO_DEPTH) {
-        print_and_throw(std::invalid_argument(
-            "io_depth must be between 1 and " + std::to_string(MAX_IO_DEPTH)));
-    }
-
-    if (this->world_size > 1 && this->group_communicator == NULL) {
-        print_and_throw(std::runtime_error("Internal error: A communicatior should be provided if world_size > 1"));
-    }
-    if (this->world_size == 1 && this->group_communicator != NULL) {
-        print_and_throw(std::runtime_error("Internal error: A communicatior should not be provided if world_size == 1"));
-    }
-
-    auto t0 = std::chrono::high_resolution_clock::now();
-    cudaSetDevice(this->device_idx);
-    auto t1 = std::chrono::high_resolution_clock::now();
-
-    // this->init_comm();
-    auto t2 = std::chrono::high_resolution_clock::now();
-    this->io_backend->open_files(); // Context and files must be ready before buffers and threads.
-    auto t3 = std::chrono::high_resolution_clock::now();
-    this->init_buffer();
-    auto t4 = std::chrono::high_resolution_clock::now();
-    this->init_threads();
-    auto t5 = std::chrono::high_resolution_clock::now();
-    this->compute_layout(args.tensor_offsets, args.tensor_keep);
-    auto t6 = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double> d1 = t1 - t0;
-    std::chrono::duration<double> d2 = t2 - t1;
-    std::chrono::duration<double> d3 = t3 - t2;
-    std::chrono::duration<double> d4 = t4 - t3;
-    std::chrono::duration<double> d5 = t5 - t4;
-    std::chrono::duration<double> d6 = t6 - t5;
-    if(_env_debug()) {
-        debug_log("Config: rank=%d/%d, backend=%s, concurrency=%zu, device_buffer_size=%zu, host_buffer_size=%zu, chunk_size=%zu, io_depth=%zu, device=%d, communicator=%p",
-            this->rank, this->world_size, backend_to_string(this->backend).c_str(), this->concurrency, this->buffer_size, this->host_buffer_entry.size, this->rank_chunk_size, this->io_depth, this->device_idx, (void*)(this->group_communicator));
-        debug_log("Open time: device=%f, comm=%f, file=%f, buffer=%f, threads=%f, layout=%f", d1.count(), d2.count(), d3.count(), d4.count(), d5.count(), d6.count());
-    }
-}
-
-void Loader::close(CloseArgs args) {
-    this->stop = true;
-    if (!this->io_backend) return; // Backend construction may have rejected open.
-    auto t0 = std::chrono::high_resolution_clock::now();
-    this->destroy_threads();
-    auto t1 = std::chrono::high_resolution_clock::now();
-    this->destroy_buffer();
-    auto t2 = std::chrono::high_resolution_clock::now();
-    this->io_backend->close_files();
-    auto t3 = std::chrono::high_resolution_clock::now();
-    // this->destroy_comm();
-    auto t4 = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double> d1 = t1 - t0;
-    std::chrono::duration<double> d2 = t2 - t1;
-    std::chrono::duration<double> d3 = t3 - t2;
-    std::chrono::duration<double> d4 = t4 - t3;
-    if(_env_debug()) {
-        debug_log("Close time: threads=%f, buffer=%f, file=%f, comm=%f", d1.count(), d2.count(), d3.count(), d4.count());
-        auto counts = this->cuda_stats.average_stage_counts();
-        debug_log("Average queue depth: IO=%.3f, IO_READY=%.3f, CUDA=%.3f",
-            this->io_stats.average_active_tasks(), counts[0], counts[1]);
-    }
-}
-
-void Loader::set_fatal_error(std::exception_ptr error) {
-    if (!this->fatal_error) {
-        this->fatal_error = std::move(error);
-    }
-}
-
-void Loader::rethrow_fatal_error() const {
-    if (this->fatal_error) {
-        std::rethrow_exception(this->fatal_error);
-    }
-}
-
-void Loader::post_read_chunk() {
-    this->chunk_reading.store(this->chunk_reading.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-    chunk_id_t chunk_id = this->chunk_reading.load(std::memory_order_relaxed);
-    Chunk &chunk = this->chunks[chunk_id];
-
-    // only the right most chunks of files and of buffers may not be aligned and need padding
-    size_t padded_world_chunk_size = ROUND_UP(chunk.size, this->world_chunk_alignment);
-    size_t padded_rank_size = padded_world_chunk_size / this->world_size;
-    size_t rank_offset = padded_rank_size * this->rank;
-    size_t rank_size = rank_logical_size(chunk.size, rank_offset, padded_rank_size);
-    size_t window_idx = chunk_id % this->io_depth;
-    size_t window_offset = window_idx * this->rank_chunk_size;
-    void *rank_dst = (char*)this->device_buffer + chunk.device_buffer_offset + rank_offset;
-    void *all_dst = (char*)this->device_buffer + chunk.device_buffer_offset;
-
-    cudaEvent_t event = this->cuda_events[window_idx];// NOTE: cudaEvent_t is a pointer type
-
-    chunk_id_t wait_chunk_id = max(
-        chunk_id - (chunk_id_t)MAX_IO_DEPTH,
-        chunk_id - (chunk_id_t)this->io_depth);
-    if(wait_chunk_id >= 0) {
-        // wait for the SingleThreadTaskExecutor to be available to post tasks
-        // and wait for existing usage of host_buffer
-        this->wait_read_chunk(wait_chunk_id);
-    }
-
-    // if(_env_debug()) {
-    //     if (this->rank == 0 && this->prev_file_index != chunk.file_index) {
-    //         this->prev_file_index = chunk.file_index;
-    //         fprintf(stderr, "file_index = %zu\n", chunk.file_index);
-    //     }
-    // }
-
-    FileInfo &f = this->file_info[chunk.file_index];
-    chunk.io_state.rank_size = rank_size;
-    chunk.io_state.rank_file_offset = chunk.file_offset + rank_offset;
-    chunk.io_state.window_offset = window_offset;
-    ChunkIOParams params{chunk_id, chunk, f, window_idx, rank_dst, all_dst, event};
-
-    IORequest io_request = this->io_backend->post_read_chunk(params);
-
-    bool loaded_to_device = io_request.loaded_to_device;
-    auto launch = [this, loaded_to_device, rank_dst, window_offset, rank_size,
-                   event, padded_rank_size, all_dst]() {
-        if (!loaded_to_device) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                rank_dst, (char*)this->host_buffer + window_offset,
-                rank_size, cudaMemcpyHostToDevice, this->cuda_stream));
-        }
-        CUDA_CHECK(cudaEventRecord(event, this->cuda_stream));
-        if (this->world_size > 1) {
-            CUDA_CHECK(cudaStreamWaitEvent(this->nccl_stream, event));
-            NCCL_CHECK(ncclAllGather(
-                rank_dst, all_dst, padded_rank_size, ncclInt8,
-                this->group_communicator, this->nccl_stream));
-            CUDA_CHECK(cudaEventRecord(event, this->nccl_stream));
-        }
-    };
-    int completion_req_id = this->next_loader_task_id();
-    this->cuda_executor->submit(completion_req_id, CUDAOperation{
-        io_request, std::move(launch), event});
-    ChunkIOState &state = chunk.io_state;
-    state.cuda_executor = this->cuda_executor.get();
-    state.cuda_request_id = completion_req_id;
-}
-
-void Loader::poll_read_chunk() {
-    chunk_id_t next_chunck_id = this->chunk_read.load(std::memory_order_relaxed) + 1;
-    while(next_chunck_id <= this->chunk_reading.load(std::memory_order_relaxed)) {
-        ChunkIOState &state = this->chunks[next_chunck_id].io_state;
-        std::any ignored;
-        if(!state.cuda_executor->try_reap(state.cuda_request_id, ignored)) {
-            break;
-        }
-        next_chunck_id++;
-    }
-    this->chunk_read.store(next_chunck_id - 1, std::memory_order_relaxed);
-}
-
-void Loader::wait_read_chunk(chunk_id_t chunk_id) {
-    chunk_id_t next_chunck_id = this->chunk_read.load(std::memory_order_relaxed) + 1;
-    if(chunk_id > this->chunk_reading.load(std::memory_order_relaxed)) {
-        print_and_throw(std::runtime_error("Internal error: chunk_id out of range."));
-    }
-    while(next_chunck_id <= chunk_id) {
-        ChunkIOState &state = this->chunks[next_chunck_id].io_state;
-        state.cuda_executor->reap(state.cuda_request_id);
-        next_chunck_id++;
-    }
-    this->chunk_read.store(next_chunck_id - 1, std::memory_order_relaxed);
-}
-
-void Loader::step() {
-    this->post_read_chunk();
-    this->poll_read_chunk();
-}
-
-bool Loader::can_step() {
-    if(this->tensors.size() == 0) { // not opened
-        return false;
-    }
-    if(this->current_tensor_index >= this->tensors.size()) {
-        print_and_throw(std::runtime_error("Internal error: current_tensor_index (" + std::to_string(this->current_tensor_index) + ") out of range (" + std::to_string(this->tensors.size()) + ")."));
-    }
-    TensorMetadate& tensor = this->tensors[this->current_tensor_index];
-    chunk_id_t prefetch_chunk_id = tensor.prefetch_chunk_id;
-
-    if(this->chunk_reading.load(std::memory_order_relaxed) > prefetch_chunk_id) {
-        print_and_throw(std::runtime_error("Internal error: chunk_reading is greater than prefetch_chunk_id."));
-    }
-    return this->chunk_reading.load(std::memory_order_relaxed) < prefetch_chunk_id;
-}
-
-void Loader::try_step() {
-    if(this->can_step()) {
-        this->step();
-    }
-    else {
-        this->poll_read_chunk();
-    }
-}
-
-void Loader::wait_step(chunk_id_t chunk_id) {
-    while (this->chunk_read.load(std::memory_order_relaxed) < chunk_id) {
-        if(this->can_step()) {
-            this->step();
-        }
-        else {
-            this->wait_read_chunk(chunk_id);
-        }
-    }
-}
-
-void* Loader::get_tensor_ptr(GetTensorArgs args) {
-    auto index = args.tensor_index;
-
-    if (index >= this->tensors.size()) {
-        print_and_throw(std::runtime_error("Internal error: index out of range."));
-    }
-
-    if (index < this->current_tensor_index) {
-        print_and_throw(std::runtime_error("Should call get_tensor_ptr(key) with keys in order of keys()."));
-    }
-    if (index > this->current_tensor_index + 1) {
-        fprintf(stderr, "WARNING: index jumped from %zu to %zu\n", this->current_tensor_index, index);
-    }
-    this->current_tensor_index = index;
-
-    TensorMetadate& tensor = this->tensors[this->current_tensor_index];
-    chunk_id_t last_chunk_id = tensor.last_chunk_id;
-
-    this->wait_step(last_chunk_id);
-
-    return (char*)this->device_buffer + this->tensors[index].device_buffer_offset;
-}
-
-std::any Loader::dispatch(const RPCRequest &m) {
-    switch (m.op) {
-        case OPEN:
-            this->open(std::any_cast<OpenArgs>(m.args));
-            return std::any();
-        case CLOSE:
-            this->close(std::any_cast<CloseArgs>(m.args));
-            return std::any();
-        case GET_TENSOR_PTR:
-            void* ret = this->get_tensor_ptr(std::any_cast<GetTensorArgs>(m.args));
-            return std::any(ret);
-    }
-    print_and_throw(std::runtime_error("Invalid operation"));
-}
-
-void Loader::run() {
-    while (!this->stop.load(std::memory_order_relaxed)) {
-        bool should_dispatch = false;
-        try {
-            should_dispatch = this->fatal_error || !this->can_step() || !this->input_queue->empty();
-        }
-        catch (...) {
-            this->set_fatal_error(std::current_exception());
-            should_dispatch = true;
-        }
-
-        if (should_dispatch) {
-            RPCRequest m;
-            this->input_queue->pop(m);
-            try {
-                if (m.op != CLOSE) {
-                    this->rethrow_fatal_error(); // throw this to catch
+        while (!local.empty()) {
+            message = local.front(); local.pop_front();
+            switch (message[0]) {
+                case Claim:
+                    if (this->rank != 0) throw std::logic_error("claim sent to non-coordinator");
+                    send(message[2], {Claimed, tasks->claim(message[2]), 0, message[2], 0, 0, 0, 0, 0});
+                    break;
+                case Claimed:
+                    if (message[1] < 0) this->claims_done = true;
+                    else {
+                        ++this->claimed_count;
+                        this->io_tasks.push(message[1]);
+                    }
+                    break;
+                case SequenceRequest: {
+                    if (this->rank != 0) throw std::logic_error("MSN request sent to non-coordinator");
+                    auto msn = sequencer->allocate(message[2], message[3]);
+                    message[0] = SequenceGrant;
+                    message[6] = msn.source; message[7] = msn.destination; message[8] = msn.global;
+                    send(message[2], message);
+                    send(message[3], message);
+                    break;
                 }
-                std::any ret = this->dispatch(m);
-                this->output_queue->push(RPCResponse{m.id, std::move(ret)});
+                case Offer: case SequenceGrant:
+                    this->cuda_messages.push(message);
+                    break;
+                case RankDone:
+                    done_ranks.insert(message[2]);
+                    if (done_ranks.size() == static_cast<size_t>(this->world_size))
+                        for (int rank = 0; rank < this->world_size; ++rank)
+                            send(rank, {Finished, 0, 0, 0, 0, 0, 0, 0, 0});
+                    break;
+                case Finished:
+                    this->finished = true;
+                    return;
+                case Failed:
+                    this->fail("Distributed tensor loading failed on rank " + std::to_string(message[2]));
+                    break;
+                default: throw std::logic_error("unknown loader control message");
             }
-            catch (...) {
-                auto error = std::current_exception();
-                this->set_fatal_error(error);
-                this->output_queue->push(RPCResponse{m.id, std::any(error)});
-            }
-            continue;
+            progress = true;
         }
-
-        try {
-            this->try_step();
+        if (!sent_done && this->io_done && this->cuda_done) {
+            send(0, {RankDone, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            sent_done = true;
+            progress = true;
         }
-        catch (...) {
-            this->set_fatal_error(std::current_exception());
-        }
+        if (!progress) std::this_thread::yield();
     }
-}
-
-void run_loader(unique_ptr<SPSCQueue<RPCRequest>> input_queue, std::shared_ptr<SPSCQueue<RPCResponse>> output_queue) {
-    try {
-        Loader loader(std::move(input_queue), std::move(output_queue));
-        loader.run();
-    }
-    catch (const std::exception &e) {
-        fprintf(stderr, "Loader thread exception: %s\n", e.what());
-    }
+    if (this->failed)
+        for (int rank = 0; rank < this->world_size; ++rank)
+            if (rank != this->rank) this->outgoing.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
+    this->finished = true;
 }
 
 } // namespace instanttensor

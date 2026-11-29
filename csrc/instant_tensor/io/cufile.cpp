@@ -1,4 +1,4 @@
-#include <instant_tensor/loader.hpp>
+#include <instant_tensor/io/context.hpp>
 #include <instant_tensor/dl_binding/cufile_binding.hpp>
 #include <cerrno>
 #include <chrono>
@@ -54,9 +54,9 @@ public:
     void close_files() override;
     void init_buffer() override;
     void destroy_buffer() override;
-    IORequest post_read_chunk(const ChunkIOParams &p) override;
+    IOSubmitStatus start_read_chunk(chunk_id_t id) override;
     void init_worker() override {
-        CUDA_CHECK(cudaSetDevice(this->loader.device_idx));
+        CUDA_CHECK(cudaSetDevice(this->context.device_idx));
     }
 };
 
@@ -66,9 +66,9 @@ bool cufile_available(){// best-effort check
 
 void CuFileBackend::open_files() {
     cufile_context_initializer->initialize();
-    this->file_handles.resize(this->loader.file_info.size());
-    for (size_t i = 0; i < this->loader.file_info.size(); ++i) {
-        FileInfo &f = this->loader.file_info[i];
+    this->file_handles.resize(this->context.file_info.size());
+    for (size_t i = 0; i < this->context.file_info.size(); ++i) {
+        FileInfo &f = this->context.file_info[i];
         f.fd = ::open(f.filename.c_str(), O_RDONLY | O_DIRECT);
         if (f.fd < 0) {
             throw std::runtime_error("Failed to open file: " + f.filename);
@@ -87,64 +87,48 @@ void CuFileBackend::open_files() {
 
 void CuFileBackend::close_files() {
     for (size_t i = 0; i < this->file_handles.size(); ++i) {
-        const FileInfo &f = this->loader.file_info[i];
-        cuFileHandleDeregister(this->file_handles[i]);
+        const FileInfo &f = this->context.file_info[i];
+        if (this->file_handles[i]) cuFileHandleDeregister(this->file_handles[i]);
         ::close(f.fd);
     }
 }
 
 void CuFileBackend::init_buffer() {
-    CUFILE_CHECK(cuFileBufRegister(this->loader.device_buffer, this->loader.buffer_size, 0));
+    CUFILE_CHECK(cuFileBufRegister(this->context.device_buffer, this->context.buffer_size, 0));
 }
 
 void CuFileBackend::destroy_buffer() {
-    CUFILE_CHECK(cuFileBufDeregister(this->loader.device_buffer));
+    CUFILE_CHECK(cuFileBufDeregister(this->context.device_buffer));
 }
 
-IORequest CuFileBackend::post_read_chunk(const ChunkIOParams &p) {
-    chunk_id_t chunk_id = p.chunk_id;
-    CUfileHandle_t handle = this->file_handles[p.chunk.file_index];
-    size_t file_offset = p.chunk.io_state.rank_file_offset;
-    size_t device_offset = p.chunk.device_buffer_offset + (file_offset - p.chunk.file_offset);
-    size_t logical_size = p.chunk.io_state.rank_size;
-    int io_req_id = this->loader.next_loader_task_id();
-    auto io_start = [=]() {
-        if (logical_size > 0) {
-            this->worker_threads->submit(io_req_id, [=]() {
-                size_t bytes_completed = 0;
-                while (bytes_completed < logical_size) {
-                    size_t remaining = logical_size - bytes_completed;
-                    // cuFile supports unaligned ranges on O_DIRECT files, including retry tails.
-                    ssize_t ret = cuFileRead(handle, this->loader.device_buffer, remaining,
-                        file_offset + bytes_completed, device_offset + bytes_completed);
-                    if (ret < 0) {
-                        std::string detail = ret == -1 ? std::strerror(errno) : CUFILE_ERRSTR(-ret);
-                        throw std::runtime_error("cuFileRead failed: " + detail);
-                    }
-                    if (ret == 0) {
-                        throw std::runtime_error(
-                            "Unexpected cuFile short read at EOF: chunk_id=" +
-                            std::to_string(chunk_id) + ", bytes_completed=" +
-                            std::to_string(bytes_completed) + ", logical_size=" +
-                            std::to_string(logical_size));
-                    }
-                    if (static_cast<size_t>(ret) > remaining) {
-                        throw std::runtime_error("cuFileRead returned too many bytes");
-                    }
-                    bytes_completed += static_cast<size_t>(ret);
-                }
-            });
-        } else {
-            return IOSubmitStatus::Completed;
+IOSubmitStatus CuFileBackend::start_read_chunk(chunk_id_t id) {
+    const auto &chunk = this->context.chunks[id];
+    const auto &state = chunk.io_state;
+    if (!state.rank_size) return IOSubmitStatus::Completed;
+    auto handle = this->file_handles[chunk.file_index];
+    size_t file_offset = state.rank_file_offset;
+    size_t device_offset = chunk.device_buffer_offset + (file_offset - chunk.file_offset);
+    size_t logical_size = state.rank_size;
+    this->worker_threads->submit(state.io_request_id, [=]() {
+        size_t completed = 0;
+        while (completed < logical_size) {
+            // cuFile supports unaligned ranges on O_DIRECT files, including retry tails.
+            ssize_t result = cuFileRead(handle, this->context.device_buffer, logical_size - completed,
+                                       file_offset + completed, device_offset + completed);
+            if (result < 0) {
+                throw std::runtime_error("cuFileRead failed: " +
+                    std::string(result == -1 ? std::strerror(errno) : CUFILE_ERRSTR(-result)));
+            }
+            if (!result || static_cast<size_t>(result) > logical_size - completed)
+                throw std::runtime_error("Unexpected cuFile short read at EOF or invalid read length");
+            completed += result;
         }
-        return IOSubmitStatus::Submitted;
-    };
-    this->loader.io_thread->submit(io_req_id, std::move(io_start));
-    return IORequest{this->loader.io_thread.get(), io_req_id, true};
+    });
+    return IOSubmitStatus::Submitted;
 }
 
-std::unique_ptr<IOBackend> make_cufile_backend(Loader &loader) {
-    return std::make_unique<CuFileBackend>(loader);
+std::unique_ptr<IOBackend> make_cufile_backend(IOContext &context) {
+    return std::make_unique<CuFileBackend>(context);
 }
 
 } // namespace instanttensor

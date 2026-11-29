@@ -1,95 +1,77 @@
 #pragma once
 
-#include <instant_tensor/common.hpp>
-#include <instant_tensor/types.hpp>
-#include <instant_tensor/executor/io_executor.hpp>
-#include <instant_tensor/executor/cuda_executor.hpp>
-#include <instant_tensor/io/backend.hpp>
+#include <instant_tensor/io/context.hpp>
+#include <instant_tensor/pipeline/channel.hpp>
+#include <instant_tensor/pipeline/scheduling.hpp>
+#include <array>
+#include <mutex>
 
 namespace instanttensor {
 
-class Loader {// NOTE: do not use any python object in pure C++ thread
+// Fixed-size control record; ranks are communicator-local, never global IDs.
+// kind, tensor, source, destination, origin, phase, source_msn, destination_msn, global_msn
+using ControlMessage = std::array<int64_t, 9>;
+enum ControlKind { Claim=1, Claimed, Offer, SequenceRequest, SequenceGrant, RankDone, Finished, Failed, Shutdown };
+struct RoutedMessage { int rank; ControlMessage message; };
+
+struct TensorReady { size_t id; void *pointer; size_t size; };
+struct CopyJob { size_t id; size_t staging_offset; size_t device_offset; };
+struct TransferJob { size_t id; size_t offset; int peer; bool send; int64_t msn; };
+
+class Loader {
 public:
-    unique_ptr<SPSCQueue<RPCRequest>> input_queue;
-    std::shared_ptr<SPSCQueue<RPCResponse>> output_queue;
+    Loader(const vector<string>& filenames, int device, int rank, int world_size,
+                 size_t communicator, size_t staging_size, size_t device_size,
+                 size_t maximum_tensor_size, size_t chunk_size, size_t io_depth,
+                 size_t concurrency, int backend, const vector<std::array<size_t,3>>& tensors,
+                 const vector<vector<int>>& demand);
+    ~Loader();
+    TensorReady next();
+    void release(size_t id);
+    void close();
+    // Python Gloo workers bridge these two queues; all scheduling remains native.
+    std::optional<RoutedMessage> take_control();
+    void receive_control(ControlMessage message);
+    void fail(const string& message);
+    void check_error();
+    size_t storage_reads() const { return this->claimed_count.load(); }
+    int device() const { return this->io_context.device_idx; }
 
-    vector<FileInfo> file_info;
-    void *device_buffer = nullptr;       // page-aligned pointer for tensor storage
-    void *device_buffer_raw = nullptr;   // raw cudaMalloc pointer (for cudaFree)
-    void* host_buffer = nullptr; // rank-local staging windows
-    HostBufferCacheEntry host_buffer_entry = {nullptr, 0, nullptr};
-    vector<TensorMetadate> tensors;
-    vector<Chunk> chunks;
-    size_t current_tensor_index = 0;
-    // Declared before the executors so their workers cannot outlive this storage.
-    IOWorkerDriver::Statistics io_stats;
-    CUDAWorkerDriver::Statistics cuda_stats;
-    // Must outlive IO/CUDA executors and the callbacks that reference it.
-    unique_ptr<IOBackend> io_backend;
-    unique_ptr<IOExecutor> io_thread;
-    unique_ptr<CUDAExecutor> cuda_executor;
-    cudaStream_t cuda_stream = nullptr;
-    cudaStream_t nccl_stream = nullptr;
-    vector<cudaEvent_t> cuda_events;
-    size_t world_chunk_alignment = 0;
-    size_t rank_chunk_size = 0;
-    size_t world_chunk_size = 0;
-    size_t rank_alignment = 0;
-    // must >= sizeof(dtype) for any dtype, torch.complex128.itemsize == 16
-    const size_t first_tensor_alignment = 16;
-    // NOTE: cudaHostRegisterMapped can be automatically determined.
-    int cuda_host_register_flags = 0;
-    // size_t prev_file_index = (size_t)-1;
+private:
+    IOContext io_context;
+    vector<TensorInfo> tensors;
+    int rank, world_size;
+    ncclComm_t communicator;
+    size_t staging_size, device_size, maximum_tensor_size;
+    void *staging_raw = nullptr, *device_raw = nullptr, *device_buffer = nullptr;
+    bool host_staging = true;
+    bool cleaned = false;
+    QueueStatistics<1> io_statistics;
+    QueueStatistics<2> cuda_statistics;
+    bool registered_host = false, backend_buffer = false, files_open = false;
+    std::thread loader_thread, io_thread, cuda_thread, copy_thread, transfer_thread;
+    std::atomic<bool> closing{false}, failed{false}, finished{false}, stopping{false};
+    std::atomic<bool> claims_done{false}, io_done{false}, cuda_done{false};
+    std::atomic<size_t> claimed_count{0};
+    std::mutex error_mutex;
+    std::exception_ptr error;
+    Channel<RoutedMessage> outgoing, cuda_control;
+    Channel<ControlMessage> incoming, cuda_messages;
+    Channel<size_t> io_tasks, io_accepted, staging_releases, user_releases;
+    Channel<CopyJob> io_ready, copy_tasks, copy_done;
+    Channel<TransferJob> transfer_tasks, transfer_done;
+    Channel<TensorReady> ready;
 
-    int device_idx = -1;
-    ncclComm_t group_communicator = nullptr;
-    int rank = -1;
-    int world_size = 0;
-    size_t buffer_size = 0;
-    size_t concurrency = 0;
-    size_t io_depth = 0;
-    Backend backend = Backend::AIO;
-
-    alignas(64)
-    atomic<bool> stop = false;
-    atomic<chunk_id_t> chunk_reading = -1;
-    atomic<chunk_id_t> chunk_read = -1;
-    std::exception_ptr fatal_error;
-
-    int loader_task_id = 0;
-
-    int next_loader_task_id();
-
-    // Constructor
-    Loader(unique_ptr<SPSCQueue<RPCRequest>> input_queue, std::shared_ptr<SPSCQueue<RPCResponse>> output_queue);
-
-    // Common methods (loader.cpp)
-    void init_buffer();
-    void destroy_buffer();
-    void init_threads();
-    void destroy_threads();
-    void compute_layout(const vector<pair<size_t, size_t>>& tensor_offsets,
-                        const vector<bool>& tensor_keep = {});
-    void open(OpenArgs args);
-    void close(CloseArgs args);
-    void post_read_chunk();
-    void poll_read_chunk();
-    void wait_read_chunk(chunk_id_t chunk_id);
-    void step();
-    bool can_step();
-    void try_step();
-    void wait_step(chunk_id_t chunk_id);
-    void* get_tensor_ptr(GetTensorArgs args);
-    void set_fatal_error(std::exception_ptr error);
-    void rethrow_fatal_error() const;
-    std::any dispatch(const RPCRequest &m);
-    void run();
-
+    void run_loader();
+    void run_io();
+    void run_cuda();
+    void run_copy();
+    void run_transfer();
+    void record_error(std::exception_ptr error);
+    void cleanup();
+    std::thread worker(void (Loader::*body)(), bool cuda);
 };
 
-// Release shared resources before Python tears down the CUDA runtime.
 void cleanup();
-
-void run_loader(unique_ptr<SPSCQueue<RPCRequest>> input_queue, std::shared_ptr<SPSCQueue<RPCResponse>> output_queue);
 
 } // namespace instanttensor

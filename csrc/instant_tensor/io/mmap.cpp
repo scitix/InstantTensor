@@ -1,4 +1,4 @@
-#include <instant_tensor/loader.hpp>
+#include <instant_tensor/io/context.hpp>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -43,13 +43,13 @@ public:
     bool needs_host_buffer() const override { return true; }
     void open_files() override;
     void close_files() override;
-    IORequest post_read_chunk(const ChunkIOParams &p) override;
+    IOSubmitStatus start_read_chunk(chunk_id_t id) override;
 };
 
 void MmapBackend::open_files() {
-    this->file_mappings.resize(this->loader.file_info.size());
-    for (size_t i = 0; i < this->loader.file_info.size(); ++i) {
-        FileInfo &f = this->loader.file_info[i];
+    this->file_mappings.resize(this->context.file_info.size());
+    for (size_t i = 0; i < this->context.file_info.size(); ++i) {
+        FileInfo &f = this->context.file_info[i];
         f.fd = ::open(f.filename.c_str(), O_RDONLY);
         if (f.fd < 0) {
             throw std::runtime_error("Failed to open file: " + f.filename);
@@ -67,34 +67,28 @@ void MmapBackend::open_files() {
 
 void MmapBackend::close_files() {
     for (size_t i = 0; i < this->file_mappings.size(); ++i) {
-        const FileInfo &f = this->loader.file_info[i];
+        const FileInfo &f = this->context.file_info[i];
         // NOTE: Since munmap is very slow, we defer it to exit time
-        munmaper->add(this->file_mappings[i], f.size);
+        if (this->file_mappings[i] && this->file_mappings[i] != MAP_FAILED)
+            munmaper->add(this->file_mappings[i], f.size);
         ::close(f.fd);
     }
 }
 
-IORequest MmapBackend::post_read_chunk(const ChunkIOParams &p) {
-    void *rank_src = (char*)this->file_mappings[p.chunk.file_index] + p.chunk.io_state.rank_file_offset;
-    void *rank_mid = (char*)this->loader.host_buffer + p.chunk.io_state.window_offset;
-    size_t rank_size = p.chunk.io_state.rank_size;
-    int io_req_id = this->loader.next_loader_task_id();
-    auto io_start = [=]() {
-        if (rank_size > 0) {
-            this->worker_threads->submit(io_req_id, [=]() {
-                memcpy(rank_mid, rank_src, rank_size);
-            });
-        } else {
-            return IOSubmitStatus::Completed;
-        }
-        return IOSubmitStatus::Submitted;
-    };
-    this->loader.io_thread->submit(io_req_id, std::move(io_start));
-    return IORequest{this->loader.io_thread.get(), io_req_id, false};
+IOSubmitStatus MmapBackend::start_read_chunk(chunk_id_t id) {
+    const auto &chunk = this->context.chunks[id];
+    const auto &state = chunk.io_state;
+    if (!state.rank_size) return IOSubmitStatus::Completed;
+    void *source = (char*)this->file_mappings[chunk.file_index] + state.rank_file_offset;
+    void *destination = (char*)this->context.host_buffer + state.window_offset;
+    size_t size = state.rank_size;
+    this->worker_threads->submit(state.io_request_id,
+        [source, destination, size]() { memcpy(destination, source, size); });
+    return IOSubmitStatus::Submitted;
 }
 
-std::unique_ptr<IOBackend> make_mmap_backend(Loader &loader) {
-    return std::make_unique<MmapBackend>(loader);
+std::unique_ptr<IOBackend> make_mmap_backend(IOContext &context) {
+    return std::make_unique<MmapBackend>(context);
 }
 
 } // namespace instanttensor

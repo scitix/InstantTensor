@@ -1,4 +1,4 @@
-#include <instant_tensor/loader.hpp>
+#include <instant_tensor/io/context.hpp>
 #include <cerrno>
 #include <cstring>
 
@@ -12,27 +12,27 @@ void cleanup_io_backends() {
     cleanup_mmap();
 }
 
-std::unique_ptr<IOBackend> make_io_backend(Backend backend, Loader &loader) {
+std::unique_ptr<IOBackend> make_io_backend(Backend backend, IOContext &context) {
     switch (backend) {
         case Backend::AIO:
-        case Backend::AIO_BUFFERED: return make_aio_backend(loader);
+        case Backend::AIO_BUFFERED: return make_aio_backend(context);
         case Backend::URING:
-        case Backend::URING_BUFFERED: return make_uring_backend(loader);
-        case Backend::MMAP: return make_mmap_backend(loader);
-        case Backend::CUFILE: return make_cufile_backend(loader);
-        case Backend::FGDS: return make_fgds_backend(loader);
+        case Backend::URING_BUFFERED: return make_uring_backend(context);
+        case Backend::MMAP: return make_mmap_backend(context);
+        case Backend::CUFILE: return make_cufile_backend(context);
+        case Backend::FGDS: return make_fgds_backend(context);
         default: throw std::invalid_argument("Unsupported backend: " + std::to_string(backend));
     }
 }
 
 void WorkerIOBackend::validate_config() const {
-    if (this->loader.concurrency == 0) {
+    if (this->context.concurrency == 0) {
         throw std::invalid_argument("concurrency must be greater than zero");
     }
 }
 
 void WorkerIOBackend::init_threads() {
-    this->worker_threads = std::make_unique<ThreadPoolTaskExecutor>(this->loader.concurrency,
+    this->worker_threads = std::make_unique<ThreadPoolTaskExecutor>(this->context.concurrency,
         [this]() {
             this->init_worker();
             return std::make_unique<FunctionWorkerDriver>();
@@ -60,7 +60,7 @@ void WorkerIOBackend::abort() {
 }
 
 IOCompletion IOBackend::process_read_result(chunk_id_t id, ssize_t result) {
-    Chunk &chunk = this->loader.chunks[id];
+    Chunk &chunk = this->context.chunks[id];
     ChunkIOState &state = chunk.io_state;
     IOCompletion completion{state.io_request_id, {}};
     try {
@@ -68,17 +68,20 @@ IOCompletion IOBackend::process_read_result(chunk_id_t id, ssize_t result) {
             completion.retry = true;
             return completion;
         }
-        std::string name = backend_to_string(this->loader.backend);
+        std::string name = backend_to_string(this->context.backend);
         if (result < 0) {
             throw std::runtime_error(name + " read error for chunk id: " +
                 std::to_string(id) + ", error: " + strerror(-result));
         }
-        size_t read_offset = ROUND_DOWN(state.bytes_completed, this->loader.rank_alignment);
+        size_t read_offset = ROUND_DOWN(state.bytes_completed, this->context.rank_alignment);
         size_t covered = read_offset + static_cast<size_t>(result);
         state.bytes_completed = std::min(state.rank_size,
             std::max(state.bytes_completed, covered));
         if (state.bytes_completed >= state.rank_size) {
             return completion;
+        }
+        if (result == 0) {
+            throw std::runtime_error(name + " read made no progress before the tensor ended");
         }
         completion.retry = true;
     } catch (...) {

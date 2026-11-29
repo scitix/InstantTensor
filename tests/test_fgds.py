@@ -185,13 +185,13 @@ def test_fgds_ring_buffer_reuse(ring_buffer_safetensors):
 
 
 def test_fgds_copy_false_inline_consumption(ring_buffer_safetensors):
-    """copy=False tensors are valid when consumed inline during iteration."""
+    """copy=True tensors are valid when consumed inline during iteration."""
     path, expected = ring_buffer_safetensors
     seen = {}
     with safe_open(
         path, framework="pt", device=0, backend=Backend.FGDS,
         buffer_size=8 * 1024 * 1024, chunk_size=2 * 1024 * 1024,
-        io_depth=4, copy=False,
+        io_depth=4, copy=True,
     ) as f:
         for name, tensor in f.tensors():
             seen[name] = tensor.clone().cpu()
