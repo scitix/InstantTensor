@@ -85,6 +85,10 @@ Performance depends on your hardware and workload; benchmark before choosing.
 
 InstantTensor can use a `torch.distributed` NCCL process group to coordinate loading and achieve higher throughput compared to running `safe_open` independently on each GPU.
 
+Loading exclusively borrows that group's NCCL communicator until the context
+closes. Do not run other communication on the group during loading. Normal close
+preserves the group; a runtime abort makes it unusable.
+
 Passing all files in a single `safe_open` call lets the backend plan reads across files and typically provides higher throughput than loading each file separately. This applies to both single-GPU and distributed loading.
 
 ```python
@@ -106,9 +110,9 @@ with safe_open(files, framework="pt", device=torch.cuda.current_device(), proces
 
 ### Selective loading
 
-Use `tensor_filter` to skip tensor payloads before I/O. Buffer sizing,
-`keys()`, and `total_tensor_size` include only selected tensors. Reads may
-include neighboring bytes required for page alignment.
+Use `tensor_filter` to skip tensor payloads before I/O. Buffer sizing and
+`total_tensor_size` include only selected tensors; `keys()` and `offset_keys()`
+always list all tensors. Reads may include neighboring bytes required for page alignment.
 
 ```python
 with safe_open(files, framework="pt", device=0,
@@ -149,8 +153,8 @@ variable.
 ### Tensor ownership and early exit
 
 Yielded tensors are independent clones and remain valid after the `with` block.
-`copy=False` is rejected: mutating a view into the internal pool could corrupt a
-concurrent transfer to another rank.
+`copy=False` currently warns and falls back to `copy=True`: mutating a view into
+the internal pool could corrupt a concurrent transfer to another rank.
 
 Exiting early discards unconsumed local results, but continues loading and
 forwarding until all ranks finish. Every process-group member must participate,

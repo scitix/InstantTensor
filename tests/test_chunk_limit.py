@@ -20,6 +20,7 @@ class ChunkLimitTest(unittest.TestCase):
             io_depth=1,
             max_free_mem_usage=1.0,
             backend=impl.Backend.URING,
+            buffer_size=None, staging_buffer_size=None, device_buffer_size=None,
         )
 
         with mock.patch.object(impl, "file_in_memory", return_value=False), \

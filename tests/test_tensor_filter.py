@@ -148,7 +148,13 @@ class TensorFilterTest(unittest.TestCase):
                  mock.patch.object(safe_open, "device_memory_budget", 1 << 30, create=True), \
                  mock.patch.object(safe_open, "_read_metadata", return_value=[(None, metadata, 64)]):
                 loader = safe_open("mock.safetensors", "pt", "cuda:0", load_now=False, **kwargs)
-                self.assertEqual(loader.keys(), selected)
+                self.assertEqual(loader.keys(), names)
+                self.assertEqual(loader.offset_keys(), names)
+                self.assertEqual(loader.selected_tensor_count, len(selected))
+                for name in names:
+                    dtype, shape = loader.get_tensor_metadata(name)
+                    self.assertEqual(str(dtype), 'torch.uint8')
+                    self.assertEqual(tuple(shape), (4,))
                 self.assertEqual(loader.total_tensor_size, 4 * len(selected))
                 self.assertEqual(loader.tensor_keep, [name in selected for name in names])
                 self.assertTrue(all(type(keep) is bool for keep in loader.tensor_keep))

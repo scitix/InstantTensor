@@ -75,10 +75,14 @@ def test_copy_true_survives_list_materialization(small_safetensors):
         torch.testing.assert_close(tensor.cpu(), expected[name])
 
 
-def test_copy_false_is_rejected_before_loading(small_safetensors):
-    path, _ = small_safetensors
-    with pytest.raises(ValueError, match="copy=True"):
-        safe_open(path, framework="pt", device=0, copy=False)
+def test_copy_false_warns_and_yields_independent_tensors(small_safetensors):
+    path, expected = small_safetensors
+    with pytest.warns(RuntimeWarning, match="copy=False.*overriding copy=True"):
+        with safe_open(path, framework="pt", device=0, copy=False) as loader:
+            assert loader.copy is True
+            collected = dict(loader.tensors())
+    for name, tensor in collected.items():
+        torch.testing.assert_close(tensor.cpu(), expected[name])
 
 
 def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):

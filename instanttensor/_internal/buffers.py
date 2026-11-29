@@ -1,5 +1,11 @@
 """Byte budgets for the independent staging and final-device pools."""
 from dataclasses import dataclass
+from fractions import Fraction
+
+
+# Match the native pool alignment and use the byte-weighted 90th percentile.
+tensor_alignment = 16
+staging_byte_quantile = Fraction(9, 10)
 
 
 @dataclass(frozen=True)
@@ -9,20 +15,21 @@ class BufferSizes:
     maximum_tensor: int
 
 
-def resolve_buffer_sizes(ranges, demand, *, page_size, chunk_size, io_depth,
+def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_depth,
                          staging_budget, device_budget, staging_size, device_size):
-    selected = [(offset, size) for (_, offset, size), ranks in zip(ranges, demand) if ranks]
+    selected = [(offset, size) for (_, offset, size), ranks in zip(ranges, target_ranks) if ranks]
     sizes = sorted(size for _, size in selected)
     maximum = max(sizes, default=0)
-    maximum_aligned = (maximum + 15) // 16 * 16
+    maximum_aligned = (maximum + tensor_alignment - 1) // tensor_alignment * tensor_alignment
     staging_minimum = max(
         (((offset % page_size + size + page_size - 1) // page_size * page_size)
          if size else 0 for offset, size in selected), default=0)
     total = sum(sizes)
+    quantile_threshold = staging_byte_quantile * total
     cumulative = quantile = 0
     for size in sizes:
         cumulative += size
-        if 10 * cumulative >= 9 * total:
+        if cumulative >= quantile_threshold:
             quantile = size
             break
     if staging_size is None:

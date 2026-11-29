@@ -29,7 +29,7 @@ class LoaderTimingTest(unittest.TestCase):
             log = stack.enter_context(mock.patch.object(impl, "debug_log"))
             stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=False))
             stack.enter_context(mock.patch.object(impl, "negotiate_resources",
-                side_effect=timed(2, ResourceBudget(8, 1 << 30, 1 << 30))))
+                side_effect=timed(2, ResourceBudget(8, 1 << 30, 1 << 30, 1))))
             stack.enter_context(mock.patch.object(impl, "select_distributed_backend",
                 side_effect=timed(3, impl.Backend.URING)))
             stack.enter_context(mock.patch.object(impl.safe_open, "_read_metadata",
@@ -46,9 +46,9 @@ class LoaderTimingTest(unittest.TestCase):
             loader = impl.safe_open("unused.safetensors", "pt", "cuda:0",
                 backend=impl.Backend.URING, load_now=load_now, chunk_size=4096,
                 io_depth=1, buffer_size=4096)
-            self.assertEqual(check.call_count, 2)
+            self.assertEqual(check.call_count, 1)
             yield loader, log
-            self.assertEqual(check.call_count, 2)
+            self.assertEqual(check.call_count, 1)
 
     def logged_values(self, log, prefix):
         return next(call.args[1:] for call in log.call_args_list if call.args[0].startswith(prefix))
@@ -67,9 +67,9 @@ class LoaderTimingTest(unittest.TestCase):
                         self.assertTrue(fail)
                         self.assertEqual(str(error), "consumer failed")
                     total, prepare, outside, opened, load, closed = self.logged_values(log, "Time:")
-                    self.assertEqual((prepare, outside, opened, load, closed), (18, 100, 7, 30, 11))
+                    self.assertEqual((prepare, outside, opened, load, closed), (14, 100, 7, 30, 11))
                     self.assertEqual(total, prepare + outside + opened + load + closed)
-                    self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 8))
+                    self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 4))
 
     def test_throughput_counts_only_yielded_tensors(self):
         for count in (0, 1, 2):

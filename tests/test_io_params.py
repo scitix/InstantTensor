@@ -27,6 +27,8 @@ IO_ENV_VARS = [
     "INSTANTTENSOR_IO_DEPTH",
     "INSTANTTENSOR_MAX_FREE_MEM_USAGE",
     "INSTANTTENSOR_BUFFER_SIZE",
+    "INSTANTTENSOR_DEVICE_BUFFER_SIZE",
+    "INSTANTTENSOR_STAGING_BUFFER_SIZE",
 ]
 
 
@@ -100,6 +102,17 @@ class DistributedBackendSelectionTest(unittest.TestCase):
 
 
 class IOParamsTest(unittest.TestCase):
+    def test_default_depth_uses_local_sharing_not_global_group_size(self):
+        for backend, concurrency, depth in ((Backend.AIO, 0, 256), (Backend.URING, 0, 256),
+                                             (Backend.CUFILE, 16, 32), (Backend.FGDS, 8, 64)):
+            with self.subTest(backend=backend):
+                loader = self.determine_io_params(selected_backend=backend, in_memory=False,
+                    world_size=8, max_local_world_size=2)
+                self.assertEqual((loader.concurrency, loader.io_depth), (concurrency, depth))
+                explicit = self.determine_io_params(selected_backend=backend, in_memory=False,
+                    world_size=8, max_local_world_size=2, io_depth=7)
+                self.assertEqual(explicit.io_depth, 7)
+
     def test_tensor_filter_requires_string_list(self):
         for filters in ("weight", [1], lambda name: True):
             with self.subTest(filters=filters), self.assertRaises(TypeError):
@@ -120,6 +133,7 @@ class IOParamsTest(unittest.TestCase):
         selected_backend,
         in_memory,
         world_size=1,
+        max_local_world_size=None,
         chunk_size=None,
         concurrency=None,
         io_depth=None,
@@ -137,7 +151,8 @@ class IOParamsTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=in_memory))
             stack.enter_context(mock.patch.object(impl, "select_distributed_backend", return_value=selected_backend))
             stack.enter_context(mock.patch.object(impl, "negotiate_resources",
-                return_value=resources.ResourceBudget(cpus, free_bytes, free_bytes)))
+                return_value=resources.ResourceBudget(cpus, free_bytes, free_bytes,
+                    world_size if max_local_world_size is None else max_local_world_size)))
             stack.enter_context(mock.patch.object(
                 impl.torch.cuda, "get_device_properties", return_value=mock.Mock(is_integrated=False),
             ))
@@ -152,6 +167,7 @@ class IOParamsTest(unittest.TestCase):
                 io_depth=io_depth,
                 max_free_mem_usage=1.0,
                 backend=selected_backend,
+                buffer_size=None, staging_buffer_size=None, device_buffer_size=None,
             )
             loader._determine_io_params(config)
         return loader
@@ -558,7 +574,7 @@ def exercise_distributed():
                 other = Backend.URING_BUFFERED if chosen == Backend.MMAP else Backend.MMAP
                 # Backend preferences differ; resources have already been agreed.
                 candidates = [Backend.URING, chosen, other] if rank == 0 else [other, chosen]
-                with mock.patch.object(impl, "negotiate_resources", return_value=resources.ResourceBudget(8, 1 << 30, 128 << 20)), \
+                with mock.patch.object(impl, "negotiate_resources", return_value=resources.ResourceBudget(8, 1 << 30, 128 << 20, 1)), \
                      mock.patch.object(impl.dist, "all_reduce", wraps=dist.all_reduce) as reduce:
                     loader = safe_open(str(path), "pt", rank, process_group=dist.group.WORLD,
                                        backend=candidates, tensor_filter=["weight"], load_now=False)
@@ -568,7 +584,7 @@ def exercise_distributed():
                 assert loader.concurrency == (4 if chosen == Backend.MMAP else 0)
                 assert loader.io_depth == (12 if chosen == Backend.MMAP else 4)
                 actual = (loader.chunk_size, loader.io_depth, loader.concurrency,
-                          loader.buffer_size, loader.tensor_offsets, loader.tensor_keep)
+                          loader.buffer_size, loader.tensor_ranges, loader.tensor_keep)
                 outcomes = [None, None]
                 dist.all_gather_object(outcomes, actual)
                 assert outcomes[0] == outcomes[1], outcomes
@@ -586,8 +602,8 @@ def exercise_distributed():
                 loader = safe_open(str(path), "pt", rank, process_group=dist.group.WORLD,
                                    backend=Backend.MMAP, load_now=False)
             assert reduce.call_count == 4, reduce.call_count
-            # Resource negotiation and final open-parameter validation each gather once.
-            assert gather.call_count == 4, gather.call_count
+            # Resource records, open parameters, and tensor selections each gather once.
+            assert gather.call_count == 3, gather.call_count
             assert loader.concurrency == 3, loader.concurrency
             assert loader.io_depth == 9, loader.io_depth
             assert loader.host_memory_budget == 75 << 19, loader.host_memory_budget

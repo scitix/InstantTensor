@@ -60,14 +60,14 @@ def test_unaligned_explicit_pool_capacity_is_preserved():
     assert (result.staging, result.device) == (8193, 97)
 
 
-def prepared_loader(monkeypatch, **kwargs):
+def prepared_loader(monkeypatch, filename='unused', **kwargs):
     from instanttensor._internal import loader as impl
     from instanttensor._internal.resources import ResourceBudget
     monkeypatch.setattr(impl, 'file_in_memory', lambda _: False)
-    monkeypatch.setattr(impl, 'negotiate_resources', lambda *a, **k: ResourceBudget(8, 1<<30, 1<<30))
+    monkeypatch.setattr(impl, 'negotiate_resources', lambda *a, **k: ResourceBudget(8, 1<<30, 1<<30, 1))
     monkeypatch.setattr(impl, 'read_safetensors_metadata', lambda _: (None,
         {'w': {'dtype': 'I8', 'shape': [16], 'data_offsets': [0,16]}}, 128))
-    return impl.safe_open('unused', 'pt', 'cuda:0', backend=impl.Backend.MMAP,
+    return impl.safe_open(filename, 'pt', 'cuda:0', backend=impl.Backend.MMAP,
                           load_now=False, **kwargs)
 
 
@@ -97,3 +97,20 @@ def test_device_staging_uses_half_budget(monkeypatch):
         prepared_loader(monkeypatch, staging_buffer_size=(1<<29)+1)
     with pytest.raises(ValueError, match='resource budget'):
         prepared_loader(monkeypatch, device_buffer_size=(1<<29)+1)
+
+
+def test_staging_environment_and_explicit_precedence(monkeypatch):
+    monkeypatch.setenv('INSTANTTENSOR_STAGING_BUFFER_SIZE', '16384')
+    assert prepared_loader(monkeypatch).staging_buffer_size == 16384
+    assert prepared_loader(monkeypatch, staging_buffer_size=8192).staging_buffer_size == 8192
+
+
+def test_empty_files_do_not_create_tensor_ranges(monkeypatch):
+    from instanttensor._internal import loader as impl
+    metadata = {'w': {'dtype': 'I8', 'shape': [16], 'data_offsets': [0, 16]}}
+    monkeypatch.setattr(impl.safe_open, '_read_metadata', lambda _: [
+        (None, {}, 128), (None, metadata, 256), (None, {}, 512)])
+    loader = prepared_loader(monkeypatch, filename=['a', 'b', 'c'])
+    assert loader.keys() == loader.offset_keys() == ['w']
+    assert loader.tensor_ranges == [(1, 256, 16)]
+    assert loader.tensor_target_ranks == [[0]]

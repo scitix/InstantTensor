@@ -180,7 +180,7 @@ def exercise_distributed(backend):
                                  + ((leaf,) if rank == 0 else ()), True), 1000, False, 1.0)
         with mock.patch.object(resources, "query_rank_resources", return_value=local):
             budget = resources.negotiate_resources(dist.group.WORLD, device=None, max_free_mem_usage=1.0)
-        assert budget == resources.ResourceBudget(2, 400, 1000), budget
+        assert budget == resources.ResourceBudget(2, 400, 1000, 2), budget
 
         # Membership uses group ranks, including a subgroup without global rank 0.
         subgroup = dist.new_group([1], backend=backend)
@@ -189,7 +189,7 @@ def exercise_distributed(backend):
             assert all(count == 1 for count in usage.process_counts.values()), usage
             with mock.patch.object(resources, "query_rank_resources", return_value=local):
                 budget = resources.negotiate_resources(subgroup, device=None, max_free_mem_usage=1.0)
-            assert budget == resources.ResourceBudget(7, 800, 1000), budget
+            assert budget == resources.ResourceBudget(7, 800, 1000, 1), budget
     finally:
         dist.destroy_process_group()
 

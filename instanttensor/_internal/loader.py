@@ -102,6 +102,8 @@ class OpenConfig:
     io_depth: Optional[int]
     max_free_mem_usage: Optional[float]
     backend: BackendCandidates
+    staging_buffer_size: Optional[int]
+    device_buffer_size: Optional[int]
 
 
 def parse_backend(name: str) -> BackendCandidate:
@@ -220,13 +222,38 @@ def env_buffer_size():
     return int(ret) if ret is not None else None
 
 
+def env_device_buffer_size():
+    ret = os.environ.get("INSTANTTENSOR_DEVICE_BUFFER_SIZE")
+    return int(ret) if ret is not None else None
+
+
+def env_staging_buffer_size():
+    ret = os.environ.get("INSTANTTENSOR_STAGING_BUFFER_SIZE")
+    return int(ret) if ret is not None else None
+
+
 def resolve_open_config(
     chunk_size: Optional[int],
     concurrency: Optional[int],
     io_depth: Optional[int],
     max_free_mem_usage: Optional[float],
     backend: BackendCandidates,
+    *,
+    buffer_size: Optional[int],
+    staging_buffer_size: Optional[int],
+    device_buffer_size: Optional[int],
 ) -> OpenConfig:
+    if buffer_size is not None and device_buffer_size is not None:
+        raise ValueError("Specify device_buffer_size or buffer_size, not both")
+    if device_buffer_size is None and buffer_size is None:
+        device_buffer_size = env_device_buffer_size()
+        if device_buffer_size is None:
+            buffer_size = env_buffer_size()
+    if buffer_size is not None:
+        warnings.warn("buffer_size is deprecated; use device_buffer_size", DeprecationWarning, stacklevel=3)
+        device_buffer_size = buffer_size
+    if staging_buffer_size is None:
+        staging_buffer_size = env_staging_buffer_size()
     return OpenConfig(
         chunk_size=chunk_size if chunk_size is not None else env_chunk_size(),
         concurrency=concurrency if concurrency is not None else env_concurrency(),
@@ -237,6 +264,8 @@ def resolve_open_config(
             else env_max_free_mem_usage()
         ),
         backend=backend if backend is not None else env_backend(),
+        staging_buffer_size=None if staging_buffer_size is None else int(staging_buffer_size),
+        device_buffer_size=None if device_buffer_size is None else int(device_buffer_size),
     )
 
 # runai reference: https://github.com/run-ai/runai-model-streamer/blob/0.15.6/py/runai_model_streamer/runai_model_streamer/safetensors_streamer/safetensors_pytorch.py
@@ -430,7 +459,7 @@ class safe_open:
     """Load safetensors onto a GPU, optionally sharing storage reads across ranks.
 
     ``tensors()`` yields independent tensors in readiness order. ``keys()`` and
-    ``offset_keys()`` enumerate the selected names in static file-offset order.
+    ``offset_keys()`` enumerate all names in static file-offset order.
     Use a context manager: exiting early finishes outstanding loading and
     forwarding, and waits for the other ranks before releasing the pools.
 
@@ -441,7 +470,9 @@ class safe_open:
         device: CUDA device accepted by ``torch.device``.
         process_group: Optional PyTorch process group. All members must enter
             with identical file metadata and configuration, except for their
-            tensor selections and local GPU indices.
+            tensor selections and local GPU indices. Loading exclusively borrows
+            its NCCL communicator until close; do not use this group for other
+            communication during loading. A runtime abort invalidates the group.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
             from tensor sizes, IO depth and the memory budget.
             Uses pinned host memory, or device memory with CUFILE/FGDS.
@@ -462,8 +493,9 @@ class safe_open:
             scaled host budget equally between host and device.
         load_now: Start background loading immediately (default True). False
             prepares metadata/configuration and starts loading on context entry.
-        copy: Must be True. Clones isolate user mutations from concurrent NCCL
-            forwarding and remain valid after the context exits.
+        copy: False currently emits a warning and is overridden to True.
+            Clones isolate user mutations from concurrent NCCL forwarding and
+            remain valid after the context exits.
         tensor_filter: Optional name-pattern list interpreted using
             ``tensor_name_match_mode``. None selects all, [] selects none.
             Selections may differ across ranks. Each needed tensor is read once
@@ -494,21 +526,9 @@ class safe_open:
         """ 
         self.created_at = time.perf_counter()
         if not copy:
-            raise ValueError("Asymmetric loading requires copy=True to protect tensors being forwarded")
-        if buffer_size is not None and device_buffer_size is not None:
-            raise ValueError("Specify device_buffer_size or buffer_size, not both")
-        legacy_buffer_size = buffer_size
-        if device_buffer_size is None and legacy_buffer_size is None:
-            device_buffer_size = os.environ.get("INSTANTTENSOR_DEVICE_BUFFER_SIZE")
-            if device_buffer_size is None:
-                legacy_buffer_size = env_buffer_size()
-        if legacy_buffer_size is not None:
-            warnings.warn("buffer_size is deprecated; use device_buffer_size", DeprecationWarning, stacklevel=2)
-            device_buffer_size = legacy_buffer_size
-        if staging_buffer_size is None:
-            staging_buffer_size = os.environ.get("INSTANTTENSOR_STAGING_BUFFER_SIZE")
-        requested_device_size = None if device_buffer_size is None else int(device_buffer_size)
-        requested_staging_size = None if staging_buffer_size is None else int(staging_buffer_size)
+            warnings.warn("copy=False is not supported in this version; overriding copy=True "
+                          "to protect tensors being forwarded", RuntimeWarning, stacklevel=2)
+            copy = True
 
         matches_tensor = compile_name_matcher(tensor_filter, tensor_name_match_mode)
 
@@ -536,30 +556,30 @@ class safe_open:
         self.loader_handle = None
 
         self.transport = None
-        self.all_tensor_metadatas = []
         self.tensor_ranges = []
         self.ordered_tensor_metadatas = []
-        self.tensor_offsets = []
         self.tensor_keep = []
         self.iterated = False
-        self.tmp_generator = None
         self.copy = copy
+        self.distributed_metadata_read = False
         self._invalidated = False
         self.yielded_bytes = 0
 
         config = resolve_open_config(
             chunk_size, concurrency, io_depth,
-            max_free_mem_usage, backend,
+            max_free_mem_usage, backend, buffer_size=buffer_size,
+            staging_buffer_size=staging_buffer_size, device_buffer_size=device_buffer_size,
         )
         self._determine_io_params(config)
+        requested_device_size = config.device_buffer_size
+        requested_staging_size = config.staging_buffer_size
 
         metadata_started_at = time.perf_counter()
 
         meta_read_results = self._read_metadata()
 
         self.file_metadata = None
-        for f_idx, f in enumerate(self.filename):
-            file_metadata, tensor_metadata, tensor_offset = meta_read_results[f_idx]
+        for f_idx, (file_metadata, tensor_metadata, tensor_offset) in enumerate(meta_read_results):
             if file_metadata is not None:
                 self.file_metadata = file_metadata
             if file_metadata is not None and file_metadata.get("format", "pt") != "pt":
@@ -569,22 +589,17 @@ class safe_open:
             if not all(ordered_tensor_metadatas[i][1]["data_offsets"][1] == ordered_tensor_metadatas[i+1][1]["data_offsets"][0] for i in range(len(ordered_tensor_metadatas) - 1)):
                 raise ValueError("Safetensors data offsets must be contiguous")
             
-            self.tensor_offsets.extend([(f_idx, v["data_offsets"][0] + tensor_offset) for k, v in ordered_tensor_metadatas] + [(f_idx, (ordered_tensor_metadatas[-1][1]["data_offsets"][1] if ordered_tensor_metadatas else 0) + tensor_offset)])
+            self.ordered_tensor_metadatas.extend(ordered_tensor_metadatas)
             for name, metadata in ordered_tensor_metadatas:
-                self.all_tensor_metadatas.append((name, metadata))
                 begin, end = metadata["data_offsets"]
                 self.tensor_ranges.append((f_idx, tensor_offset + begin, end - begin))
-                keep = matches_tensor(name)
-                self.tensor_keep.append(keep)
-                if keep:
-                    self.ordered_tensor_metadatas.append((name, metadata))
-        
+                self.tensor_keep.append(matches_tensor(name))
 
         self.tensor_name_to_index = {k: i for i, (k, v) in enumerate(self.ordered_tensor_metadatas)}
 
-        # adjust buffer size    
-        self.tensor_sizes = [v["data_offsets"][1] - v["data_offsets"][0] for k, v in self.ordered_tensor_metadatas]
-        self.total_tensor_size = sum(self.tensor_sizes)
+        self.selected_tensor_count = sum(self.tensor_keep)
+        self.total_tensor_size = sum(size for (_, _, size), keep in
+                                     zip(self.tensor_ranges, self.tensor_keep) if keep)
         self.metadata_seconds = time.perf_counter() - metadata_started_at
 
         check_started_at = time.perf_counter()
@@ -598,14 +613,15 @@ class safe_open:
         device_budget = self.device_memory_budget // 2 if device_staging else self.device_memory_budget
         staging_budget = device_budget if device_staging else self.host_memory_budget
         sizes = resolve_buffer_sizes(
-            self.tensor_ranges, self.tensor_demand, page_size=os.sysconf('SC_PAGE_SIZE'),
+            self.tensor_ranges, self.tensor_target_ranks, page_size=os.sysconf('SC_PAGE_SIZE'),
             chunk_size=self.chunk_size, io_depth=self.io_depth,
             staging_budget=staging_budget, device_budget=device_budget,
             staging_size=requested_staging_size, device_size=requested_device_size)
         self.staging_buffer_size = sizes.staging
         self.device_buffer_size = self.buffer_size = sizes.device
         self.maximum_tensor_size = sizes.maximum_tensor
-        self._check_open_params()
+        # Budgets and target ranks are already agreed, so buffer resolution is
+        # deterministic and needs no second parameter collective.
         prepared_at = time.perf_counter()
         self.check_seconds = prepared_at - check_started_at
         self.prepare_seconds = prepared_at - self.created_at
@@ -690,12 +706,12 @@ class safe_open:
             if concurrency is None:
                 concurrency = 0
             if io_depth is None:
-                io_depth = max(512 // self.world_size, 3)
+                io_depth = max(512 // resources.max_local_world_size, 3)
         elif backend == Backend.CUFILE:
             if chunk_size is None:
                 chunk_size = 8 * 1024 * 1024
             if concurrency is None:
-                concurrency = max(32 // self.world_size, 1)
+                concurrency = max(32 // resources.max_local_world_size, 1)
             if io_depth is None:
                 io_depth = 2 * concurrency
         elif backend == Backend.FGDS:
@@ -703,7 +719,7 @@ class safe_open:
             if chunk_size is None:
                 chunk_size = 8 * 1024 * 1024
             if concurrency is None:
-                concurrency = max(16 // self.world_size, 1)
+                concurrency = max(16 // resources.max_local_world_size, 1)
             if io_depth is None:
                 io_depth = 8 * concurrency
 
@@ -736,22 +752,41 @@ class safe_open:
             record.copy_(torch.tensor(self.tensor_keep, dtype=torch.uint8, device=self.device))
             dist.all_gather_into_tensor(rows.view(-1), record, group=self.process_group)
             records = rows.tolist()
-        self.tensor_demand = [[rank for rank, record in enumerate(records) if record[tensor_index]]
-                              for tensor_index in range(len(self.tensor_keep))]
+        self.tensor_target_ranks = [[rank for rank, record in enumerate(records) if record[tensor_index]]
+                                    for tensor_index in range(len(self.tensor_keep))]
 
     def _read_metadata(self):
         error = None
         results = None
+        filenames = self.filename
+        if self.distributed_metadata_read:
+            count, remainder = divmod(len(filenames), self.world_size)
+            start = count * self.rank + min(self.rank, remainder)
+            end = start + count + (self.rank < remainder)
+            filenames = filenames[start:end]
         try:
-            with ThreadPoolExecutor(max_workers=max(1, min(16, len(self.filename)))) as workers:
-                results = list(workers.map(read_safetensors_metadata, self.filename))
+            if filenames:
+                with ThreadPoolExecutor(max_workers=min(16, len(filenames))) as workers:
+                    results = list(workers.map(read_safetensors_metadata, filenames))
+            else:
+                results = []
         except Exception as exc:
             error = exc
         if self.world_size > 1:
-            success = torch.tensor(int(error is None), dtype=torch.int32, device=self.device)
-            dist.all_reduce(success, op=dist.ReduceOp.MIN, group=self.process_group)
-            if not success.item():
+            mode = int(self.distributed_metadata_read)
+            status = torch.tensor([int(error is None), mode, -mode], dtype=torch.int32, device=self.device)
+            dist.all_reduce(status, op=dist.ReduceOp.MIN, group=self.process_group)
+            success, minimum_mode, negative_maximum_mode = status.tolist()
+            if minimum_mode != -negative_maximum_mode:
+                raise ValueError("distributed_metadata_read must be identical on every rank")
+            if not success:
                 raise RuntimeError("Safetensors metadata could not be read on every rank") from error
+            if self.distributed_metadata_read:
+                records = [None] * self.world_size
+                # Object collectives use the current CUDA device with NCCL.
+                with torch.cuda.device(self.device):
+                    dist.all_gather_object(records, results, group=self.process_group)
+                results = [item for record in records for item in record]
         elif error is not None:
             raise error
         return results
@@ -761,12 +796,12 @@ class safe_open:
             return
 
         # File offsets can exceed 4 GiB; hash uint64 values in a fixed byte order.
-        offsets = array.array('Q', (value for pair in self.tensor_offsets for value in pair))
+        ranges = array.array('Q', (value for region in self.tensor_ranges for value in region))
         if sys.byteorder != 'little':
-            offsets.byteswap()
+            ranges.byteswap()
         values = [os.sysconf('SC_PAGE_SIZE'), self.buffer_size, self.chunk_size,
                   self.concurrency, self.io_depth, self.backend.value]
-        values.extend(struct.unpack('<4q', hashlib.sha256(offsets.tobytes()).digest()))
+        values.extend(struct.unpack('<4q', hashlib.sha256(ranges.tobytes()).digest()))
         values.append(self.staging_buffer_size)
 
         rows = torch.empty((self.world_size, len(values)), dtype=torch.int64, device=self.device)
@@ -776,7 +811,7 @@ class safe_open:
         records = rows.tolist()
         fields = [('page_size', 0, 1), ('buffer_size', 1, 2), ('chunk_size', 2, 3),
                   ('concurrency', 3, 4), ('io_depth', 4, 5), ('backend', 5, 6),
-                  ('tensor_offsets', 6, 10), ('staging_buffer_size', 10, 11)]
+                  ('tensor_ranges', 6, 10), ('staging_buffer_size', 10, 11)]
         mismatched = [name for row in records[1:] if row != records[0]
                       for name, start, end in fields if row[start:end] != records[0][start:end]]
         if mismatched:
@@ -793,7 +828,7 @@ class safe_open:
                 self.filename, self.device_idx, self.rank, self.world_size, communicator,
                 self.staging_buffer_size, self.device_buffer_size, self.maximum_tensor_size,
                 self.chunk_size, self.io_depth, self.concurrency, self.backend.value,
-                self.tensor_ranges, self.tensor_demand)
+                self.tensor_ranges, self.tensor_target_ranks)
         except Exception as exc:
             error = exc
         if self.world_size > 1:
@@ -878,9 +913,9 @@ class safe_open:
         if self.iterated:
             raise RuntimeError("tensors() can only be called once")
         self.iterated = True
-        for _ in self.ordered_tensor_metadatas:
+        for _ in range(self.selected_tensor_count):
             tensor_index, capsule = self.loader_handle.next()
-            name, metadata = self.all_tensor_metadatas[tensor_index]
+            name, metadata = self.ordered_tensor_metadatas[tensor_index]
             dtype = safetensors_to_torch_dtype[metadata["dtype"]]
             view = torch.from_dlpack(capsule)
             # Release only after the clone has finished reading native storage.
@@ -932,7 +967,7 @@ class safe_open:
         
         This method returns tensor names in the order they appear in the
         safetensors file(s), sorted by their data offset. This order is
-        independent of the readiness order used by ``tensors()``.
+        independent of ``tensor_filter`` and the readiness order used by ``tensors()``.
         
         Returns:
             A list of tensor names (keys) ordered by their data offset in

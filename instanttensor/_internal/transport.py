@@ -16,12 +16,12 @@ SHUTDOWN = 9
 
 class Transport:
     def __init__(self, parent, device):
+        self.parent = parent
         self.rank = dist.get_rank(parent)
         self.world_size = dist.get_world_size(parent)
         self.device = device
-        # Contexts need a fresh rendezvous namespace on every open. Reusing
-        # new_group's membership-derived name after destruction can read stale
-        # NCCL rendezvous keys; direct backends also work for non-global subgroups.
+        # Give the new Gloo context a fresh rendezvous namespace on every open.
+        # Prefixing the parent's store also supports non-global subgroups.
         session = torch.zeros(16, dtype=torch.uint8, device=device)
         if self.rank == 0:
             session.copy_(torch.tensor(list(uuid.uuid4().bytes), dtype=torch.uint8, device=device))
@@ -30,11 +30,10 @@ class Transport:
         store = dist.distributed_c10d._get_process_group_store(parent)
         self.control_backend = dist.ProcessGroupGloo(
             dist.PrefixStore(prefix + "/control", store), self.rank, self.world_size)
-        self.backend = dist.ProcessGroupNCCL(
-            dist.PrefixStore(prefix + "/transfer", store), self.rank, self.world_size)
+        # The session collective initializes the parent's communicator on this
+        # device. Borrow it exclusively until the native pipeline has drained.
+        self.backend = parent._get_backend(device)
         with torch.cuda.device(device):
-            value = torch.zeros(1, dtype=torch.int32, device=device)
-            self.backend.allreduce([value]).wait()
             torch.cuda.current_stream(device).synchronize()
             self.communicator = self.backend._comm_ptr()
         self.threads = []
@@ -46,6 +45,8 @@ class Transport:
         with self.abort_lock:
             if not self.aborted:
                 self.aborted = True
+                # Stop outstanding native transfers. This also invalidates the
+                # caller's group; it must not be reused after a runtime failure.
                 self.backend.abort()
 
     def start(self, native):
@@ -92,6 +93,5 @@ class Transport:
     def close(self):
         for thread in self.threads:
             thread.join()
-        if not self.aborted:
-            self.backend.shutdown()
+        # The caller retains ownership of the borrowed NCCL backend.
         self.control_backend.shutdown()

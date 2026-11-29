@@ -8,9 +8,21 @@ storage reads, GPU operations, scheduling and completion tracking.
 ## Tasks and selection
 
 All ranks have identical file layouts and metadata. Python checks page size,
-IO configuration, pool sizes and a SHA-256 digest of file offsets before native
-loading. Selection masks may differ: an all-gather determines each tensor's
-sorted list of demanders. Global size statistics count the selected union once.
+IO configuration, explicit pool sizes and a SHA-256 digest of tensor file
+ranges before gathering selection masks. Selection masks may differ: an
+all-gather determines each tensor's sorted target ranks. Global size statistics
+count the selected union once. Default pool sizes are deterministic from these
+shared inputs and negotiated resource budgets, so no second check is needed.
+
+The internal `distributed_metadata_read` flag defaults to `False`: each rank
+reads all metadata in a local thread pool. Enabling it partitions files across
+ranks and gathers their metadata.
+Read errors are reported to every rank before gathering. `keys()` and
+`offset_keys()` enumerate all tensors, independently of the local selection.
+
+The resource budget includes `max_local_world_size`, the largest number of group
+members sharing a host or cgroup. Default AIO/URING depth and CUFILE/FGDS worker
+counts use this divisor instead of the global group size.
 
 Rank zero owns a task pool sorted by `tensor_bytes / demander_count`, descending,
 with stable tensor-ID ties. Each requester claims its highest-priority unclaimed
@@ -107,7 +119,13 @@ returns to its origin. On the sole high-to-low transition the destination uses
 b1; later hops remain in b1. This makes buffer dependencies increase rank within
 each phase, with only b0-to-b1 crossings, preventing a circular allocation wait.
 
-One dedicated NCCL communicator carries two-sided send/receive operations.
+The caller's NCCL communicator is borrowed for two-sided send/receive operations.
+Only the Gloo control context is newly created. The session-ID collective on the
+parent group initializes its communicator before the pointer is borrowed; no
+additional NCCL group or warmup is needed. Loading has exclusive use of this
+communicator until close, since unrelated operations would not follow the MSN
+ordering protocol.
+
 Source readiness causes an OFFER. The receiver reserves its target buffer,
 then requests a sequence assignment from rank zero. The allocator atomically
 assigns `(global_msn, source_msn, destination_msn)` and informs both endpoints.
@@ -126,17 +144,20 @@ messages cannot be silently cancelled or skipped.
 Ready tensors arrive through DLPack and are cloned in Python. The clone's stream
 is synchronized before notifying C++ that local use is complete. The native
 allocation is released only after both local use and downstream forwarding
-complete. User mutation is therefore isolated from transfers. `copy=False` is
-rejected. `tensors()` uses readiness order; static key enumeration is unchanged.
+complete. User mutation is therefore isolated from transfers. `copy=False`
+emits a warning and is overridden to `copy=True`. `tensors()` uses readiness
+order; key enumeration uses file-offset order and includes unselected tensors.
 
 Closing early stops user delivery, releases local references to discarded ready
 results, and continues all loading and forwarding. Each rank reports completion
 only after its staging allocations and final-device allocations are empty.
 Rank zero announces global completion; control workers then wake their blocking
-receivers and Python destroys the dedicated groups. Empty-selection ranks still
+receivers and Python closes the Gloo control context. Normal close does not
+shut down the borrowed NCCL backend. Empty-selection ranks still
 participate, including an empty rank zero.
 
-Detected failures are sent to peer loaders and abort the dedicated NCCL backend.
+Detected runtime failures are sent to peer loaders and abort the borrowed NCCL
+backend to stop outstanding transfers. The caller's group is then unusable.
 Accepted storage operations are drained before releasing registered memory.
 Transport failures also depend on the underlying Gloo process-group timeout;
 normal drain is not used to recover from a lost process. The caller's original

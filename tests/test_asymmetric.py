@@ -29,15 +29,19 @@ def worker():
     torch.cuda.set_device(rank)
     torch.set_num_threads(1)
     dist.init_process_group('nccl')
+    # Test coordination must not interleave collectives with the loader's
+    # native P2P operations on the borrowed NCCL communicator.
+    coordination = dist.new_group(backend='gloo')
     data = {f't{i:03}': torch.full((n,), i, dtype=torch.int32)
             for i, n in enumerate([12000, 1, 0, 100000, 39, 20000, 25000, 50000] * 3)}
     with tempfile.TemporaryDirectory() as directory:
         path = str(Path(directory) / 'weights.safetensors')
         save_file(data, path)
-        for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'early-close', 'all-empty', 'subgroup', 'forced-wrap', 'failure', 'init-failure'):
+        # Runtime failure aborts WORLD, so it must be the final scenario.
+        for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'early-close', 'all-empty', 'subgroup', 'forced-wrap', 'init-failure', 'failure'):
             group = dist.new_group([0, 2], backend='nccl') if scenario == 'subgroup' else dist.group.WORLD
             if scenario == 'subgroup' and rank == 1:
-                dist.barrier()
+                dist.barrier(coordination)
                 continue
             local_rank = dist.get_rank(group)
             world = dist.get_world_size(group)
@@ -62,8 +66,8 @@ def worker():
                 # Rank 0 has no demand. Admit rank 2's claim before rank 1 starts
                 # its transport, guaranteeing a real b0(rank2) -> b1(rank1) hop.
                 while True:
-                    claimed = torch.tensor(int(local_rank == 2 and native.storage_reads > 0), device=rank)
-                    dist.all_reduce(claimed, op=dist.ReduceOp.MAX, group=group)
+                    claimed = torch.tensor(int(local_rank == 2 and native.storage_reads > 0))
+                    dist.all_reduce(claimed, op=dist.ReduceOp.MAX, group=coordination)
                     if claimed.item():
                         break
                 if local_rank == 1:
@@ -78,8 +82,10 @@ def worker():
                         Path(path).write_bytes(b'')
                     dist.barrier(group)
                 with patch.object(Transport, 'start', start_with_wrap_source), loader:
+                    assert loader.transport.backend is group._get_backend(loader.device)
+                    assert loader.transport.communicator == loader.transport.backend._comm_ptr()
                     if scenario == 'failure':
-                        dist.barrier(group)
+                        dist.barrier(coordination)
                         if local_rank == 0:
                             loader.loader_handle.fail('injected distributed failure')
                     seen = set()
@@ -98,6 +104,14 @@ def worker():
                 caught = True
             if scenario in ('failure', 'init-failure'):
                 assert caught
+                if scenario == 'failure':
+                    assert loader.transport.aborted
+                else:
+                    # Failure before transport startup leaves the parent usable.
+                    marker = torch.tensor(1, device=rank)
+                    dist.all_reduce(marker, group=group)
+                    assert marker.item() == world
+                    save_file(data, path)
             else:
                 count = torch.tensor(loader.loader_handle.storage_reads, device=rank)
                 dist.all_reduce(count, group=group)
@@ -106,7 +120,7 @@ def worker():
                 assert count.item() == len(set().union(*map(set, selected)))
             if scenario == 'subgroup':
                 dist.destroy_process_group(group)
-            dist.barrier()
+            dist.barrier(coordination)
     dist.destroy_process_group()
 
 

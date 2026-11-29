@@ -24,15 +24,14 @@ def make_loader(process_group, device):
     loader.staging_buffer_size = 1 << 26
     loader.device_buffer_size = 1 << 26
     loader.maximum_tensor_size = 0
-    loader.tensor_ranges = []
-    loader.tensor_demand = []
+    loader.tensor_target_ranks = []
     loader.transport = None
     loader.buffer_size = 1 << 26
     loader.chunk_size = 1 << 23
     loader.concurrency = 0
     loader.io_depth = 2
     loader.backend = impl.Backend.URING
-    loader.tensor_offsets = [(0, 128), (0, (1 << 32) + 128), (1, 128), (1, 256)]
+    loader.tensor_ranges = [(0, 128, 1 << 32), (1, 128, 128)]
     loader.tensor_keep = [True, False]
     return loader
 
@@ -88,15 +87,15 @@ def exercise_distributed(backend):
         loader = make_loader(dist.group.WORLD, device)
         loader.tensor_keep = [rank == 0, rank != 0]
         loader._check_open_params()
-        loader.tensor_offsets, loader.tensor_keep = [], []
+        loader.tensor_ranges, loader.tensor_keep = [], []
         loader._check_open_params()
 
         changes = [
             ('buffer_size', 1 << 27), ('chunk_size', 1 << 22),
             ('concurrency', 1), ('io_depth', 3), ('backend', impl.Backend.AIO),
-            # Only the upper 32 bits differ, so truncating offsets would miss this.
-            ('tensor_offsets', [(0, 128), (0, 128), (1, 128), (1, 256)]),
-            ('tensor_offsets', [(0, 128)]),
+            # Only the upper 32 bits differ, so truncating ranges would miss this.
+            ('tensor_ranges', [(0, 128, 0), (1, 128, 128)]),
+            ('tensor_ranges', [(0, 128, 1 << 32)]),
             ('staging_buffer_size', 1 << 27),
             ('page_size', os.sysconf('SC_PAGE_SIZE') * 2),
         ]
