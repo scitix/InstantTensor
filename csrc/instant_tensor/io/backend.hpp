@@ -13,7 +13,6 @@ public:
     explicit IOBackend(IOContext &context) : context(context) {}
     virtual ~IOBackend() = default;
 
-    virtual void validate_config() const {}
     virtual bool needs_host_buffer() const { return false; }
     virtual void open_files() = 0;
     virtual void close_files() = 0;
@@ -42,7 +41,6 @@ public:
     using IOBackend::IOBackend;
     std::unique_ptr<ThreadPoolTaskExecutor> worker_threads;
 
-    void validate_config() const override;
     void init_threads() override;
     void destroy_threads() override;
     void poll(std::vector<IOCompletion> &completed) override;

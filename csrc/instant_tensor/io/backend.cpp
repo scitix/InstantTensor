@@ -25,14 +25,8 @@ std::unique_ptr<IOBackend> make_io_backend(Backend backend, IOContext &context) 
     }
 }
 
-void WorkerIOBackend::validate_config() const {
-    if (this->context.concurrency == 0) {
-        throw std::invalid_argument("concurrency must be greater than zero");
-    }
-}
-
 void WorkerIOBackend::init_threads() {
-    this->worker_threads = std::make_unique<ThreadPoolTaskExecutor>(this->context.concurrency,
+    this->worker_threads = std::make_unique<ThreadPoolTaskExecutor>(this->context.io_depth,
         [this]() {
             this->init_worker();
             return std::make_unique<FunctionWorkerDriver>();
@@ -73,8 +67,8 @@ IOCompletion IOBackend::process_read_result(chunk_id_t id, ssize_t result) {
             throw std::runtime_error(name + " read error for chunk id: " +
                 std::to_string(id) + ", error: " + strerror(-result));
         }
-        size_t read_offset = ROUND_DOWN(state.bytes_completed, this->context.rank_alignment);
-        size_t covered = read_offset + static_cast<size_t>(result);
+        size_t aligned_retry_offset = ROUND_DOWN(state.bytes_completed, this->context.io_alignment);
+        size_t covered = aligned_retry_offset + static_cast<size_t>(result);
         state.bytes_completed = std::min(state.rank_size,
             std::max(state.bytes_completed, covered));
         if (state.bytes_completed >= state.rank_size) {

@@ -12,6 +12,8 @@
 
 namespace instanttensor {
 
+constexpr size_t TENSOR_ALIGNMENT = 16;
+
 template<size_t N> class QueueStatistics {
     using Clock = std::chrono::steady_clock;
     std::array<size_t, N> counts{};
@@ -54,12 +56,12 @@ public:
         for (auto it = this->free_ranges.begin(); it != this->free_ranges.end(); ++it) {
             size_t padding = (alignment - it->first % alignment) % alignment;
             if (padding > it->second || size > it->second - padding) continue;
-            size_t start = it->first, length = it->second, offset = start + padding;
+            size_t start = it->first, length = it->second, aligned_offset = start + padding;
             this->free_ranges.erase(it);
             if (padding) this->free_ranges.emplace(start, padding);
-            if (length > padding + size) this->free_ranges.emplace(offset + size, length - padding - size);
-            this->allocated.emplace(offset, size);
-            return offset;
+            if (length > padding + size) this->free_ranges.emplace(aligned_offset + size, length - padding - size);
+            this->allocated.emplace(aligned_offset, size);
+            return aligned_offset;
         }
         return std::nullopt;
     }
@@ -94,8 +96,8 @@ private:
 };
 
 struct TensorInfo {
-    size_t file, offset, size;
-    std::vector<int> ranks;
+    size_t file_index, file_offset, size;
+    std::vector<int> target_ranks;
 };
 
 class TensorTaskPool {
@@ -103,12 +105,12 @@ public:
     TensorTaskPool(const std::vector<TensorInfo>& tensors, size_t world_size)
         : claimed(tensors.size(), false), ordered(world_size), positions(world_size, 0) {
         for (size_t id = 0; id < tensors.size(); ++id)
-            for (int rank : tensors[id].ranks) this->ordered.at(rank).push_back(id);
+            for (int rank : tensors[id].target_ranks) this->ordered.at(rank).push_back(id);
         for (auto& tasks : this->ordered) {
             std::stable_sort(tasks.begin(), tasks.end(), [&](size_t a, size_t b) {
                 // Exact rational comparison; avoid precision loss for huge files.
-                return static_cast<unsigned __int128>(tensors[a].size) * tensors[b].ranks.size() >
-                       static_cast<unsigned __int128>(tensors[b].size) * tensors[a].ranks.size();
+                return static_cast<unsigned __int128>(tensors[a].size) * tensors[b].target_ranks.size() >
+                       static_cast<unsigned __int128>(tensors[b].size) * tensors[a].target_ranks.size();
             });
         }
     }

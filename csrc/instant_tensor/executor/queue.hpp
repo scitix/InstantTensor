@@ -45,46 +45,46 @@ public:
 
     void push(const T& value) {
         T copy(value);
-        push(std::move(copy));
+        this->push(std::move(copy));
     }
 
     void push(T&& value) {
-        while (!q.try_push(std::move(value))) {
+        while (!this->q.try_push(std::move(value))) {
             std::this_thread::yield();
         }
     }
 
     void pop(T& result) {
-        while (!q.try_pop(result)) {
+        while (!this->q.try_pop(result)) {
             std::this_thread::yield();
         }
     }
 
     void pop() {
         T discarded;
-        pop(discarded);
+        this->pop(discarded);
     }
 
     bool try_push(const T& value) {
         T copy(value);
-        return q.try_push(std::move(copy));
+        return this->q.try_push(std::move(copy));
     }
 
     bool try_push(T&& value) {
-        return q.try_push(std::move(value));
+        return this->q.try_push(std::move(value));
     }
 
     bool try_pop(T& result) {
-        return q.try_pop(result);
+        return this->q.try_pop(result);
     }
 
     bool try_pop() {
         T discarded;
-        return try_pop(discarded);
+        return this->try_pop(discarded);
     }
 
     bool empty() const {
-        return q.was_empty();
+        return this->q.was_empty();
     }
 };
 

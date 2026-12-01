@@ -159,9 +159,9 @@ void check_read(bool aio, std::deque<int> results, size_t logical,
     reset(); read_results = std::move(results); submit_results = std::move(submissions);
     IOContext context;
     context.backend = aio ? Backend::AIO : Backend::URING;
-    context.io_depth = 4; context.rank_chunk_size = 16384; context.rank_alignment = 4096;
+    context.io_depth = 4; context.chunk_size = 16384; context.io_alignment = 4096;
     std::vector<char> memory(65536);
-    context.host_buffer = memory.data();
+    context.host_staging_buffer = memory.data();
     context.file_info.push_back({"unused", -1, 65536});
     context.chunks.resize(4);
     auto &chunk = context.chunks[2];

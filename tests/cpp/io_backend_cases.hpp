@@ -13,15 +13,41 @@ void check_worker_device_setup() {
         return cudaSuccess;
     };
     for (Backend kind : {Backend::AIO, Backend::MMAP, Backend::CUFILE, Backend::FGDS}) {
-        IOContext loader;
-        loader.backend = kind;
-        loader.device_idx = 7;
-        loader.concurrency = 2;
-        loader.io_backend = make_io_backend(kind, loader);
-        worker_device_sets = 0;
-        loader.io_backend->init_threads();
-        loader.io_backend->destroy_threads();
-        assert(worker_device_sets == ((kind == Backend::CUFILE || kind == Backend::FGDS) ? 2 : 0));
+        for (size_t io_depth : {size_t(1), size_t(3)}) {
+            IOContext loader;
+            loader.backend = kind;
+            loader.device_idx = 7;
+            loader.io_depth = io_depth;
+            loader.io_backend = make_io_backend(kind, loader);
+            worker_device_sets = 0;
+            loader.io_backend->init_threads();
+            if (kind != Backend::AIO) {
+                // All io_depth synchronous operations must be able to run together,
+                // not wait behind a smaller, independently sized worker pool.
+                auto &backend = static_cast<WorkerIOBackend&>(*loader.io_backend);
+                std::atomic<size_t> entered{0};
+                std::atomic<bool> release{false};
+                for (size_t slot = 0; slot < io_depth; ++slot) {
+                    backend.worker_threads->submit(static_cast<int>(slot), [&]() {
+                        ++entered;
+                        while (!release.load()) std::this_thread::yield();
+                    });
+                }
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (entered < io_depth && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::yield();
+                bool all_running = entered == io_depth;
+                release = true;
+                loader.io_backend->destroy_threads();
+                assert(all_running);
+                std::vector<IOCompletion> completed;
+                backend.poll(completed);
+                assert(completed.size() == io_depth);
+                for (const auto &completion : completed) assert(!completion.error);
+            }
+            loader.io_backend->destroy_threads();
+            assert(worker_device_sets == ((kind == Backend::CUFILE || kind == Backend::FGDS) ? io_depth : 0));
+        }
     }
     cuda_binding::cudaSetDevice_fn = saved_device;
 }
@@ -33,7 +59,6 @@ void check_backend_factory() {
                          Backend::FGDS}) {
         loader.backend = kind;
         auto backend = make_io_backend(kind, loader);
-        bool worker = false;
         switch (kind) {
             case Backend::AIO:
             case Backend::AIO_BUFFERED:
@@ -48,26 +73,16 @@ void check_backend_factory() {
             case Backend::MMAP:
                 assert(dynamic_cast<MmapBackend*>(backend.get()));
                 assert(backend->needs_host_buffer());
-                worker = true;
                 break;
             case Backend::CUFILE:
                 assert(dynamic_cast<CuFileBackend*>(backend.get()));
                 assert(!backend->needs_host_buffer());
-                worker = true;
                 break;
             case Backend::FGDS:
                 assert(dynamic_cast<FGDSBackend*>(backend.get()));
                 assert(!backend->needs_host_buffer());
-                worker = true;
                 break;
         }
-        loader.concurrency = 0;
-        bool rejected = false;
-        try { backend->validate_config(); }
-        catch (const std::invalid_argument&) { rejected = true; }
-        assert(rejected == worker);
-        loader.concurrency = 2;
-        backend->validate_config();
     }
     bool rejected = false;
     try { make_io_backend(static_cast<Backend>(7), loader); }
@@ -77,9 +92,9 @@ void check_backend_factory() {
 
 void check_fgds_backend() {
     IOContext context;
-    context.device_idx = 7; context.concurrency = 1; context.buffer_size = 16384;
-    void *memory = aligned_alloc(PAGE_SIZE, context.buffer_size);
-    context.device_buffer = memory;
+    context.device_idx = 7; context.io_depth = 1; context.staging_size = 16384;
+    void *memory = aligned_alloc(PAGE_SIZE, context.staging_size);
+    context.aligned_device_staging_buffer = memory;
     fgds_binding::fgds_regmem_fn = [](int device, const void *ptr, size_t size, void **target) {
         assert(device == 7 && size == 16384);
         *target = const_cast<void*>(ptr); return 0;

@@ -115,14 +115,14 @@ void AIOBackend::destroy_context() {
 IOSubmitStatus AIOBackend::submit_read(chunk_id_t id) {
     Chunk &chunk = this->context.chunks[id];
     const ChunkIOState &state = chunk.io_state;
-    size_t read_offset = ROUND_DOWN(state.bytes_completed, this->context.rank_alignment);
-    size_t remaining_size = state.rank_size - read_offset;
+    size_t aligned_retry_offset = ROUND_DOWN(state.bytes_completed, this->context.io_alignment);
+    size_t remaining_size = state.rank_size - aligned_retry_offset;
     size_t window_idx = id % this->context.io_depth;
     struct iocb *iocb = this->aio_iocb_ptrs[window_idx];
     io_prep_pread(iocb, this->context.file_info[chunk.file_index].fd,
-        (char*)this->context.host_buffer + state.window_offset + read_offset,
-        ROUND_UP(remaining_size, this->context.rank_alignment),
-        state.rank_file_offset + read_offset);
+        (char*)this->context.host_staging_buffer + state.window_offset + aligned_retry_offset,
+        ROUND_UP(remaining_size, this->context.io_alignment),
+        state.rank_file_offset + aligned_retry_offset);
     iocb->data = reinterpret_cast<void*>(static_cast<uintptr_t>(id));
     int ret = io_submit(this->aio_ctx, 1, this->aio_iocb_ptrs.data() + window_idx);
     if (ret == -EAGAIN || ret == -EINTR || ret == 0) {
@@ -139,7 +139,7 @@ IOSubmitStatus AIOBackend::schedule_read(chunk_id_t id) {
     ChunkIOState &state = chunk.io_state;
     if (state.bytes_completed >= state.rank_size) {
         return IOSubmitStatus::Completed;
-    } else if (state.rank_size % this->context.rank_alignment != 0) {
+    } else if (state.rank_size % this->context.io_alignment != 0) {
         int worker_request_id = this->next_io_worker_task_id();
         this->last_page_reader_thread->submit(worker_request_id,
             [this, id]() { return this->submit_read(id); });

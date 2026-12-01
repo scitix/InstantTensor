@@ -98,7 +98,6 @@ _emitted_backend_warnings = set()
 @dataclass(frozen=True)
 class OpenConfig:
     chunk_size: Optional[int]
-    concurrency: Optional[int]
     io_depth: Optional[int]
     max_free_mem_usage: Optional[float]
     backend: BackendCandidates
@@ -205,10 +204,6 @@ def env_chunk_size():
     ret = os.environ.get("INSTANTTENSOR_CHUNK_SIZE")
     return int(ret) if ret is not None else None
 
-def env_concurrency():
-    ret = os.environ.get("INSTANTTENSOR_CONCURRENCY")
-    return int(ret) if ret is not None else None
-
 def env_io_depth():
     ret = os.environ.get("INSTANTTENSOR_IO_DEPTH")
     return int(ret) if ret is not None else None
@@ -234,7 +229,6 @@ def env_staging_buffer_size():
 
 def resolve_open_config(
     chunk_size: Optional[int],
-    concurrency: Optional[int],
     io_depth: Optional[int],
     max_free_mem_usage: Optional[float],
     backend: BackendCandidates,
@@ -256,7 +250,6 @@ def resolve_open_config(
         staging_buffer_size = env_staging_buffer_size()
     return OpenConfig(
         chunk_size=chunk_size if chunk_size is not None else env_chunk_size(),
-        concurrency=concurrency if concurrency is not None else env_concurrency(),
         io_depth=io_depth if io_depth is not None else env_io_depth(),
         max_free_mem_usage=(
             max_free_mem_usage
@@ -483,9 +476,8 @@ class safe_open:
         buffer_size: Deprecated alias for ``device_buffer_size``.
         chunk_size: Maximum storage read size, rounded up to a page, at most
             1 GiB. Tensors can span multiple reads; adjacent tensors are not merged.
-        concurrency: Worker count for MMAP, CUFILE and FGDS. Other backends
-            override positive values to zero with a warning.
         io_depth: Maximum number of outstanding storage reads on this rank.
+            Also sets the worker count for MMAP, CUFILE and FGDS.
             Independent of final GPU pool capacity; at most 1024.
         max_free_mem_usage: Fraction of negotiated host/device memory available
             for pools (default 0.5). CUFILE/FGDS split the device budget equally
@@ -516,7 +508,7 @@ class safe_open:
     """
     def __init__(self, filename: Union[str, list[str]], framework: str,
             device: Union[int, str, torch.device], process_group=None, *,
-            buffer_size: Optional[int]=None, staging_buffer_size: Optional[int]=None, device_buffer_size: Optional[int]=None, chunk_size: Optional[int]=None, concurrency: Optional[int]=None, io_depth: Optional[int]=None,
+            buffer_size: Optional[int]=None, staging_buffer_size: Optional[int]=None, device_buffer_size: Optional[int]=None, chunk_size: Optional[int]=None, io_depth: Optional[int]=None,
             max_free_mem_usage: Optional[float]=None, load_now: bool = True, copy: bool = True, backend: BackendCandidates = None,
             tensor_filter: Optional[list[str]] = None,
             tensor_name_match_mode: Literal["exact", "glob", "regex"] = "glob"):
@@ -566,7 +558,7 @@ class safe_open:
         self.yielded_bytes = 0
 
         config = resolve_open_config(
-            chunk_size, concurrency, io_depth,
+            chunk_size, io_depth,
             max_free_mem_usage, backend, buffer_size=buffer_size,
             staging_buffer_size=staging_buffer_size, device_buffer_size=device_buffer_size,
         )
@@ -619,7 +611,7 @@ class safe_open:
             staging_size=requested_staging_size, device_size=requested_device_size)
         self.staging_buffer_size = sizes.staging
         self.device_buffer_size = self.buffer_size = sizes.device
-        self.maximum_tensor_size = sizes.maximum_tensor
+        self.aligned_maximum_tensor_size = sizes.aligned_maximum_tensor_size
         # Budgets and target ranks are already agreed, so buffer resolution is
         # deterministic and needs no second parameter collective.
         prepared_at = time.perf_counter()
@@ -630,7 +622,6 @@ class safe_open:
 
     def _determine_io_params(self, config: OpenConfig):
         chunk_size = config.chunk_size
-        concurrency = config.concurrency
         io_depth = config.io_depth
         max_free_mem_usage = config.max_free_mem_usage
         backend = config.backend
@@ -668,60 +659,18 @@ class safe_open:
         self.backend_seconds = time.perf_counter() - backend_started_at
         self.device_memory_budget = avail_bytes
 
-        if concurrency is not None:
-            if concurrency < 0:
-                raise ValueError("concurrency must not be negative")
-            if backend in (Backend.MMAP, Backend.CUFILE, Backend.FGDS):
-                if concurrency == 0:
-                    raise ValueError(
-                        f"concurrency must be greater than zero for backend {backend.name}"
-                    )
-            elif concurrency > 0:
-                warnings.warn(
-                    f"Backend {backend.name} does not support concurrency; overriding "
-                    f"concurrency={concurrency} to 0.",
-                    RuntimeWarning,
-                    stacklevel=3,
-                )
-                concurrency = 0
-
-        default_concurrency = max(min(32, cpus) - 4, 1)
-        if backend == Backend.MMAP:
-            if chunk_size is None:
-                chunk_size = 2 * 1024 * 1024
-            if concurrency is None:
-                concurrency = default_concurrency
-            if io_depth is None:
-                io_depth = 3 * concurrency
-        elif backend in (Backend.URING_BUFFERED, Backend.AIO_BUFFERED):
-            if chunk_size is None:
-                chunk_size = 8 * 1024 * 1024
-            if concurrency is None:
-                concurrency = 0
-            if io_depth is None:
-                io_depth = default_concurrency
-        elif backend in (Backend.URING, Backend.AIO):
-            if chunk_size is None:
-                chunk_size = 8 * 1024 * 1024
-            if concurrency is None:
-                concurrency = 0
-            if io_depth is None:
+        default_cpu_io_depth = max(min(32, cpus - 4), 1)
+        if chunk_size is None:
+            chunk_size = (2 if backend == Backend.MMAP else 8) * 1024 * 1024
+        if io_depth is None:
+            if backend in (Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED):
+                io_depth = default_cpu_io_depth
+            elif backend in (Backend.URING, Backend.AIO):
                 io_depth = max(512 // resources.max_local_world_size, 3)
-        elif backend == Backend.CUFILE:
-            if chunk_size is None:
-                chunk_size = 8 * 1024 * 1024
-            if concurrency is None:
-                concurrency = max(32 // resources.max_local_world_size, 1)
-            if io_depth is None:
-                io_depth = 2 * concurrency
-        elif backend == Backend.FGDS:
-            # 8M chunk size is the best performance.
-            if chunk_size is None:
-                chunk_size = 8 * 1024 * 1024
-            if concurrency is None:
-                concurrency = max(16 // resources.max_local_world_size, 1)
-            if io_depth is None:
-                io_depth = 8 * concurrency
+            elif backend == Backend.CUFILE:
+                io_depth = max(32 // resources.max_local_world_size, 1)
+            elif backend == Backend.FGDS:
+                io_depth = max(16 // resources.max_local_world_size, 1)
 
         if chunk_size <= 0:
             raise ValueError("chunk_size must be greater than zero")
@@ -737,7 +686,6 @@ class safe_open:
             raise ValueError(f"io_depth must not exceed {MAX_IO_DEPTH}")
 
         self.chunk_size = aligned_chunk_size
-        self.concurrency = concurrency
         self.io_depth = io_depth
         self.backend = backend
 
@@ -800,7 +748,7 @@ class safe_open:
         if sys.byteorder != 'little':
             ranges.byteswap()
         values = [os.sysconf('SC_PAGE_SIZE'), self.buffer_size, self.chunk_size,
-                  self.concurrency, self.io_depth, self.backend.value]
+                  self.io_depth, self.backend.value]
         values.extend(struct.unpack('<4q', hashlib.sha256(ranges.tobytes()).digest()))
         values.append(self.staging_buffer_size)
 
@@ -810,8 +758,8 @@ class safe_open:
         dist.all_gather_into_tensor(rows.view(-1), record, group=self.process_group)
         records = rows.tolist()
         fields = [('page_size', 0, 1), ('buffer_size', 1, 2), ('chunk_size', 2, 3),
-                  ('concurrency', 3, 4), ('io_depth', 4, 5), ('backend', 5, 6),
-                  ('tensor_ranges', 6, 10), ('staging_buffer_size', 10, 11)]
+                  ('io_depth', 3, 4), ('backend', 4, 5),
+                  ('tensor_ranges', 5, 9), ('staging_buffer_size', 9, 10)]
         mismatched = [name for row in records[1:] if row != records[0]
                       for name, start, end in fields if row[start:end] != records[0][start:end]]
         if mismatched:
@@ -826,8 +774,8 @@ class safe_open:
         try:
             self.loader_handle = _C.Loader(
                 self.filename, self.device_idx, self.rank, self.world_size, communicator,
-                self.staging_buffer_size, self.device_buffer_size, self.maximum_tensor_size,
-                self.chunk_size, self.io_depth, self.concurrency, self.backend.value,
+                self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
+                self.chunk_size, self.io_depth, self.backend.value,
                 self.tensor_ranges, self.tensor_target_ranks)
         except Exception as exc:
             error = exc

@@ -21,14 +21,19 @@ Read errors are reported to every rank before gathering. `keys()` and
 `offset_keys()` enumerate all tensors, independently of the local selection.
 
 The resource budget includes `max_local_world_size`, the largest number of group
-members sharing a host or cgroup. Default AIO/URING depth and CUFILE/FGDS worker
-counts use this divisor instead of the global group size.
+members sharing a host or cgroup. Default AIO/URING/CUFILE/FGDS IO depths use
+this divisor instead of the global group size.
 
 Rank zero owns a task pool sorted by `tensor_bytes / demander_count`, descending,
 with stable tensor-ID ties. Each requester claims its highest-priority unclaimed
 tensor. The IO thread must allocate that tensor's staging range and acknowledge
 acceptance before the requester claims another. Allocation pressure cannot cause
 it to skip the claimed task. Each tensor is read by exactly one demander.
+
+At the Python/C++ boundary, file ranges and target ranks become one `TensorInfo`
+per tensor, with `file_index`, `file_offset`, `size`, and `target_ranks` fields.
+Control messages likewise use named fields internally; only the Python Gloo
+bridge serializes them into nine-int64 records.
 
 ## Threads and ownership
 
@@ -54,6 +59,19 @@ The CUDA manager owns the final-device allocator and tensor forwarding state.
 Two additional native workers isolate copy and NCCL submission, which can block
 inside the runtime even though their APIs submit asynchronous work.
 
+| Worker loop | Responsibility |
+| --- | --- |
+| `run_task_scheduler` | Claims, control-message routing, MSN allocation and distributed completion |
+| `run_storage_io` | Storage reads and staging allocation/reclamation |
+| `run_device_scheduler` | Final-device allocation, user delivery and forwarding dependencies |
+| `run_staging_to_device_copy` | Local H2D or D2D copies from staging to final tensor storage |
+| `run_rank_to_rank_transfer` | NCCL send/receive between ranks |
+
+Channels name their producer, consumer and payload, such as
+`staging_copy_to_io_buffer_releases` and
+`nccl_transfer_to_device_scheduler_completions`. `user_ready_tensors` delivers
+completed tensors to Python.
+
 The Python-owned Gloo workers bridge native SPSC descriptor queues using
 PyTorch's process-group API; there is no dependency on private Gloo object
 layouts or an additional libtorch link dependency. The receiving worker may
@@ -71,6 +89,8 @@ The final GPU pool consists of b0, b1, and shared capacity. Each reserved region
 fits the largest selected tensor, rounded up to 16 bytes. First-fit allocation
 splits free ranges and coalesces adjacent releases. Shared space may supplement
 either phase; neither phase borrows the other's reserved capacity.
+The aligned value is named `aligned_maximum_tensor_size` in Python and C++;
+`IOContext.staging_size` describes only the staging pool.
 
 Let M be the largest selected tensor and Q the byte-weighted 90th-percentile
 size. Q is the first size in ascending order whose cumulative bytes reach 90%
@@ -100,6 +120,13 @@ by wildcard completion polling, preventing a series of slow submissions from
 starving completions. AIO retains the last-page helper. io_uring owns SQ and CQ
 on the same thread and uses batch CQ polling. Worker backends report completion
 through their executor result queue.
+
+For MMAP/CUFILE/FGDS, the worker pool also has exactly `io_depth` threads.
+There is no independent concurrency parameter or end-to-end task-depth limit;
+staging and final-device pool capacities constrain outstanding tensors.
+MMAP and buffered AIO/URING default to `max(min(32, avail_cpus) - 4, 1)`;
+direct AIO/URING to `max(512 // max_local_world_size, 3)`; CUFILE and FGDS to
+`max(32 // max_local_world_size, 1)` and `max(16 // max_local_world_size, 1)`.
 
 AIO/io_uring retries resume at the page containing the first unread byte, safely
 rereading that page's prefix. No-progress EOF and negative permanent results
@@ -155,6 +182,10 @@ Rank zero announces global completion; control workers then wake their blocking
 receivers and Python closes the Gloo control context. Normal close does not
 shut down the borrowed NCCL backend. Empty-selection ranks still
 participate, including an empty rank zero.
+
+Construction separates `open_files`, `init_buffer` and `init_threads`. Close
+calls `destroy_threads`, `destroy_buffer` and `close_files`: it drains distributed
+work before stopping workers and releases registrations before their allocations.
 
 Detected runtime failures are sent to peer loaders and abort the borrowed NCCL
 backend to stop outstanding transfers. The caller's group is then unusable.

@@ -23,12 +23,11 @@ def make_loader(process_group, device):
     loader.loader_handle = None
     loader.staging_buffer_size = 1 << 26
     loader.device_buffer_size = 1 << 26
-    loader.maximum_tensor_size = 0
+    loader.aligned_maximum_tensor_size = 0
     loader.tensor_target_ranks = []
     loader.transport = None
     loader.buffer_size = 1 << 26
     loader.chunk_size = 1 << 23
-    loader.concurrency = 0
     loader.io_depth = 2
     loader.backend = impl.Backend.URING
     loader.tensor_ranges = [(0, 128, 1 << 32), (1, 128, 128)]
@@ -92,7 +91,7 @@ def exercise_distributed(backend):
 
         changes = [
             ('buffer_size', 1 << 27), ('chunk_size', 1 << 22),
-            ('concurrency', 1), ('io_depth', 3), ('backend', impl.Backend.AIO),
+            ('io_depth', 3), ('backend', impl.Backend.AIO),
             # Only the upper 32 bits differ, so truncating ranges would miss this.
             ('tensor_ranges', [(0, 128, 0), (1, 128, 128)]),
             ('tensor_ranges', [(0, 128, 1 << 32)]),

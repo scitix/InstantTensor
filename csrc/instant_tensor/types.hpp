@@ -81,7 +81,7 @@ struct Chunk {
     size_t size; // size of the chunk in bytes
     size_t file_index;
     size_t file_offset;
-    size_t device_buffer_offset;
+    size_t staging_buffer_offset;
     ChunkIOState io_state;
 };
 

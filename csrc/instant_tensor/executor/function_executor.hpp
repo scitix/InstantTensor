@@ -23,20 +23,20 @@ public:
     FunctionWorkerDriver() = default;
 
     bool can_add_task() const override {
-        return !pending_task.has_value();
+        return !this->pending_task.has_value();
     }
 
     void add_task(TaskItem&& task) override {
-        pending_task.emplace(std::move(task));
+        this->pending_task.emplace(std::move(task));
     }
 
     std::vector<ResultItem> process_tasks() override {
-        if (!pending_task) {
+        if (!this->pending_task) {
             return {};
         }
 
-        TaskItem task = std::move(*pending_task);
-        pending_task.reset();
+        TaskItem task = std::move(*this->pending_task);
+        this->pending_task.reset();
 
         std::any result;
         try {
@@ -52,7 +52,7 @@ public:
     }
 
     bool has_pending_tasks() const override {
-        return pending_task.has_value();
+        return this->pending_task.has_value();
     }
 
 private:
@@ -80,13 +80,13 @@ public:
       : Base(std::move(driver_factory))
     {
         if (start_executor) {
-            Base::start();
+            this->Base::start();
         }
     }
 
     template<typename F>
     void submit(int request_id, F&& fn, bool needs_result = true) {
-        Base::submit(request_id, make_task_fn(std::forward<F>(fn)), needs_result);
+        this->Base::submit(request_id, this->make_task_fn(std::forward<F>(fn)), needs_result);
     }
 
     using Base::reap;
@@ -94,21 +94,21 @@ public:
     template<typename R>
     void reap(int request_id, R& result) {
         std::any result_any;
-        Base::reap(request_id, result_any);
-        rethrow_if_error(result_any);
+        this->Base::reap(request_id, result_any);
+        this->rethrow_if_error(result_any);
         result = std::any_cast<R>(std::move(result_any));
     }
 
     void reap(int request_id) {
         std::any result;
-        Base::reap(request_id, result);
-        rethrow_if_error(result);
+        this->Base::reap(request_id, result);
+        this->rethrow_if_error(result);
     }
 
     bool try_reap(int request_id, std::any& result) {
-        bool ready = Base::try_reap(request_id, result);
+        bool ready = this->Base::try_reap(request_id, result);
         if (ready) {
-            rethrow_if_error(result);
+            this->rethrow_if_error(result);
         }
         return ready;
     }
@@ -157,13 +157,13 @@ public:
       : Base(std::move(driver_factory))
     {
         if (start_executor) {
-            Base::start(num_workers);
+            this->Base::start(num_workers);
         }
     }
 
     template<typename F>
     void submit(int request_id, F&& fn, bool needs_result = true) {
-        Base::submit(request_id, make_task_fn(std::forward<F>(fn)), needs_result);
+        this->Base::submit(request_id, this->make_task_fn(std::forward<F>(fn)), needs_result);
     }
 
     using Base::reap;
@@ -171,21 +171,21 @@ public:
     template<typename R>
     void reap(int request_id, R& result) {
         std::any result_any;
-        Base::reap(request_id, result_any);
-        rethrow_if_error(result_any);
+        this->Base::reap(request_id, result_any);
+        this->rethrow_if_error(result_any);
         result = std::any_cast<R>(std::move(result_any));
     }
 
     void reap(int request_id) {
         std::any result;
-        Base::reap(request_id, result);
-        rethrow_if_error(result);
+        this->Base::reap(request_id, result);
+        this->rethrow_if_error(result);
     }
 
     bool try_reap(int request_id, std::any& result) {
-        bool ready = Base::try_reap(request_id, result);
+        bool ready = this->Base::try_reap(request_id, result);
         if (ready) {
-            rethrow_if_error(result);
+            this->rethrow_if_error(result);
         }
         return ready;
     }

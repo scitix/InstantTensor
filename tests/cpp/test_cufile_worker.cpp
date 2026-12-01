@@ -52,11 +52,11 @@ void check(vector<ssize_t> results, const string &expected_error = "", bool empt
     auto& backend = static_cast<CuFileBackend&>(*loader.io_backend);
     backend.worker_threads = std::make_unique<ThreadPoolTaskExecutor>(1);
     char buffer[64] = {};
-    loader.device_buffer = buffer;
+    loader.aligned_device_staging_buffer = buffer;
     loader.chunks.resize(1);
     Chunk chunk{};
     chunk.file_offset = 4096;
-    chunk.device_buffer_offset = 16;
+    chunk.staging_buffer_offset = 16;
     chunk.io_state.rank_file_offset = 4096;
     chunk.io_state.rank_size = empty ? 0 : 10;
     FileInfo file{};

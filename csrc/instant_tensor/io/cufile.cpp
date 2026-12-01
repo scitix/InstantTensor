@@ -94,11 +94,11 @@ void CuFileBackend::close_files() {
 }
 
 void CuFileBackend::init_buffer() {
-    CUFILE_CHECK(cuFileBufRegister(this->context.device_buffer, this->context.buffer_size, 0));
+    CUFILE_CHECK(cuFileBufRegister(this->context.aligned_device_staging_buffer, this->context.staging_size, 0));
 }
 
 void CuFileBackend::destroy_buffer() {
-    CUFILE_CHECK(cuFileBufDeregister(this->context.device_buffer));
+    CUFILE_CHECK(cuFileBufDeregister(this->context.aligned_device_staging_buffer));
 }
 
 IOSubmitStatus CuFileBackend::start_read_chunk(chunk_id_t id) {
@@ -107,13 +107,13 @@ IOSubmitStatus CuFileBackend::start_read_chunk(chunk_id_t id) {
     if (!state.rank_size) return IOSubmitStatus::Completed;
     auto handle = this->file_handles[chunk.file_index];
     size_t file_offset = state.rank_file_offset;
-    size_t device_offset = chunk.device_buffer_offset + (file_offset - chunk.file_offset);
+    size_t device_offset = chunk.staging_buffer_offset + (file_offset - chunk.file_offset);
     size_t logical_size = state.rank_size;
     this->worker_threads->submit(state.io_request_id, [=]() {
         size_t completed = 0;
         while (completed < logical_size) {
             // cuFile supports unaligned ranges on O_DIRECT files, including retry tails.
-            ssize_t result = cuFileRead(handle, this->context.device_buffer, logical_size - completed,
+            ssize_t result = cuFileRead(handle, this->context.aligned_device_staging_buffer, logical_size - completed,
                                        file_offset + completed, device_offset + completed);
             if (result < 0) {
                 throw std::runtime_error("cuFileRead failed: " +

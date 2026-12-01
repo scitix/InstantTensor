@@ -80,7 +80,7 @@ IOSubmitStatus MmapBackend::start_read_chunk(chunk_id_t id) {
     const auto &state = chunk.io_state;
     if (!state.rank_size) return IOSubmitStatus::Completed;
     void *source = (char*)this->file_mappings[chunk.file_index] + state.rank_file_offset;
-    void *destination = (char*)this->context.host_buffer + state.window_offset;
+    void *destination = (char*)this->context.host_staging_buffer + state.window_offset;
     size_t size = state.rank_size;
     this->worker_threads->submit(state.io_request_id,
         [source, destination, size]() { memcpy(destination, source, size); });

@@ -1,4 +1,5 @@
 #include <instant_tensor/loader.hpp>
+#include <tuple>
 #include <linux/magic.h>
 #include <sys/vfs.h>
 #include <instant_tensor/python/dlpack_utils.hpp>
@@ -61,15 +62,30 @@ PYBIND11_MODULE(_C, m) {
     using std::string;
     using instanttensor::Loader;
     py::class_<Loader>(m, "Loader")
-        .def(py::init<const vector<string>&, int, int, int, size_t, size_t, size_t,
-                     size_t, size_t, size_t, size_t, int,
-                     const vector<std::array<size_t, 3>>&, const vector<vector<int>>&>(),
-             py::call_guard<py::gil_scoped_release>())
+        .def(py::init([](const vector<string>& filenames, int device, int rank, int world_size,
+                        size_t communicator, size_t staging_size, size_t device_buffer_size,
+                        size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
+                        int backend,
+                        const vector<std::tuple<size_t, size_t, size_t>>& tensor_ranges,
+                        vector<vector<int>> tensor_target_ranks) {
+            if (tensor_ranges.size() != tensor_target_ranks.size())
+                throw std::invalid_argument("tensor ranges and target ranks must have the same length");
+            vector<instanttensor::TensorInfo> tensors;
+            tensors.reserve(tensor_ranges.size());
+            for (size_t tensor_id = 0; tensor_id < tensor_ranges.size(); ++tensor_id) {
+                const auto &[file_index, file_offset, tensor_size] = tensor_ranges[tensor_id];
+                tensors.push_back({file_index, file_offset, tensor_size,
+                                   std::move(tensor_target_ranks[tensor_id])});
+            }
+            return std::make_unique<Loader>(filenames, device, rank, world_size, communicator,
+                staging_size, device_buffer_size, aligned_maximum_tensor_size,
+                chunk_size, io_depth, backend, std::move(tensors));
+        }), py::call_guard<py::gil_scoped_release>())
         .def("next", [](Loader &loader) {
-            instanttensor::TensorReady result;
+            instanttensor::UserReadyTensor result;
             { py::gil_scoped_release release; result = loader.next(); }
-            return py::make_tuple(result.id,
-                instanttensor::pack_dlpack(reinterpret_cast<uint64_t>(result.pointer),
+            return py::make_tuple(result.tensor_id,
+                instanttensor::pack_dlpack(reinterpret_cast<uint64_t>(result.data),
                     {static_cast<int64_t>(result.size)}, "int8", loader.device()));
         })
         .def("release", &Loader::release)
@@ -77,12 +93,21 @@ PYBIND11_MODULE(_C, m) {
         .def("check_error", &Loader::check_error)
         .def("fail", &Loader::fail)
         .def_property_readonly("storage_reads", &Loader::storage_reads)
-        .def("receive_control", &Loader::receive_control)
+        .def("receive_control", [](Loader &loader, const std::array<int64_t, 9>& record) {
+            const auto &[kind, tensor_id, source_rank, destination_rank, origin_rank,
+                         buffer_phase, source_msn, destination_msn, global_msn] = record;
+            loader.receive_control({kind, tensor_id, source_rank, destination_rank, origin_rank,
+                                    buffer_phase, source_msn, destination_msn, global_msn});
+        })
         .def("take_control", [](Loader &loader) -> py::object {
-            std::optional<instanttensor::RoutedMessage> message;
+            std::optional<instanttensor::RoutedControlMessage> message;
             { py::gil_scoped_release release; message = loader.take_control(); }
             if (!message) return py::none();
-            return py::make_tuple(message->rank, message->message);
+            const auto &control = message->message;
+            return py::make_tuple(message->peer_rank, std::array<int64_t, 9>{
+                control.kind, control.tensor_id, control.source_rank, control.destination_rank,
+                control.origin_rank, control.buffer_phase, control.source_msn,
+                control.destination_msn, control.global_msn});
         });
 
     m.def("backend_values", []() {

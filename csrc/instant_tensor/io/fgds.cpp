@@ -70,8 +70,8 @@ void FGDSBackend::close_files() {
 // FGDS DMA lands in the common page-aligned device staging pool. The
 // pipeline performs D2D only after the tensor's entire storage IO has completed.
 void FGDSBackend::init_buffer() {
-    this->device_staging_buffer = this->context.device_buffer;
-    this->device_staging_buffer_size = this->context.buffer_size;
+    this->device_staging_buffer = this->context.aligned_device_staging_buffer;
+    this->device_staging_buffer_size = this->context.staging_size;
     int result = fgds_regmem(this->context.device_idx, this->device_staging_buffer,
                             this->device_staging_buffer_size, &this->fgds_target_addr);
     if (result < 0) throw std::runtime_error("fgds_regmem failed: " + std::to_string(result));
@@ -96,13 +96,13 @@ IOSubmitStatus FGDSBackend::start_read_chunk(chunk_id_t id) {
     this->worker_threads->submit(state.io_request_id, [=]() {
         size_t completed = 0;
         while (completed < size) {
-            size_t tail = ROUND_DOWN(completed, this->context.rank_alignment);
-            ssize_t result = fgds_read(file, this->device_staging_buffer, offset + tail,
-                ROUND_UP(size - tail, this->context.rank_alignment), file_offset + tail);
+            size_t aligned_retry_offset = ROUND_DOWN(completed, this->context.io_alignment);
+            ssize_t result = fgds_read(file, this->device_staging_buffer, offset + aligned_retry_offset,
+                ROUND_UP(size - aligned_retry_offset, this->context.io_alignment), file_offset + aligned_retry_offset);
             if (result < 0) throw std::runtime_error("fgds_read failed: " + std::string(FGDS_ERRSTR((int)result)));
             if (result == 0)
                 throw std::runtime_error("Unexpected fgds short read before tensor end");
-            completed = std::max(completed, tail + static_cast<size_t>(result));
+            completed = std::max(completed, aligned_retry_offset + static_cast<size_t>(result));
         }
     });
     return IOSubmitStatus::Submitted;

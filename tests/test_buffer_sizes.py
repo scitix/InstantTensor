@@ -14,7 +14,7 @@ def test_default_uses_byte_weighted_quantile():
     # 18 tensors of 2 pages are 83.7% of bytes; Q is 3 pages, not 2.
     result = resolve([8192]*18 + [12288,16384])
     assert result.staging == 24576
-    assert result.maximum_tensor == 16384
+    assert result.aligned_maximum_tensor_size == 16384
     assert result.device == 32768 + (512 << 20)
 
 
@@ -29,7 +29,7 @@ def test_padding_and_dtype_alignment_are_part_of_minimum():
         resolve_buffer_sizes([(0,4095,4097)], [[0]], page_size=4096, chunk_size=4096,
             io_depth=1, staging_budget=1<<20, device_budget=1<<20,
             staging_size=4096, device_size=None)
-    assert resolve([17], device_size=64).maximum_tensor == 32
+    assert resolve([17], device_size=64).aligned_maximum_tensor_size == 32
     with pytest.raises(ValueError, match='b0 and b1'):
         resolve([17], device_size=63)
 
@@ -44,7 +44,7 @@ def test_explicit_sizes_are_preserved():
 def test_empty_union_and_zero_tensors():
     for sizes in ([],[0,0]):
         result=resolve(sizes)
-        assert result.staging==result.device==result.maximum_tensor==0
+        assert result.staging==result.device==result.aligned_maximum_tensor_size==0
 
 
 def test_union_does_not_count_filtered_or_duplicate_requests():

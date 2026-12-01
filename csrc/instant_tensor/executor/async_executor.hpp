@@ -33,14 +33,14 @@ struct ExecutorTaskItem {
     // Lifecycle side only. Builds the stop sentinel consumed by Workers.
     static ExecutorTaskItem make_stop() {
         ExecutorTaskItem task;
-        task.request_id = STOP_REQUEST_ID;
+        task.request_id = ExecutorTaskItem::STOP_REQUEST_ID;
         task.needs_result = false;
         return task;
     }
 
     // Worker side only. Returns whether this item is the stop sentinel.
     bool is_stop() const {
-        return request_id == STOP_REQUEST_ID;
+        return this->request_id == this->STOP_REQUEST_ID;
     }
 };
 
@@ -106,7 +106,7 @@ public:
 
     // Lifecycle side: joins workers before destroying queues/results.
     ~ExecutorCore() {
-        join();
+        this->join();
     }
 
     // Executors own threads and lock-free queues, so they are not copyable.
@@ -118,120 +118,120 @@ public:
     // keep a Reaper running, or bound outstanding tasks below queue capacity.
     // Otherwise task_queue and result_queue can fill each other and deadlock.
     void submit(int request_id, Payload payload, bool needs_result = true) {
-        if (request_id == STOP_REQUEST_ID) {
+        if (request_id == this->STOP_REQUEST_ID) {
             throw std::invalid_argument("request_id is reserved for stop");
         }
-        if (!started) {
+        if (!this->started) {
             throw std::logic_error("executor is not started");
         }
-        if (stop_requested) {
+        if (this->stop_requested) {
             throw std::logic_error("executor is stopped");
         }
 
         TaskItem task = TaskItem::make_task(request_id, std::move(payload), needs_result);
-        task_queue.push(std::move(task));
+        this->task_queue.push(std::move(task));
     }
 
     // Reaper side only.
     bool ready(int request_id) {
-        if (completed_results.find(request_id) != completed_results.end()) {
+        if (this->completed_results.find(request_id) != this->completed_results.end()) {
             return true;
         }
-        return cache_until_ready(request_id);
+        return this->cache_until_ready(request_id);
     }
 
     // Reaper side only.
     void wait(int request_id) {
-        while(!ready(request_id)) {
+        while(!this->ready(request_id)) {
             std::this_thread::yield();
         }
     }
 
     // Reaper side only.
     bool try_reap(int request_id, Result& result) {
-        if (take_cached_result(request_id, result)) {
+        if (this->take_cached_result(request_id, result)) {
             return true;
         }
-        return take_until_ready(request_id, result);
+        return this->take_until_ready(request_id, result);
     }
 
     // Reaper side only. Returns the raw result (including any exception payload).
     bool try_reap_any(ResultItem& result) {
-        if (!completed_results.empty()) {
-            auto it = completed_results.begin();
+        if (!this->completed_results.empty()) {
+            auto it = this->completed_results.begin();
             result = ResultItem{it->first, std::move(it->second)};
-            completed_results.erase(it);
+            this->completed_results.erase(it);
             return true;
         }
-        return result_queue.try_pop(result);
+        return this->result_queue.try_pop(result);
     }
 
     // Reaper side only.
     void reap(int request_id, Result& result) {
-        if (take_cached_result(request_id, result)) {
+        if (this->take_cached_result(request_id, result)) {
             return;
         }
 
-        while(!take_until_ready(request_id, result)) {
+        while(!this->take_until_ready(request_id, result)) {
             std::this_thread::yield();
         }
     }
 
     // Reaper side only.
     void reap(int request_id) {
-        auto it = completed_results.find(request_id);
-        if (it != completed_results.end()) {
-            completed_results.erase(it);
+        auto it = this->completed_results.find(request_id);
+        if (it != this->completed_results.end()) {
+            this->completed_results.erase(it);
             return;
         }
 
-        while(!cache_until_ready(request_id)) {
+        while(!this->cache_until_ready(request_id)) {
             std::this_thread::yield();
         }
-        completed_results.erase(request_id);
+        this->completed_results.erase(request_id);
     }
 
     // Lifecycle/Submitter side only. The caller must ensure outstanding work can
     // complete or be reaped; this never drains result_queue.
     void stop() {
-        if (!started || stop_requested) {
+        if (!this->started || this->stop_requested) {
             return;
         }
-        stop_requested = true;
+        this->stop_requested = true;
 
-        for (size_t i = 0; i < worker_count; ++i) {
+        for (size_t i = 0; i < this->worker_count; ++i) {
             TaskItem task = TaskItem::make_stop();
-            task_queue.push(std::move(task));
+            this->task_queue.push(std::move(task));
         }
     }
 
     // Lifecycle side only. Do not call concurrently with Submitter/Reaper APIs.
     void join() {
-        stop();
-        for (auto& worker_thread : worker_threads) {
+        this->stop();
+        for (auto& worker_thread : this->worker_threads) {
             if (worker_thread.joinable()) {
                 worker_thread.join();
             }
         }
-        worker_threads.clear();
+        this->worker_threads.clear();
     }
 
     // Lifecycle side: starts worker threads. Must be called before submit().
     void start(size_t num_workers) {
-        if (started) {
+        if (this->started) {
             throw std::logic_error("executor is already started");
         }
-        if (stop_requested) {
+        if (this->stop_requested) {
             throw std::logic_error("executor is stopped");
         }
         if (num_workers == 0) {
             num_workers = 1;
         }
-        started = true;
-        worker_count = num_workers;
-        worker_threads.reserve(num_workers);
+        this->started = true;
+        this->worker_count = num_workers;
+        this->worker_threads.reserve(num_workers);
         for (size_t i = 0; i < num_workers; ++i) {
-            worker_threads.emplace_back(&ExecutorCore::worker_loop, this);
+            this->worker_threads.emplace_back(&ExecutorCore::worker_loop, this);
         }
     }
 
@@ -249,19 +249,19 @@ private:
     // Worker side only.
     void worker_loop() {
         try {
-            std::unique_ptr<Driver> driver = driver_factory();
+            std::unique_ptr<Driver> driver = this->driver_factory();
 
             TaskItem task;
             while (true) {
                 bool received_task = false;
-                while (driver->can_add_task() && task_queue.try_pop(task)) {
+                while (driver->can_add_task() && this->task_queue.try_pop(task)) {
                     received_task = true;
                     if (task.is_stop()) {
                         driver->request_stop();
                         while (driver->has_pending_tasks()) {
                             std::vector<ResultItem> result_items = driver->process_tasks();
                             for (auto& result_item : result_items) {
-                                result_queue.push(std::move(result_item));
+                                this->result_queue.push(std::move(result_item));
                             }
                         }
                         return;
@@ -276,7 +276,7 @@ private:
 
                 std::vector<ResultItem> result_items = driver->process_tasks();
                 for (auto& result_item : result_items) {
-                    result_queue.push(std::move(result_item));
+                    this->result_queue.push(std::move(result_item));
                 }
             }
         }
@@ -288,12 +288,12 @@ private:
 
     // Reaper side only. Moves a cached result out of completed_results.
     bool take_cached_result(int request_id, Result& result) {
-        auto it = completed_results.find(request_id);
-        if (it == completed_results.end()) {
+        auto it = this->completed_results.find(request_id);
+        if (it == this->completed_results.end()) {
             return false;
         }
         result = std::move(it->second);
-        completed_results.erase(it);
+        this->completed_results.erase(it);
         return true;
     }
 
@@ -301,9 +301,9 @@ private:
     // true once request_id has been cached.
     bool cache_until_ready(int request_id) {
         ResultItem result_item;
-        while (result_queue.try_pop(result_item)) {
+        while (this->result_queue.try_pop(result_item)) {
             int result_request_id = result_item.request_id;
-            completed_results.emplace(result_request_id, std::move(result_item.value));
+            this->completed_results.emplace(result_request_id, std::move(result_item.value));
             if (result_request_id == request_id) {
                 return true;
             }
@@ -315,12 +315,12 @@ private:
     // true after moving request_id's result into result.
     bool take_until_ready(int request_id, Result& result) {
         ResultItem result_item;
-        while (result_queue.try_pop(result_item)) {
+        while (this->result_queue.try_pop(result_item)) {
             if (result_item.request_id == request_id) {
                 result = std::move(result_item.value);
                 return true;
             }
-            completed_results.emplace(result_item.request_id, std::move(result_item.value));
+            this->completed_results.emplace(result_item.request_id, std::move(result_item.value));
         }
         return false;
     }
@@ -349,7 +349,7 @@ public:
 
     // Lifecycle side: starts the single Worker thread.
     void start() {
-        Base::start(1);
+        this->Base::start(1);
     }
 };
 
@@ -376,7 +376,7 @@ public:
 
     // Lifecycle side: starts Worker threads.
     void start(size_t num_workers) {
-        Base::start(num_workers);
+        this->Base::start(num_workers);
     }
 };
 

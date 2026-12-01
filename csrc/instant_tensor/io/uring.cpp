@@ -260,8 +260,8 @@ void UringBackend::abort() {
 
 void UringBackend::init_buffer() {
     if(this->uring_register_buffer) {
-        void *ptr = this->context.host_buffer_entry.ptr;
-        size_t size = this->context.host_buffer_entry.size;
+        void *ptr = this->context.host_staging_buffer_entry.ptr;
+        size_t size = this->context.host_staging_buffer_entry.size;
         vector<struct iovec> iovs;
         while(size > 0) {
             size_t iov_size = std::min(size, (size_t)IO_URING_REGISTER_BUFFER_SIZE);
@@ -292,11 +292,11 @@ IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
     if (state.bytes_completed >= state.rank_size) {
         return IOSubmitStatus::Completed;
     }
-    size_t read_offset = ROUND_DOWN(state.bytes_completed, this->context.rank_alignment);
-    size_t remaining_size = state.rank_size - read_offset;
-    size_t rank_size_aligned = ROUND_UP(remaining_size, this->context.rank_alignment);
-    bool unaligned_last_page = remaining_size != rank_size_aligned;
-    void *buf = (char*)this->context.host_buffer + state.window_offset + read_offset;
+    size_t aligned_retry_offset = ROUND_DOWN(state.bytes_completed, this->context.io_alignment);
+    size_t remaining_size = state.rank_size - aligned_retry_offset;
+    size_t aligned_read_size = ROUND_UP(remaining_size, this->context.io_alignment);
+    bool unaligned_last_page = remaining_size != aligned_read_size;
+    void *buf = (char*)this->context.host_staging_buffer + state.window_offset + aligned_retry_offset;
     struct io_uring_sqe *sqe = io_uring_get_sqe(&this->uring_ring);
     if (!sqe) {
         throw std::runtime_error("io_uring SQ full");
@@ -306,22 +306,22 @@ IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
         : this->context.file_info[chunk.file_index].fd;
     int buffer_index = -1;
     if (this->uring_register_buffer) {
-        size_t left = ((char*)buf - (char*)this->context.host_buffer_entry.ptr) /
+        size_t left = ((char*)buf - (char*)this->context.host_staging_buffer_entry.ptr) /
             IO_URING_REGISTER_BUFFER_SIZE;
-        size_t right = ((char*)buf + rank_size_aligned - 1 -
-            (char*)this->context.host_buffer_entry.ptr) / IO_URING_REGISTER_BUFFER_SIZE;
+        size_t right = ((char*)buf + aligned_read_size - 1 -
+            (char*)this->context.host_staging_buffer_entry.ptr) / IO_URING_REGISTER_BUFFER_SIZE;
         if (left == right) {
             buffer_index = static_cast<int>(left);
         }
     }
     if (buffer_index != -1) {
         io_uring_prep_read_fixed(sqe, file_handle, buf,
-            static_cast<unsigned>(rank_size_aligned),
-            state.rank_file_offset + read_offset, buffer_index);
+            static_cast<unsigned>(aligned_read_size),
+            state.rank_file_offset + aligned_retry_offset, buffer_index);
     } else {
         io_uring_prep_read(sqe, file_handle, buf,
-            static_cast<unsigned>(rank_size_aligned),
-            state.rank_file_offset + read_offset);
+            static_cast<unsigned>(aligned_read_size),
+            state.rank_file_offset + aligned_retry_offset);
     }
     if (this->uring_register_file) {
         sqe->flags |= IOSQE_FIXED_FILE;

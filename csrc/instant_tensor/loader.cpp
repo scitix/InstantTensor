@@ -60,7 +60,7 @@ public:
     cudaEvent_t event = nullptr;
     GPUEvent() { CUDA_CHECK(cudaEventCreateWithFlags(&this->event, cudaEventDisableTiming)); }
     ~GPUEvent() { if (this->event) cudaEventDestroy_fn(this->event); }
-    bool ready() const {
+    bool is_complete() const {
         auto result = cudaEventQuery(this->event);
         if (cudaErrorIsNotReady(result)) return false;
         CUDA_CHECK(result);
@@ -70,284 +70,316 @@ public:
 }
 
 Loader::Loader(const vector<string>& filenames, int device, int rank, int world_size,
-    size_t communicator, size_t staging_size, size_t device_size, size_t maximum_tensor_size,
-    size_t chunk_size, size_t io_depth, size_t concurrency, int backend,
-    const vector<std::array<size_t, 3>>& tensor_ranges, const vector<vector<int>>& demand)
-    : rank(rank), world_size(world_size),
+    size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_maximum_tensor_size,
+    size_t chunk_size, size_t io_depth, int backend,
+    vector<TensorInfo> tensors)
+    : tensors(std::move(tensors)), rank(rank), world_size(world_size),
       communicator(reinterpret_cast<ncclComm_t>(communicator)), staging_size(staging_size),
-      device_size(device_size), maximum_tensor_size(maximum_tensor_size) {
+      device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size) {
     if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
-    if (world_size > 1 && (!communicator || !nccl_binding::init()))
+    if (this->world_size > 1 && (!this->communicator || !nccl_binding::init()))
         throw std::invalid_argument("distributed loading requires a NCCL communicator");
-    if (rank < 0 || rank >= world_size || !io_depth || io_depth > MAX_IO_DEPTH ||
+    if (this->rank < 0 || this->rank >= this->world_size || !io_depth || io_depth > MAX_IO_DEPTH ||
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
-        maximum_tensor_size % 16 || maximum_tensor_size > device_size / 2 ||
-        demand.size() != tensor_ranges.size())
+        this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT ||
+        this->aligned_maximum_tensor_size > this->device_buffer_size / 2)
         throw std::invalid_argument("invalid tensor pipeline configuration");
-    for (size_t i = 0; i < tensor_ranges.size(); ++i) {
-        const auto &t = tensor_ranges[i];
-        if (t[0] >= filenames.size() || t[1] > SIZE_MAX - t[2])
-            throw std::invalid_argument("invalid tensor file range");
-        if (!std::is_sorted(demand[i].begin(), demand[i].end()) ||
-            std::adjacent_find(demand[i].begin(), demand[i].end()) != demand[i].end())
-            throw std::invalid_argument("tensor demand must contain sorted unique ranks");
-        for (int peer : demand[i]) if (peer < 0 || peer >= world_size)
-            throw std::invalid_argument("invalid tensor demand rank");
-        if (!demand[i].empty() && (t[2] > maximum_tensor_size ||
-            (t[2] && ROUND_UP(t[1] % PAGE_SIZE + t[2], PAGE_SIZE) > staging_size)))
+    for (const auto &tensor : this->tensors) {
+        if (tensor.file_index >= filenames.size())
+            throw std::invalid_argument("invalid tensor file index");
+        const auto &target_ranks = tensor.target_ranks;
+        if (!std::is_sorted(target_ranks.begin(), target_ranks.end()) ||
+            std::adjacent_find(target_ranks.begin(), target_ranks.end()) != target_ranks.end())
+            throw std::invalid_argument("tensor target ranks must be sorted and unique");
+        for (int peer_rank : target_ranks) if (peer_rank < 0 || peer_rank >= this->world_size)
+            throw std::invalid_argument("invalid tensor target rank");
+        size_t padded_read_size = tensor.size
+            ? ROUND_UP(tensor.file_offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
+        if (!target_ranks.empty() && (tensor.size > this->aligned_maximum_tensor_size ||
+                                     padded_read_size > this->staging_size))
             throw std::invalid_argument("buffer cannot hold largest tensor");
-        this->tensors.push_back({t[0], t[1], t[2], demand[i]});
     }
     auto &context = this->io_context;
     context.device_idx = device;
     context.backend = static_cast<Backend>(backend);
-    context.rank_alignment = PAGE_SIZE;
-    context.rank_chunk_size = chunk_size;
+    context.io_alignment = PAGE_SIZE;
+    context.chunk_size = chunk_size;
     context.io_depth = io_depth;
-    context.concurrency = concurrency;
-    context.buffer_size = staging_size;
+    context.staging_size = this->staging_size;
     context.chunks.resize(io_depth);
     for (const auto &filename : filenames) context.file_info.push_back({filename, -1, 0});
     try {
         CUDA_CHECK(cudaSetDevice(device));
         context.io_backend = make_io_backend(context.backend, context);
-        this->host_staging = context.io_backend->needs_host_buffer();
-        context.io_backend->validate_config();
-        this->files_open = true;
-        context.io_backend->open_files();
-        for (const auto &t : this->tensors)
-            if (t.offset + t.size > static_cast<size_t>(context.file_info[t.file].size))
-                throw std::runtime_error("Tensor extends beyond end of file");
-        CUDA_CHECK(cudaMalloc(&this->device_raw, std::max(device_size, size_t(16))));
-        this->device_buffer = this->device_raw;
-        if (staging_size) {
-            if (this->host_staging) {
-                context.host_buffer_entry = host_buffer_cache->get(staging_size);
-                if (!context.host_buffer_entry.ptr) {
-                    if (posix_memalign(&this->staging_raw, PAGE_SIZE, staging_size)) throw std::bad_alloc();
-                    CUDA_CHECK(cudaHostRegister(this->staging_raw, staging_size, 0));
-                    context.host_buffer_entry = {this->staging_raw, staging_size, [](void *pointer) {
-                        CUDA_CHECK(cudaHostUnregister(pointer));
-                        free(pointer);
-                    }};
-                }
-                this->registered_host = true;
-                this->staging_raw = context.host_buffer_entry.ptr;
-                context.host_buffer = this->staging_raw;
-            } else {
-                CUDA_CHECK(cudaMalloc(&this->staging_raw, staging_size + PAGE_SIZE - 1));
-                context.device_buffer = aligned_pointer(this->staging_raw, PAGE_SIZE);
-            }
-            context.io_backend->init_buffer();
-            this->backend_buffer = true;
-        }
-        context.io_backend->init_threads();
-        this->io_thread = this->worker(&Loader::run_io, false);
-        this->copy_thread = this->worker(&Loader::run_copy, true);
-        this->transfer_thread = this->worker(&Loader::run_transfer, true);
-        this->cuda_thread = this->worker(&Loader::run_cuda, false);
-        this->loader_thread = this->worker(&Loader::run_loader, false);
+        this->uses_host_staging = context.io_backend->needs_host_buffer();
+        this->open_files();
+        this->init_buffer();
+        this->init_threads();
     } catch (...) {
-        this->stopping = true;
-        this->cleanup();
+        this->worker_stop_requested = true;
+        this->destroy_threads();
+        this->destroy_buffer();
+        this->close_files();
         throw;
     }
+}
+
+void Loader::open_files() {
+    this->files_open = true; // Also close partially opened files on failure.
+    this->io_context.io_backend->open_files();
+    for (const auto &tensor : this->tensors) {
+        const auto &file = this->io_context.file_info[tensor.file_index];
+        if (tensor.file_offset + tensor.size > static_cast<size_t>(file.size))
+            throw std::runtime_error("Tensor extends beyond end of file");
+    }
+}
+
+void Loader::close_files() {
+    if (!this->files_open) return;
+    this->io_context.io_backend->close_files();
+    this->files_open = false;
+}
+
+void Loader::init_buffer() {
+    auto &context = this->io_context;
+    CUDA_CHECK(cudaMalloc(&this->device_allocation, std::max(this->device_buffer_size, TENSOR_ALIGNMENT)));
+    this->final_device_buffer = this->device_allocation;
+    if (this->staging_size) {
+        if (this->uses_host_staging) {
+            context.host_staging_buffer_entry = host_buffer_cache->get(this->staging_size);
+            if (!context.host_staging_buffer_entry.ptr) {
+                if (posix_memalign(&this->staging_allocation, PAGE_SIZE, this->staging_size)) throw std::bad_alloc();
+                CUDA_CHECK(cudaHostRegister(this->staging_allocation, this->staging_size, 0));
+                context.host_staging_buffer_entry = {this->staging_allocation, this->staging_size, [](void *pointer) {
+                    CUDA_CHECK(cudaHostUnregister(pointer));
+                    free(pointer);
+                }};
+            }
+            this->host_staging_registered = true;
+            this->staging_allocation = context.host_staging_buffer_entry.ptr;
+            context.host_staging_buffer = this->staging_allocation;
+        } else {
+            CUDA_CHECK(cudaMalloc(&this->staging_allocation, this->staging_size + PAGE_SIZE - 1));
+            context.aligned_device_staging_buffer = aligned_pointer(this->staging_allocation, PAGE_SIZE);
+        }
+        context.io_backend->init_buffer();
+        this->backend_buffer_initialized = true;
+    }
+}
+
+void Loader::init_threads() {
+    auto &context = this->io_context;
+    context.io_backend->init_threads();
+    this->storage_io_thread = this->start_worker_thread(&Loader::run_storage_io, false);
+    this->staging_copy_thread = this->start_worker_thread(&Loader::run_staging_to_device_copy, true);
+    this->nccl_transfer_thread = this->start_worker_thread(&Loader::run_rank_to_rank_transfer, true);
+    this->device_scheduler_thread = this->start_worker_thread(&Loader::run_device_scheduler, false);
+    this->task_scheduler_thread = this->start_worker_thread(&Loader::run_task_scheduler, false);
+}
+
+void Loader::destroy_threads() {
+    // Normal close lets the task scheduler finish the distributed drain first.
+    // Initialization failure sets worker_stop_requested before joining here.
+    if (this->task_scheduler_thread.joinable()) this->task_scheduler_thread.join();
+    this->worker_stop_requested = true;
+    for (auto *thread : {&this->storage_io_thread, &this->device_scheduler_thread,
+                         &this->staging_copy_thread, &this->nccl_transfer_thread})
+        if (thread->joinable()) thread->join();
+    if (this->io_context.io_backend) this->io_context.io_backend->destroy_threads();
 }
 
 Loader::~Loader() {
     try { this->close(); } catch (...) {}
 }
 
-std::thread Loader::worker(void (Loader::*body)(), bool cuda) {
-    return std::thread([this, body, cuda]() {
+std::thread Loader::start_worker_thread(void (Loader::*body)(), bool uses_cuda) {
+    return std::thread([this, body, uses_cuda]() {
         try {
-            if (cuda) CUDA_CHECK(cudaSetDevice(this->io_context.device_idx));
+            if (uses_cuda) CUDA_CHECK(cudaSetDevice(this->io_context.device_idx));
             (this->*body)();
         } catch (...) {
             this->record_error(std::current_exception());
-            if (body == &Loader::run_loader) {
+            if (body == &Loader::run_task_scheduler) {
                 for (int rank = 0; rank < this->world_size; ++rank)
-                    if (rank != this->rank) this->outgoing.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
-                this->finished = true;
+                    if (rank != this->rank) this->loader_to_transport_control.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
+                this->distributed_loading_finished = true;
             }
         }
     });
 }
 
 void Loader::record_error(std::exception_ptr error) {
-    std::lock_guard<std::mutex> guard(this->error_mutex);
-    if (!this->error) this->error = error;
-    this->failed.store(true);
+    std::lock_guard<std::mutex> guard(this->pipeline_error_mutex);
+    if (!this->pipeline_error) this->pipeline_error = error;
+    this->pipeline_failed.store(true);
 }
 void Loader::fail(const string& message) {
     this->record_error(std::make_exception_ptr(std::runtime_error(message)));
 }
 void Loader::check_error() {
-    if (!this->failed.load()) return;
-    std::lock_guard<std::mutex> guard(this->error_mutex);
-    std::rethrow_exception(this->error);
+    if (!this->pipeline_failed.load()) return;
+    std::lock_guard<std::mutex> guard(this->pipeline_error_mutex);
+    std::rethrow_exception(this->pipeline_error);
 }
-TensorReady Loader::next() {
-    TensorReady result;
+UserReadyTensor Loader::next() {
+    UserReadyTensor ready_tensor;
     for (;;) {
         this->check_error();
-        if (this->ready.pop(result)) return result;
-        if (this->finished || this->closing) throw std::runtime_error("No more tensors");
+        if (this->user_ready_tensors.pop(ready_tensor)) return ready_tensor;
+        if (this->distributed_loading_finished || this->user_close_requested) throw std::runtime_error("No more tensors");
         std::this_thread::yield();
     }
 }
-void Loader::release(size_t id) { this->user_releases.push(id); }
-std::optional<RoutedMessage> Loader::take_control() {
-    RoutedMessage message;
-    while (!this->outgoing.pop(message)) {
-        if (this->finished.load()) {
-            if (this->outgoing.pop(message)) return message;
+void Loader::release(size_t tensor_id) { this->user_to_device_scheduler_releases.push(tensor_id); }
+std::optional<RoutedControlMessage> Loader::take_control() {
+    RoutedControlMessage message;
+    while (!this->loader_to_transport_control.pop(message)) {
+        if (this->distributed_loading_finished.load()) {
+            if (this->loader_to_transport_control.pop(message)) return message;
             return std::nullopt;
         }
         std::this_thread::yield();
     }
     return message;
 }
-void Loader::receive_control(ControlMessage message) { this->incoming.push(message); }
+void Loader::receive_control(ControlMessage message) { this->transport_to_loader_control.push(message); }
 
 void Loader::close() {
-    this->closing = true;
-    if (this->loader_thread.joinable()) this->loader_thread.join();
-    this->stopping = true;
-    this->cleanup();
+    this->user_close_requested = true;
+    if (!this->cleaned) {
+        this->destroy_threads();
+        this->destroy_buffer();
+        this->close_files();
+        this->cleaned = true;
+        if (_env_debug()) {
+            auto io_depths = this->io_statistics.averages();
+            auto device_depths = this->cuda_statistics.averages();
+            debug_log("Average queue depth: IO=%.3f, IO_READY=%.3f, CUDA=%.3f",
+                      io_depths[0], device_depths[0], device_depths[1]);
+        }
+    }
     this->check_error();
 }
 
-void Loader::cleanup() {
-    if (this->cleaned) return;
-    for (auto *thread : {&this->io_thread, &this->cuda_thread, &this->copy_thread, &this->transfer_thread})
-        if (thread->joinable()) thread->join();
+void Loader::destroy_buffer() {
     CUDA_CHECK(cudaSetDevice(this->io_context.device_idx));
     auto &context = this->io_context;
-    if (context.io_backend) {
-        context.io_backend->destroy_threads();
-        if (this->backend_buffer) {
-            context.io_backend->destroy_buffer();
-            this->backend_buffer = false;
-        }
+    if (this->backend_buffer_initialized) {
+        context.io_backend->destroy_buffer();
+        this->backend_buffer_initialized = false;
     }
-    if (this->staging_raw) {
-        if (this->host_staging) {
-            if (this->registered_host) {
-                if (_env_cache_buffer()) host_buffer_cache->put(std::move(context.host_buffer_entry));
-                else context.host_buffer_entry.deleter(this->staging_raw);
-                context.host_buffer_entry = {nullptr, 0, nullptr};
-                this->registered_host = false;
-            } else free(this->staging_raw);
-        } else CUDA_CHECK(cudaFree(this->staging_raw));
-        this->staging_raw = nullptr;
+    if (this->staging_allocation) {
+        if (this->uses_host_staging) {
+            if (this->host_staging_registered) {
+                if (_env_cache_buffer()) host_buffer_cache->put(std::move(context.host_staging_buffer_entry));
+                else context.host_staging_buffer_entry.deleter(this->staging_allocation);
+                context.host_staging_buffer_entry = {nullptr, 0, nullptr};
+                this->host_staging_registered = false;
+            } else free(this->staging_allocation);
+        } else CUDA_CHECK(cudaFree(this->staging_allocation));
+        this->staging_allocation = nullptr;
     }
-    if (this->device_raw) {
-        CUDA_CHECK(cudaFree(this->device_raw));
-        this->device_raw = nullptr;
-    }
-    if (this->files_open) {
-        context.io_backend->close_files();
-        this->files_open = false;
-    }
-    this->cleaned = true;
-    if (_env_debug()) {
-        auto io = this->io_statistics.averages();
-        auto cuda = this->cuda_statistics.averages();
-        debug_log("Average queue depth: IO=%.3f, IO_READY=%.3f, CUDA=%.3f", io[0], cuda[0], cuda[1]);
+    if (this->device_allocation) {
+        CUDA_CHECK(cudaFree(this->device_allocation));
+        this->device_allocation = nullptr;
     }
 }
 
-void Loader::run_io() {
-    struct Read { size_t offset, allocation_size, submitted = 0, pending = 0; };
-    BufferAllocator allocator(this->staging_size);
-    std::map<size_t, Read> reads;
-    std::deque<size_t> submitting;
-    std::optional<size_t> waiting;
+void Loader::run_storage_io() {
+    struct TensorReadState { size_t staging_offset, padded_read_size, submitted_read_bytes = 0, pending_chunk_count = 0; };
+    BufferAllocator staging_allocator(this->staging_size);
+    std::map<size_t, TensorReadState> tensor_reads;
+    std::deque<size_t> tensors_awaiting_read_submission;
+    std::optional<size_t> tensor_awaiting_staging_allocation;
     auto &context = this->io_context;
-    vector<size_t> free_slots;
-    vector<size_t> slot_tensor(context.io_depth);
-    std::deque<size_t> retries;
-    for (size_t i = context.io_depth; i > 0; --i) free_slots.push_back(i - 1);
-    auto complete = [&](size_t slot) {
-        size_t id = slot_tensor[slot];
-        auto &read = reads.at(id);
-        --read.pending;
-        free_slots.push_back(slot);
-        if (!read.pending && read.submitted == read.allocation_size) {
-            this->io_ready.push({id, read.offset, 0});
+    vector<size_t> free_read_slots;
+    vector<size_t> tensor_by_read_slot(context.io_depth);
+    std::deque<size_t> read_slots_to_retry;
+    for (size_t i = context.io_depth; i > 0; --i) free_read_slots.push_back(i - 1);
+    auto finish_read_slot = [&](size_t read_slot) {
+        size_t tensor_id = tensor_by_read_slot[read_slot];
+        auto &tensor_read = tensor_reads.at(tensor_id);
+        --tensor_read.pending_chunk_count;
+        free_read_slots.push_back(read_slot);
+        if (!tensor_read.pending_chunk_count && tensor_read.submitted_read_bytes == tensor_read.padded_read_size) {
+            this->io_to_device_scheduler_ready_tensors.push({tensor_id, tensor_read.staging_offset, 0});
         }
     };
     try {
-        while (!this->stopping && !this->failed) {
-            bool progress = false;
-            size_t id;
-            while (this->staging_releases.pop(id)) {
-                auto read = reads.at(id);
-                allocator.release(read.offset, read.allocation_size);
-                reads.erase(id);
-                progress = true;
+        while (!this->worker_stop_requested && !this->pipeline_failed) {
+            bool made_progress = false;
+            size_t tensor_id;
+            while (this->staging_copy_to_io_buffer_releases.pop(tensor_id)) {
+                auto tensor_read = tensor_reads.at(tensor_id);
+                staging_allocator.release(tensor_read.staging_offset, tensor_read.padded_read_size);
+                tensor_reads.erase(tensor_id);
+                made_progress = true;
             }
-            if (!waiting && this->io_tasks.pop(id)) waiting = id;
-            if (waiting) {
-                id = *waiting;
-                const auto &tensor = this->tensors[id];
-                size_t size = tensor.size ? ROUND_UP(tensor.offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
-                if (auto offset = allocator.allocate(size, PAGE_SIZE)) {
-                    reads.emplace(id, Read{*offset, size});
-                    this->io_accepted.push(id);
-                    waiting.reset();
-                    if (size) submitting.push_back(id);
-                    else this->io_ready.push({id, *offset, 0});
-                    progress = true;
+            if (!tensor_awaiting_staging_allocation && this->loader_to_io_tensor_requests.pop(tensor_id)) tensor_awaiting_staging_allocation = tensor_id;
+            if (tensor_awaiting_staging_allocation) {
+                tensor_id = *tensor_awaiting_staging_allocation;
+                const auto &tensor = this->tensors[tensor_id];
+                size_t padded_read_size = tensor.size ? ROUND_UP(tensor.file_offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
+                if (auto staging_offset = staging_allocator.allocate(padded_read_size, PAGE_SIZE)) {
+                    tensor_reads.emplace(tensor_id, TensorReadState{*staging_offset, padded_read_size});
+                    this->io_to_loader_accepted_tensors.push(tensor_id);
+                    tensor_awaiting_staging_allocation.reset();
+                    if (padded_read_size) tensors_awaiting_read_submission.push_back(tensor_id);
+                    else this->io_to_device_scheduler_ready_tensors.push({tensor_id, *staging_offset, 0});
+                    made_progress = true;
                 }
             }
-            std::optional<size_t> slot;
-            if (!retries.empty()) {
-                slot = retries.front(); retries.pop_front();
-            } else if (!free_slots.empty() && !submitting.empty()) {
-                id = submitting.front();
-                auto &read = reads.at(id);
-                const auto &tensor = this->tensors[id];
-                slot = free_slots.back(); free_slots.pop_back();
-                size_t offset = ROUND_DOWN(tensor.offset, PAGE_SIZE) + read.submitted;
-                size_t size = std::min(context.rank_chunk_size, read.allocation_size - read.submitted);
+            std::optional<size_t> read_slot;
+            if (!read_slots_to_retry.empty()) {
+                read_slot = read_slots_to_retry.front();
+                read_slots_to_retry.pop_front();
+            } else if (!free_read_slots.empty() && !tensors_awaiting_read_submission.empty()) {
+                tensor_id = tensors_awaiting_read_submission.front();
+                auto &tensor_read = tensor_reads.at(tensor_id);
+                const auto &tensor = this->tensors[tensor_id];
+                read_slot = free_read_slots.back();
+                free_read_slots.pop_back();
+                size_t aligned_file_offset = ROUND_DOWN(tensor.file_offset, PAGE_SIZE) + tensor_read.submitted_read_bytes;
+                size_t physical_read_size = std::min(context.chunk_size, tensor_read.padded_read_size - tensor_read.submitted_read_bytes);
                 // The final physical page can extend past EOF, but its logical
                 // bytes must exist. Native read retries stop at that logical end.
-                size_t logical = std::min(size, static_cast<size_t>(context.file_info[tensor.file].size) - offset);
+                size_t logical_read_size = std::min(physical_read_size, static_cast<size_t>(context.file_info[tensor.file_index].size) - aligned_file_offset);
                 Chunk chunk{};
-                chunk.file_index = tensor.file; chunk.file_offset = offset; chunk.size = logical;
-                chunk.device_buffer_offset = read.offset + read.submitted;
-                chunk.io_state.rank_size = logical;
-                chunk.io_state.rank_file_offset = offset;
-                chunk.io_state.window_offset = read.offset + read.submitted;
-                chunk.io_state.io_request_id = static_cast<int>(*slot);
-                context.chunks[*slot] = chunk;
-                slot_tensor[*slot] = id;
-                read.submitted += size; ++read.pending;
-                if (read.submitted == read.allocation_size) submitting.pop_front();
+                chunk.file_index = tensor.file_index;
+                chunk.file_offset = aligned_file_offset;
+                chunk.size = logical_read_size;
+                chunk.staging_buffer_offset = tensor_read.staging_offset + tensor_read.submitted_read_bytes;
+                chunk.io_state.rank_size = logical_read_size;
+                chunk.io_state.rank_file_offset = aligned_file_offset;
+                chunk.io_state.window_offset = tensor_read.staging_offset + tensor_read.submitted_read_bytes;
+                chunk.io_state.io_request_id = static_cast<int>(*read_slot);
+                context.chunks[*read_slot] = chunk;
+                tensor_by_read_slot[*read_slot] = tensor_id;
+                tensor_read.submitted_read_bytes += physical_read_size;
+                ++tensor_read.pending_chunk_count;
+                if (tensor_read.submitted_read_bytes == tensor_read.padded_read_size) tensors_awaiting_read_submission.pop_front();
             }
-            if (slot) {
-                auto result = context.io_backend->start_read_chunk(*slot);
-                if (result == IOSubmitStatus::Retry) retries.push_front(*slot);
-                else if (result == IOSubmitStatus::Completed) complete(*slot);
-                progress = true;
+            if (read_slot) {
+                auto result = context.io_backend->start_read_chunk(*read_slot);
+                if (result == IOSubmitStatus::Retry) read_slots_to_retry.push_front(*read_slot);
+                else if (result == IOSubmitStatus::Completed) finish_read_slot(*read_slot);
+                made_progress = true;
             }
             // Poll after every submission: io_submit/io_uring_submit can block.
             vector<IOCompletion> completions;
             context.io_backend->poll(completions);
             for (auto &completion : completions) {
                 if (completion.error) std::rethrow_exception(completion.error);
-                if (completion.retry) retries.push_back(completion.request_id);
-                else complete(completion.request_id);
-                progress = true;
+                if (completion.retry) read_slots_to_retry.push_back(completion.request_id);
+                else finish_read_slot(completion.request_id);
+                made_progress = true;
             }
-            if (_env_debug()) this->io_statistics.observe({context.io_depth - free_slots.size()});
-            if (this->claims_done && reads.empty() && !waiting) {
-                this->io_done = true;
+            if (_env_debug()) this->io_statistics.observe({context.io_depth - free_read_slots.size()});
+            if (this->storage_claims_exhausted && tensor_reads.empty() && !tensor_awaiting_staging_allocation) {
+                this->storage_io_drained = true;
                 return;
             }
-            if (!progress) std::this_thread::yield();
+            if (!made_progress) std::this_thread::yield();
         }
         context.io_backend->abort();
     } catch (...) {
@@ -357,284 +389,301 @@ void Loader::run_io() {
     }
 }
 
-void Loader::run_copy() {
-    GPUStream stream;
-    std::array<GPUEvent, 2> events;
-    struct Slice { size_t slot; bool last; CopyJob job; };
-    std::deque<Slice> pending;
-    std::optional<CopyJob> job;
-    size_t submitted = 0, sequence = 0;
-    while (!this->stopping && !this->failed) {
-        bool progress = false;
-        if (!pending.empty() && events[pending.front().slot].ready()) {
-            auto slice = pending.front(); pending.pop_front();
-            if (slice.last) {
-                this->staging_releases.push(slice.job.id);
-                this->copy_done.push(slice.job);
+void Loader::run_staging_to_device_copy() {
+    constexpr size_t copy_depth = 2;
+    constexpr size_t copy_slice_size = 16 << 20;
+    GPUStream copy_stream;
+    std::array<GPUEvent, copy_depth> copy_events;
+    struct CopySliceCompletion { size_t event_slot; bool is_final_slice; StagingCopyTask copy_task; };
+    std::deque<CopySliceCompletion> in_flight_copy_slices;
+    std::optional<StagingCopyTask> active_copy;
+    size_t submitted_copy_bytes = 0, next_event_index = 0;
+    while (!this->worker_stop_requested && !this->pipeline_failed) {
+        bool made_progress = false;
+        if (!in_flight_copy_slices.empty() && copy_events[in_flight_copy_slices.front().event_slot].is_complete()) {
+            auto copy_slice = in_flight_copy_slices.front();
+            in_flight_copy_slices.pop_front();
+            if (copy_slice.is_final_slice) {
+                this->staging_copy_to_io_buffer_releases.push(copy_slice.copy_task.tensor_id);
+                this->staging_copy_to_device_scheduler_completions.push(copy_slice.copy_task);
             }
-            progress = true;
+            made_progress = true;
         }
-        CopyJob next;
-        if (!job && this->copy_tasks.pop(next)) { job = next; submitted = 0; }
-        if (job && pending.size() < 2) {
-            const auto &tensor = this->tensors[job->id];
-            size_t size = std::min(size_t(16 << 20), tensor.size - submitted);
-            void *source = this->host_staging ? this->io_context.host_buffer : this->io_context.device_buffer;
-            if (size) CUDA_CHECK(cudaMemcpyAsync(
-                (char*)this->device_buffer + job->device_offset + submitted,
-                (char*)source + job->staging_offset + tensor.offset % PAGE_SIZE + submitted,
-                size, this->host_staging ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, stream.stream));
-            size_t slot = sequence++ % 2;
-            CUDA_CHECK(cudaEventRecord(events[slot].event, stream.stream));
-            submitted += size;
-            bool last = submitted == tensor.size;
-            pending.push_back({slot, last, *job});
-            if (last) job.reset();
-            progress = true;
+        StagingCopyTask queued_copy;
+        if (!active_copy && this->device_scheduler_to_staging_copy_tasks.pop(queued_copy)) {
+            active_copy = queued_copy;
+            submitted_copy_bytes = 0;
         }
-        if (!progress) std::this_thread::yield();
+        if (active_copy && in_flight_copy_slices.size() < copy_depth) {
+            const auto &tensor = this->tensors[active_copy->tensor_id];
+            size_t copy_size = std::min(copy_slice_size, tensor.size - submitted_copy_bytes);
+            void *staging_base = this->uses_host_staging ? this->io_context.host_staging_buffer : this->io_context.aligned_device_staging_buffer;
+            if (copy_size) CUDA_CHECK(cudaMemcpyAsync(
+                (char*)this->final_device_buffer + active_copy->device_offset + submitted_copy_bytes,
+                (char*)staging_base + active_copy->staging_offset + tensor.file_offset % PAGE_SIZE + submitted_copy_bytes,
+                copy_size, this->uses_host_staging ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, copy_stream.stream));
+            size_t event_slot = next_event_index++ % copy_depth;
+            CUDA_CHECK(cudaEventRecord(copy_events[event_slot].event, copy_stream.stream));
+            submitted_copy_bytes += copy_size;
+            bool is_final_slice = submitted_copy_bytes == tensor.size;
+            in_flight_copy_slices.push_back({event_slot, is_final_slice, *active_copy});
+            if (is_final_slice) active_copy.reset();
+            made_progress = true;
+        }
+        if (!made_progress) std::this_thread::yield();
     }
-    // H2D/D2D has no peer dependency; finish submitted reads before pool teardown.
-    for (const auto &slice : pending) CUDA_CHECK(cudaEventSynchronize(events[slice.slot].event));
+    // H2D/D2D has no peer dependency; finish submitted copies before pool teardown.
+    for (const auto &copy_slice : in_flight_copy_slices) CUDA_CHECK(cudaEventSynchronize(copy_events[copy_slice.event_slot].event));
 }
 
-void Loader::run_transfer() {
-    GPUStream stream;
-    GPUEvent event;
-    std::optional<TransferJob> active;
-    int64_t current_msn = 0;
-    while (!this->stopping && !this->failed) {
-        bool progress = false;
-        if (active && event.ready()) {
-            this->transfer_done.push(*active);
-            active.reset();
-            ++current_msn;
-            progress = true;
+void Loader::run_rank_to_rank_transfer() {
+    GPUStream transfer_stream;
+    GPUEvent completion_event;
+    std::optional<RankTransferTask> active_transfer;
+    int64_t next_local_msn = 0;
+    while (!this->worker_stop_requested && !this->pipeline_failed) {
+        bool made_progress = false;
+        if (active_transfer && completion_event.is_complete()) {
+            this->nccl_transfer_to_device_scheduler_completions.push(*active_transfer);
+            active_transfer.reset();
+            ++next_local_msn;
+            made_progress = true;
         }
-        TransferJob job;
-        if (!active && this->transfer_tasks.pop(job)) {
-            if (job.msn != current_msn) throw std::logic_error("out-of-order NCCL MSN");
-            void *pointer = (char*)this->device_buffer + job.offset;
-            if (job.send) NCCL_CHECK(ncclSend_fn(pointer, this->tensors[job.id].size,
-                ncclInt8, job.peer, this->communicator, stream.stream));
-            else NCCL_CHECK(ncclRecv_fn(pointer, this->tensors[job.id].size,
-                ncclInt8, job.peer, this->communicator, stream.stream));
-            CUDA_CHECK(cudaEventRecord(event.event, stream.stream));
-            active = job;
-            progress = true;
+        RankTransferTask transfer_task;
+        if (!active_transfer && this->device_scheduler_to_nccl_transfer_tasks.pop(transfer_task)) {
+            if (transfer_task.local_msn != next_local_msn) throw std::logic_error("out-of-order NCCL MSN");
+            void *tensor_data = (char*)this->final_device_buffer + transfer_task.device_offset;
+            if (transfer_task.is_send) NCCL_CHECK(ncclSend_fn(tensor_data, this->tensors[transfer_task.tensor_id].size,
+                ncclInt8, transfer_task.peer_rank, this->communicator, transfer_stream.stream));
+            else NCCL_CHECK(ncclRecv_fn(tensor_data, this->tensors[transfer_task.tensor_id].size,
+                ncclInt8, transfer_task.peer_rank, this->communicator, transfer_stream.stream));
+            CUDA_CHECK(cudaEventRecord(completion_event.event, transfer_stream.stream));
+            active_transfer = transfer_task;
+            made_progress = true;
         }
-        if (!progress) std::this_thread::yield();
+        if (!made_progress) std::this_thread::yield();
     }
 }
 
-void Loader::run_cuda() {
-    struct Resident {
-        size_t offset;
-        int pool, phase, origin;
-        bool user_done = false, forwarding_done = false;
+void Loader::run_device_scheduler() {
+    struct DeviceTensorState {
+        size_t device_offset;
+        int pool_index, buffer_phase, origin_rank;
+        bool user_reference_released = false, forwarding_reference_released = false;
     };
-    std::array<BufferAllocator, 3> pools{BufferAllocator(this->maximum_tensor_size),
-        BufferAllocator(this->maximum_tensor_size),
-        BufferAllocator(this->device_size - 2 * this->maximum_tensor_size)};
-    std::array<size_t, 3> bases{0, this->maximum_tensor_size, 2 * this->maximum_tensor_size};
-    std::map<size_t, Resident> residents;
-    std::deque<CopyJob> waiting_copies;
-    std::deque<ControlMessage> offers;
-    std::map<int64_t, ControlMessage> grants;
-    int64_t current_msn = 0;
-    bool transfer_active = false;
-    size_t delivered = 0, expected = 0, copies_pending = 0;
+    std::array<BufferAllocator, 3> device_pool_allocators{BufferAllocator(this->aligned_maximum_tensor_size),
+        BufferAllocator(this->aligned_maximum_tensor_size),
+        BufferAllocator(this->device_buffer_size - 2 * this->aligned_maximum_tensor_size)};
+    std::array<size_t, 3> device_pool_offsets{0, this->aligned_maximum_tensor_size, 2 * this->aligned_maximum_tensor_size};
+    std::map<size_t, DeviceTensorState> device_tensors;
+    std::deque<StagingCopyTask> copies_awaiting_device_memory;
+    std::deque<ControlMessage> pending_receive_offers;
+    std::map<int64_t, ControlMessage> sequence_grants_by_msn;
+    int64_t next_local_msn = 0;
+    bool nccl_transfer_in_flight = false;
+    size_t delivered_tensor_count = 0, expected_tensor_count = 0, pending_staging_copy_count = 0;
     for (const auto &tensor : this->tensors)
-        expected += std::binary_search(tensor.ranks.begin(), tensor.ranks.end(), this->rank);
+        expected_tensor_count += std::binary_search(tensor.target_ranks.begin(), tensor.target_ranks.end(), this->rank);
 
-    auto reserve = [&](size_t id, int phase, int origin) {
-        if (residents.count(id)) throw std::logic_error("duplicate tensor allocation");
+    auto try_allocate_device_tensor = [&](size_t tensor_id, int buffer_phase, int origin_rank) {
+        if (device_tensors.count(tensor_id)) throw std::logic_error("duplicate tensor allocation");
         // b0 dependencies increase rank; after the sole wrap they enter b1,
         // whose dependencies again increase rank. Never borrow the other
         // phase's reserved capacity: that would reintroduce a memory wait cycle.
-        for (int pool : {phase, 2}) {
-            if (auto offset = pools[pool].allocate(this->tensors[id].size, 16)) {
-                residents.emplace(id, Resident{bases[pool] + *offset, pool, phase, origin});
+        for (int pool_index : {buffer_phase, 2}) {
+            if (auto aligned_pool_offset = device_pool_allocators[pool_index].allocate(this->tensors[tensor_id].size, TENSOR_ALIGNMENT)) {
+                device_tensors.emplace(tensor_id, DeviceTensorState{
+                    device_pool_offsets[pool_index] + *aligned_pool_offset, pool_index, buffer_phase, origin_rank});
                 return true;
             }
         }
         return false;
     };
-    auto publish = [&](size_t id) {
-        auto &resident = residents.at(id);
-        ++delivered;
-        if (this->closing) resident.user_done = true;
-        else this->ready.push({id, (char*)this->device_buffer + resident.offset, this->tensors[id].size});
-        const auto &ranks = this->tensors[id].ranks;
-        auto position = std::find(ranks.begin(), ranks.end(), this->rank);
-        if (position == ranks.end()) throw std::logic_error("unsolicited tensor");
-        int next = ranks[(position - ranks.begin() + 1) % ranks.size()];
-        if (next == resident.origin) resident.forwarding_done = true;
+    auto deliver_and_offer_tensor = [&](size_t tensor_id) {
+        auto &tensor_state = device_tensors.at(tensor_id);
+        ++delivered_tensor_count;
+        if (this->user_close_requested) tensor_state.user_reference_released = true;
+        else this->user_ready_tensors.push({tensor_id, (char*)this->final_device_buffer + tensor_state.device_offset, this->tensors[tensor_id].size});
+        const auto &target_ranks = this->tensors[tensor_id].target_ranks;
+        auto current_rank_position = std::find(target_ranks.begin(), target_ranks.end(), this->rank);
+        if (current_rank_position == target_ranks.end()) throw std::logic_error("unsolicited tensor");
+        int next_rank = target_ranks[(current_rank_position - target_ranks.begin() + 1) % target_ranks.size()];
+        if (next_rank == tensor_state.origin_rank) tensor_state.forwarding_reference_released = true;
         else {
-            int phase = resident.phase + (this->rank > next);
-            if (phase > 1) throw std::logic_error("tensor crossed rank ring twice");
-            this->cuda_control.push({next, {Offer, static_cast<int64_t>(id), this->rank,
-                next, resident.origin, phase, 0, 0, 0}});
+            int buffer_phase = tensor_state.buffer_phase + (this->rank > next_rank);
+            if (buffer_phase > 1) throw std::logic_error("tensor crossed rank ring twice");
+            this->device_scheduler_to_loader_control.push({next_rank, {Offer, static_cast<int64_t>(tensor_id), this->rank,
+                next_rank, tensor_state.origin_rank, buffer_phase, 0, 0, 0}});
         }
     };
-    while (!this->stopping && !this->failed) {
-        bool progress = false;
-        size_t id;
-        while (this->user_releases.pop(id)) {
-            residents.at(id).user_done = true;
-            progress = true;
+    while (!this->worker_stop_requested && !this->pipeline_failed) {
+        bool made_progress = false;
+        size_t tensor_id;
+        while (this->user_to_device_scheduler_releases.pop(tensor_id)) {
+            device_tensors.at(tensor_id).user_reference_released = true;
+            made_progress = true;
         }
-        CopyJob copy;
-        while (this->copy_done.pop(copy)) { --copies_pending; publish(copy.id); progress = true; }
-        TransferJob transfer;
-        if (this->transfer_done.pop(transfer)) {
-            if (transfer.send) residents.at(transfer.id).forwarding_done = true;
-            else publish(transfer.id);
-            ++current_msn;
-            transfer_active = false;
-            progress = true;
+        StagingCopyTask copy_task;
+        while (this->staging_copy_to_device_scheduler_completions.pop(copy_task)) {
+            --pending_staging_copy_count;
+            deliver_and_offer_tensor(copy_task.tensor_id);
+            made_progress = true;
         }
-        for (auto it = residents.begin(); it != residents.end();) {
-            auto &resident = it->second;
-            if (this->closing) resident.user_done = true;
-            if (resident.user_done && resident.forwarding_done) {
-                pools[resident.pool].release(resident.offset - bases[resident.pool], this->tensors[it->first].size);
-                it = residents.erase(it);
-                progress = true;
+        RankTransferTask completed_transfer;
+        if (this->nccl_transfer_to_device_scheduler_completions.pop(completed_transfer)) {
+            if (completed_transfer.is_send) device_tensors.at(completed_transfer.tensor_id).forwarding_reference_released = true;
+            else deliver_and_offer_tensor(completed_transfer.tensor_id);
+            ++next_local_msn;
+            nccl_transfer_in_flight = false;
+            made_progress = true;
+        }
+        for (auto it = device_tensors.begin(); it != device_tensors.end();) {
+            auto &tensor_state = it->second;
+            if (this->user_close_requested) tensor_state.user_reference_released = true;
+            if (tensor_state.user_reference_released && tensor_state.forwarding_reference_released) {
+                device_pool_allocators[tensor_state.pool_index].release(
+                    tensor_state.device_offset - device_pool_offsets[tensor_state.pool_index],
+                    this->tensors[it->first].size);
+                it = device_tensors.erase(it);
+                made_progress = true;
             } else ++it;
         }
-        ControlMessage message;
-        while (this->cuda_messages.pop(message)) {
-            if (message[0] == Offer) offers.push_back(message);
-            else if (message[0] == SequenceGrant) {
-                int64_t msn = this->rank == message[2] ? message[6] : message[7];
-                if (msn < current_msn || !grants.emplace(msn, message).second)
+        ControlMessage control_message;
+        while (this->loader_to_device_scheduler_control.pop(control_message)) {
+            if (control_message.kind == Offer) pending_receive_offers.push_back(control_message);
+            else if (control_message.kind == SequenceGrant) {
+                int64_t local_msn = this->rank == control_message.source_rank ? control_message.source_msn : control_message.destination_msn;
+                if (local_msn < next_local_msn || !sequence_grants_by_msn.emplace(local_msn, control_message).second)
                     throw std::logic_error("duplicate or stale MSN grant");
             } else throw std::logic_error("unexpected CUDA control message");
-            progress = true;
+            made_progress = true;
         }
-        while (this->io_ready.pop(copy)) waiting_copies.push_back(copy);
+        while (this->io_to_device_scheduler_ready_tensors.pop(copy_task)) copies_awaiting_device_memory.push_back(copy_task);
         // Try remote requests before local copies, preventing continuous local
         // IO from starving a tensor that already occupies an upstream buffer.
-        for (auto it = offers.begin(); it != offers.end();) {
-            if (reserve((*it)[1], (*it)[5], (*it)[4])) {
-                auto request = *it;
-                request[0] = SequenceRequest;
+        for (auto it = pending_receive_offers.begin(); it != pending_receive_offers.end();) {
+            if (try_allocate_device_tensor(it->tensor_id, it->buffer_phase, it->origin_rank)) {
+                auto sequence_request = *it;
+                sequence_request.kind = SequenceRequest;
                 // A numbered message already has both buffers reserved and its
                 // source data ready. Allocation must never block an MSN window.
-                this->cuda_control.push({0, request});
-                it = offers.erase(it);
-                progress = true;
+                this->device_scheduler_to_loader_control.push({0, sequence_request});
+                it = pending_receive_offers.erase(it);
+                made_progress = true;
             } else ++it;
         }
-        for (auto it = waiting_copies.begin(); it != waiting_copies.end();) {
-            if (reserve(it->id, 0, this->rank)) {
-                it->device_offset = residents.at(it->id).offset;
-                this->copy_tasks.push(*it);
-                ++copies_pending;
-                it = waiting_copies.erase(it);
-                progress = true;
+        for (auto it = copies_awaiting_device_memory.begin(); it != copies_awaiting_device_memory.end();) {
+            if (try_allocate_device_tensor(it->tensor_id, 0, this->rank)) {
+                it->device_offset = device_tensors.at(it->tensor_id).device_offset;
+                this->device_scheduler_to_staging_copy_tasks.push(*it);
+                ++pending_staging_copy_count;
+                it = copies_awaiting_device_memory.erase(it);
+                made_progress = true;
             } else ++it;
         }
-        auto grant = grants.find(current_msn);
-        if (!transfer_active && grant != grants.end()) {
-            const auto &message = grant->second;
-            bool send = this->rank == message[2];
-            size_t tensor = message[1];
-            this->transfer_tasks.push({tensor, residents.at(tensor).offset,
-                static_cast<int>(send ? message[3] : message[2]), send, current_msn});
-            grants.erase(grant);
-            transfer_active = true;
-            progress = true;
+        auto sequence_grant = sequence_grants_by_msn.find(next_local_msn);
+        if (!nccl_transfer_in_flight && sequence_grant != sequence_grants_by_msn.end()) {
+            const auto &control_message = sequence_grant->second;
+            bool is_send = this->rank == control_message.source_rank;
+            size_t tensor_id = control_message.tensor_id;
+            this->device_scheduler_to_nccl_transfer_tasks.push({tensor_id, device_tensors.at(tensor_id).device_offset,
+                static_cast<int>(is_send ? control_message.destination_rank : control_message.source_rank), is_send, next_local_msn});
+            sequence_grants_by_msn.erase(sequence_grant);
+            nccl_transfer_in_flight = true;
+            made_progress = true;
         }
-        if (_env_debug()) this->cuda_statistics.observe({waiting_copies.size(), copies_pending + transfer_active});
-        if (delivered == expected && residents.empty()) {
-            this->cuda_done = true;
+        if (_env_debug()) this->cuda_statistics.observe({copies_awaiting_device_memory.size(), pending_staging_copy_count + nccl_transfer_in_flight});
+        if (delivered_tensor_count == expected_tensor_count && device_tensors.empty()) {
+            this->device_tensors_drained = true;
             return;
         }
-        if (!progress) std::this_thread::yield();
+        if (!made_progress) std::this_thread::yield();
     }
 }
 
-void Loader::run_loader() {
-    std::unique_ptr<TensorTaskPool> tasks;
-    std::unique_ptr<MessageSequencer> sequencer;
+void Loader::run_task_scheduler() {
+    std::unique_ptr<TensorTaskPool> global_tensor_tasks;
+    std::unique_ptr<MessageSequencer> transfer_msn_allocator;
     if (this->rank == 0) {
-        tasks = std::make_unique<TensorTaskPool>(this->tensors, this->world_size);
-        sequencer = std::make_unique<MessageSequencer>(this->world_size);
+        global_tensor_tasks = std::make_unique<TensorTaskPool>(this->tensors, this->world_size);
+        transfer_msn_allocator = std::make_unique<MessageSequencer>(this->world_size);
     }
-    std::deque<ControlMessage> local;
-    std::set<int> done_ranks;
-    bool sent_done = false;
-    auto send = [&](int rank, ControlMessage message) {
-        if (rank == this->rank) local.push_back(message);
-        else this->outgoing.push({rank, message});
+    std::deque<ControlMessage> local_control_messages;
+    std::set<int> drained_ranks;
+    bool reported_rank_drained = false;
+    auto route_control_message = [&](int rank, ControlMessage control_message) {
+        if (rank == this->rank) local_control_messages.push_back(control_message);
+        else this->loader_to_transport_control.push({rank, control_message});
     };
-    send(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
-    while (!this->stopping && !this->failed) {
-        bool progress = false;
-        ControlMessage message;
-        while (this->incoming.pop(message)) local.push_back(message);
-        RoutedMessage outgoing;
-        while (this->cuda_control.pop(outgoing)) send(outgoing.rank, outgoing.message);
-        size_t id;
-        if (this->io_accepted.pop(id)) {
-            send(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
-            progress = true;
+    route_control_message(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
+    while (!this->worker_stop_requested && !this->pipeline_failed) {
+        bool made_progress = false;
+        ControlMessage control_message;
+        while (this->transport_to_loader_control.pop(control_message)) local_control_messages.push_back(control_message);
+        RoutedControlMessage queued_control_message;
+        while (this->device_scheduler_to_loader_control.pop(queued_control_message))
+            route_control_message(queued_control_message.peer_rank, queued_control_message.message);
+        size_t accepted_tensor_id;
+        if (this->io_to_loader_accepted_tensors.pop(accepted_tensor_id)) {
+            route_control_message(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            made_progress = true;
         }
-        while (!local.empty()) {
-            message = local.front(); local.pop_front();
-            switch (message[0]) {
+        while (!local_control_messages.empty()) {
+            control_message = local_control_messages.front();
+            local_control_messages.pop_front();
+            switch (control_message.kind) {
                 case Claim:
                     if (this->rank != 0) throw std::logic_error("claim sent to non-coordinator");
-                    send(message[2], {Claimed, tasks->claim(message[2]), 0, message[2], 0, 0, 0, 0, 0});
+                    route_control_message(control_message.source_rank, {Claimed, global_tensor_tasks->claim(control_message.source_rank), 0, control_message.source_rank, 0, 0, 0, 0, 0});
                     break;
                 case Claimed:
-                    if (message[1] < 0) this->claims_done = true;
+                    if (control_message.tensor_id < 0) this->storage_claims_exhausted = true;
                     else {
-                        ++this->claimed_count;
-                        this->io_tasks.push(message[1]);
+                        ++this->storage_read_tensor_count;
+                        this->loader_to_io_tensor_requests.push(control_message.tensor_id);
                     }
                     break;
                 case SequenceRequest: {
                     if (this->rank != 0) throw std::logic_error("MSN request sent to non-coordinator");
-                    auto msn = sequencer->allocate(message[2], message[3]);
-                    message[0] = SequenceGrant;
-                    message[6] = msn.source; message[7] = msn.destination; message[8] = msn.global;
-                    send(message[2], message);
-                    send(message[3], message);
+                    auto assigned_sequences = transfer_msn_allocator->allocate(control_message.source_rank, control_message.destination_rank);
+                    control_message.kind = SequenceGrant;
+                    control_message.source_msn = assigned_sequences.source;
+                    control_message.destination_msn = assigned_sequences.destination;
+                    control_message.global_msn = assigned_sequences.global;
+                    route_control_message(control_message.source_rank, control_message);
+                    route_control_message(control_message.destination_rank, control_message);
                     break;
                 }
                 case Offer: case SequenceGrant:
-                    this->cuda_messages.push(message);
+                    this->loader_to_device_scheduler_control.push(control_message);
                     break;
                 case RankDone:
-                    done_ranks.insert(message[2]);
-                    if (done_ranks.size() == static_cast<size_t>(this->world_size))
+                    drained_ranks.insert(control_message.source_rank);
+                    if (drained_ranks.size() == static_cast<size_t>(this->world_size))
                         for (int rank = 0; rank < this->world_size; ++rank)
-                            send(rank, {Finished, 0, 0, 0, 0, 0, 0, 0, 0});
+                            route_control_message(rank, {Finished, 0, 0, 0, 0, 0, 0, 0, 0});
                     break;
                 case Finished:
-                    this->finished = true;
+                    this->distributed_loading_finished = true;
                     return;
                 case Failed:
-                    this->fail("Distributed tensor loading failed on rank " + std::to_string(message[2]));
+                    this->fail("Distributed tensor loading failed on rank " + std::to_string(control_message.source_rank));
                     break;
                 default: throw std::logic_error("unknown loader control message");
             }
-            progress = true;
+            made_progress = true;
         }
-        if (!sent_done && this->io_done && this->cuda_done) {
-            send(0, {RankDone, 0, this->rank, 0, 0, 0, 0, 0, 0});
-            sent_done = true;
-            progress = true;
+        if (!reported_rank_drained && this->storage_io_drained && this->device_tensors_drained) {
+            route_control_message(0, {RankDone, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            reported_rank_drained = true;
+            made_progress = true;
         }
-        if (!progress) std::this_thread::yield();
+        if (!made_progress) std::this_thread::yield();
     }
-    if (this->failed)
+    if (this->pipeline_failed)
         for (int rank = 0; rank < this->world_size; ++rank)
-            if (rank != this->rank) this->outgoing.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
-    this->finished = true;
+            if (rank != this->rank) this->loader_to_transport_control.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
+    this->distributed_loading_finished = true;
 }
 
 } // namespace instanttensor

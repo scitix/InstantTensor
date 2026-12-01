@@ -16,7 +16,6 @@ class ChunkLimitTest(unittest.TestCase):
 
         config = impl.resolve_open_config(
             chunk_size=impl.MAX_CHUNK_SIZE + 1,
-            concurrency=1,
             io_depth=1,
             max_free_mem_usage=1.0,
             backend=impl.Backend.URING,
