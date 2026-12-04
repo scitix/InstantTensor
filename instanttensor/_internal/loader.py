@@ -647,19 +647,18 @@ class safe_open:
                                         max_free_mem_usage=max_free_mem_usage)
         self.resources_seconds = time.perf_counter() - resources_started_at
         self.host_memory_budget = resources.avail_mem
-        cpus = resources.avail_cpus
-        avail_bytes = resources.avail_device_mem
+        self.cpus = resources.avail_cpus
+        self.device_memory_budget = resources.avail_device_mem
         debug_log("Rank resource limits: CPUs=%d, host_memory=%d bytes, device_memory=%d bytes",
-                  cpus, resources.avail_mem, avail_bytes)
+                  self.cpus, self.host_memory_budget, self.device_memory_budget)
 
         backend_started_at = time.perf_counter()
         backend = select_distributed_backend(
             backend_candidates, self.device, self.process_group,
         )
         self.backend_seconds = time.perf_counter() - backend_started_at
-        self.device_memory_budget = avail_bytes
 
-        default_cpu_io_depth = max(min(32, cpus - 4), 1)
+        default_cpu_io_depth = max(min(32, self.cpus - 4), 1)
         if chunk_size is None:
             chunk_size = (2 if backend == Backend.MMAP else 8) * 1024 * 1024
         if io_depth is None:

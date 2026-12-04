@@ -24,7 +24,8 @@ public:
 
     bool uring_context_initialized = false;
     bool uring_register_file = true;
-    bool uring_register_buffer = true; // Important for buffered IO performance.
+    // io_uring buffer registration costs about 10x as much as cudaHostRegister, so it is not worthwhile.
+    bool uring_register_buffer = false;
     struct io_uring uring_ring = {};
     size_t uring_reads_pending = 0;
 private:
