@@ -37,7 +37,7 @@ class AsyncErrorPropagationTest(unittest.TestCase):
                     load_now=False,
                     chunk_size=4096,
                     io_depth=2,
-                    buffer_size=8192,
+                    buffer_size=8193,
                 )
                 # Inject a real read/submit error after metadata validation.
                 # Buffered opens accept directories, but reading them must fail.

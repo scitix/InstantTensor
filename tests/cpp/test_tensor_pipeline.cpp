@@ -68,7 +68,7 @@ int main() {
     for (bool early_close : {false, true}) {
         submissions = maximum_active = 0;
         allow_first = early_close;
-        Loader loader({"unused"}, 0,0,1,0,16384,24576,12288,4096,2,Backend::MMAP,
+        Loader loader({"unused"}, 0,0,1,0,16384,24577,12288,4096,2,Backend::MMAP,
                       {{0,0,12288,{0}},{0,12288,4096,{0}}});
         if (!early_close) {
             auto first = loader.next();
@@ -86,7 +86,7 @@ int main() {
         assert(loader.storage_reads() == 2);
     }
     inject_error = true;
-    Loader loader({"unused"}, 0,0,1,0,16384,24576,12288,4096,2,Backend::MMAP,
+    Loader loader({"unused"}, 0,0,1,0,16384,24577,12288,4096,2,Backend::MMAP,
                   {{0,0,12288,{0}}});
     bool caught = false;
     try { loader.next(); } catch (const std::runtime_error &e) {

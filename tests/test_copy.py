@@ -91,7 +91,7 @@ def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):
         warnings.simplefilter("always")
         with safe_open(
             path, framework="pt", device=0,
-            copy=True, buffer_size=8 * 1024 * 1024,
+            copy=True, buffer_size=8 * 1024 * 1024 + 1,
         ) as f:
             for _ in f.tensors():
                 pass
@@ -121,7 +121,7 @@ def test_copy_true_correct_with_small_ring_buffer(ring_buffer_safetensors):
         warnings.simplefilter("ignore")
         with safe_open(
             path, framework="pt", device=0,
-            copy=True, buffer_size=8 * 1024 * 1024,
+            copy=True, buffer_size=8 * 1024 * 1024 + 1,
         ) as f:
             collected = list(f.tensors())
     for name, tensor in collected:

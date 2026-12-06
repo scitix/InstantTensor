@@ -104,7 +104,10 @@ For host staging, budgets are negotiated available host and device memory.
 CUFILE/FGDS give each pool half the available device budget. The negotiated
 `max_free_mem_usage` fraction is already applied and is not applied again.
 Defaults respect budgets; explicit sizes are honored and checked for feasibility.
-Zero-byte/empty unions do not compute an undefined percentile or submit reads.
+Staging and shared capacity must each be at least one byte. When the selected
+payload is empty, both default to one byte and each reserved region occupies
+one alignment unit. An empty tensor holds one byte in each pool where it is
+allocated, while its read and transfer sizes are zero.
 
 ## Storage IO and copies
 

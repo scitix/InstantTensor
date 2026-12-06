@@ -76,7 +76,7 @@ def worker():
             try:
                 loader = safe_open(path, 'pt', rank, process_group=group, tensor_filter=names,
                     backend=Backend.URING, chunk_size=16384, io_depth=3, load_now=False,
-                    staging_buffer_size=405504, device_buffer_size=800000)
+                    staging_buffer_size=405504, device_buffer_size=800001)
                 if scenario == 'init-failure':
                     if local_rank == 0:
                         Path(path).write_bytes(b'')

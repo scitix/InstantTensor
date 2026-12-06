@@ -479,8 +479,8 @@ class safe_open:
             from tensor sizes, IO depth and the memory budget.
             Uses pinned host memory, or device memory with CUFILE/FGDS.
         device_buffer_size: Byte capacity of the final GPU pool. Must fit two
-            maximum-sized tensors, including dtype alignment. Defaults to that
-            minimum plus up to 512 MiB of shared capacity within the budget.
+            aligned maximum-sized tensors plus at least one shared byte.
+            Shared capacity defaults to up to 512 MiB within the budget.
             Explicit pool sizes are preserved; unusable sizes raise an error.
         buffer_size: Deprecated alias for ``device_buffer_size``.
         chunk_size: Maximum storage read size, rounded up to a page, at most

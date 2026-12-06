@@ -1,7 +1,7 @@
 from contextlib import nullcontext
 
 import pytest
-from instanttensor._internal.buffers import resolve_buffer_sizes
+from instanttensor._internal.buffers import TENSOR_ALIGNMENT, resolve_buffer_sizes
 
 
 def resolve(sizes, **kwargs):
@@ -31,9 +31,9 @@ def test_padding_and_dtype_alignment_are_part_of_minimum():
         resolve_buffer_sizes([(0,4095,4097)], [[0]], page_size=4096, chunk_size=4096,
             io_depth=1, staging_budget=1<<20, device_budget=1<<20,
             staging_size=4096, device_size=None)
-    assert resolve([17], device_size=64).aligned_maximum_tensor_size == 32
+    assert resolve([17], device_size=65).aligned_maximum_tensor_size == 32
     with pytest.raises(ValueError, match='b0 and b1'):
-        resolve([17], device_size=63)
+        resolve([17], device_size=64)
 
 
 def test_explicit_sizes_are_preserved():
@@ -46,7 +46,22 @@ def test_explicit_sizes_are_preserved():
 def test_empty_union_and_zero_tensors():
     for sizes in ([],[0,0]):
         result=resolve(sizes)
-        assert result.staging==result.device==result.aligned_maximum_tensor_size==0
+        assert result.staging == 1
+        assert result.aligned_maximum_tensor_size == TENSOR_ALIGNMENT
+        assert result.device == 2 * TENSOR_ALIGNMENT + 1
+        for field in ("device_size", "staging_size", "device_budget", "staging_budget"):
+            with pytest.raises(ValueError):
+                resolve(sizes, **{field: 0})
+
+
+@pytest.mark.parametrize("sizes, staging", [([], 1), ([0, 0], 1), ([0, 1], 4096)])
+def test_budget_must_fit_both_aligned_regions_and_one_shared_byte(sizes, staging):
+    minimum = 2 * TENSOR_ALIGNMENT + 1
+    result = resolve(sizes, staging_budget=staging, device_budget=minimum)
+    assert result.staging == staging
+    assert result.device == minimum
+    with pytest.raises(ValueError, match="device_buffer_size"):
+        resolve(sizes, staging_budget=staging, device_budget=minimum - 1)
 
 
 def test_union_does_not_count_filtered_or_duplicate_requests():

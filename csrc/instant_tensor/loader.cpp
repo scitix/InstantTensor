@@ -81,9 +81,11 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         throw std::invalid_argument("distributed loading requires a NCCL communicator");
     if (this->rank < 0 || this->rank >= this->world_size || !io_depth || io_depth > MAX_IO_DEPTH ||
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
-        this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT ||
-        this->aligned_maximum_tensor_size > this->device_buffer_size / 2)
+        !this->aligned_maximum_tensor_size || this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT)
         throw std::invalid_argument("invalid tensor pipeline configuration");
+    if (!this->staging_size) throw std::invalid_argument("staging_size must be positive");
+    if (!this->device_buffer_size || this->aligned_maximum_tensor_size > (this->device_buffer_size - 1) / 2)
+        throw std::invalid_argument("device_buffer_size must fit both reserved regions and at least 1 shared byte");
     for (const auto &tensor : this->tensors) {
         if (tensor.file_index >= filenames.size())
             throw std::invalid_argument("invalid tensor file index");
@@ -141,29 +143,27 @@ void Loader::close_files() {
 
 void Loader::init_buffer() {
     auto &context = this->io_context;
-    CUDA_CHECK(cudaMalloc(&this->device_allocation, std::max(this->device_buffer_size, TENSOR_ALIGNMENT)));
+    CUDA_CHECK(cudaMalloc(&this->device_allocation, this->device_buffer_size));
     this->final_device_buffer = this->device_allocation;
-    if (this->staging_size) {
-        if (this->uses_host_staging) {
-            context.host_staging_buffer_entry = host_buffer_cache->get(this->staging_size);
-            if (!context.host_staging_buffer_entry.ptr) {
-                if (posix_memalign(&this->staging_allocation, PAGE_SIZE, this->staging_size)) throw std::bad_alloc();
-                CUDA_CHECK(cudaHostRegister(this->staging_allocation, this->staging_size, 0));
-                context.host_staging_buffer_entry = {this->staging_allocation, this->staging_size, [](void *pointer) {
-                    CUDA_CHECK(cudaHostUnregister(pointer));
-                    free(pointer);
-                }};
-            }
-            this->host_staging_registered = true;
-            this->staging_allocation = context.host_staging_buffer_entry.ptr;
-            context.host_staging_buffer = this->staging_allocation;
-        } else {
-            CUDA_CHECK(cudaMalloc(&this->staging_allocation, this->staging_size + PAGE_SIZE - 1));
-            context.aligned_device_staging_buffer = aligned_pointer(this->staging_allocation, PAGE_SIZE);
+    if (this->uses_host_staging) {
+        context.host_staging_buffer_entry = host_buffer_cache->get(this->staging_size);
+        if (!context.host_staging_buffer_entry.ptr) {
+            if (posix_memalign(&this->staging_allocation, PAGE_SIZE, this->staging_size)) throw std::bad_alloc();
+            CUDA_CHECK(cudaHostRegister(this->staging_allocation, this->staging_size, 0));
+            context.host_staging_buffer_entry = {this->staging_allocation, this->staging_size, [](void *pointer) {
+                CUDA_CHECK(cudaHostUnregister(pointer));
+                free(pointer);
+            }};
         }
-        context.io_backend->init_buffer();
-        this->backend_buffer_initialized = true;
+        this->host_staging_registered = true;
+        this->staging_allocation = context.host_staging_buffer_entry.ptr;
+        context.host_staging_buffer = this->staging_allocation;
+    } else {
+        CUDA_CHECK(cudaMalloc(&this->staging_allocation, this->staging_size + PAGE_SIZE - 1));
+        context.aligned_device_staging_buffer = aligned_pointer(this->staging_allocation, PAGE_SIZE);
     }
+    context.io_backend->init_buffer();
+    this->backend_buffer_initialized = true;
 }
 
 void Loader::init_threads() {

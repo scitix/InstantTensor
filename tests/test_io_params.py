@@ -379,7 +379,7 @@ class MemoryBudgetTest(unittest.TestCase):
         write_weights(self.path, size)
         for integrated in (True, False):
             with self.subTest(integrated=integrated):
-                options = dict(integrated=integrated, buffer_size=2*size,
+                options = dict(integrated=integrated, buffer_size=2 * size + 1,
                                host_info="MemAvailable: 1048576 kB\n", cuda_free=64 << 20, fraction=1.0)
                 if integrated:
                     self.assertEqual(open_metadata(self.path, **options).keys(), ["weight"])
@@ -390,7 +390,7 @@ class MemoryBudgetTest(unittest.TestCase):
     def test_original_unified_memory_admission_regression(self):
         size = 1342177280  # 1.25 GiB ring with ~0.96 GiB CUDA free, but 27 GiB MemAvailable.
         write_weights(self.path, size)
-        self.assertEqual(open_metadata(self.path, integrated=True, buffer_size=2*size, fraction=0.2).keys(), ["weight"])
+        self.assertEqual(open_metadata(self.path, integrated=True, buffer_size=2 * size + 1, fraction=0.2).keys(), ["weight"])
 
     def test_integrated_gpu_supports_automatic_buffer(self):
         self.assertEqual(open_metadata(self.path, integrated=True, cuda_free=0).keys(), ["weight"])
@@ -399,13 +399,13 @@ class MemoryBudgetTest(unittest.TestCase):
         size = 128 << 20
         write_weights(self.path, size)
         with self.assertRaises((ValueError, RuntimeError)):
-            open_metadata(self.path, integrated=True, buffer_size=2*size, fraction=1.0,
+            open_metadata(self.path, integrated=True, buffer_size=2 * size + 1, fraction=1.0,
                           host_info="MemAvailable: 65536 kB\nSwapFree: 999999999 kB\n")
 
     def test_fraction_controls_admission(self):
         size = 128 << 20
         write_weights(self.path, size)
-        options = dict(integrated=True, buffer_size=2*size, host_info="MemAvailable: 1048576 kB\n")
+        options = dict(integrated=True, buffer_size=2 * size + 1, host_info="MemAvailable: 1048576 kB\n")
         self.assertEqual(open_metadata(self.path, fraction=0.75, **options).keys(), ["weight"])
         with self.assertRaises((ValueError, RuntimeError)):
             open_metadata(self.path, fraction=0.25, **options)
@@ -453,8 +453,8 @@ def exercise_distributed():
                 size = (64 if scenario.endswith("_reject") else 16) << 20
                 write_weights(path, size)
                 options = dict(integrated=scenario.startswith("integrated_") or scenario == "unreadable_host",
-                               cuda_free=64 << 20,
-                               host_info="MemAvailable: 262144 kB\n", fraction=0.5)
+                               cuda_free=(64 << 20) + 2,
+                               host_info="MemAvailable: 262145 kB\n", fraction=0.5)
                 if scenario == "mixed_gpu_types":
                     options["integrated"] = rank == 0
                 if rank == 0 and scenario == "different_fractions":
@@ -466,7 +466,7 @@ def exercise_distributed():
                 if rank == 1 and scenario == "cuda_query_error":
                     options["cuda_free"] = RuntimeError("CUDA query failed")
                 try:
-                    open_metadata(path, buffer_size=2*size, device=f"cuda:{rank}", group=dist.group.WORLD, **options)
+                    open_metadata(path, buffer_size=2 * size + 1, device=f"cuda:{rank}", group=dist.group.WORLD, **options)
                     accepted = True
                 except (OSError, ValueError, RuntimeError) as error:
                     if scenario in ("mixed_gpu_types", "different_fractions"):

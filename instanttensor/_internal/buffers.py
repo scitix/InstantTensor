@@ -1,10 +1,9 @@
 """Byte budgets for the independent staging and final-device pools."""
 from dataclasses import dataclass
 from fractions import Fraction
+from instanttensor._C import TENSOR_ALIGNMENT
 
 
-# Match the native pool alignment and use the byte-weighted 90th percentile.
-tensor_alignment = 16
 staging_byte_quantile = Fraction(9, 10)
 
 
@@ -19,11 +18,14 @@ def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_dept
                          staging_budget, device_budget, staging_size, device_size):
     selected = [(offset, size) for (_, offset, size), ranks in zip(ranges, target_ranks) if ranks]
     sizes = sorted(size for _, size in selected)
-    maximum = max(sizes, default=0)
-    maximum_aligned = (maximum + tensor_alignment - 1) // tensor_alignment * tensor_alignment
-    staging_minimum = max(
-        (((offset % page_size + size + page_size - 1) // page_size * page_size)
-         if size else 0 for offset, size in selected), default=0)
+    maximum = sizes[-1] if sizes else 0
+    alignment_units = max(1, (maximum + TENSOR_ALIGNMENT - 1) // TENSOR_ALIGNMENT)
+    maximum_aligned = alignment_units * TENSOR_ALIGNMENT
+    staging_minimum = 1
+    for offset, size in selected:
+        if size:
+            padded_size = (offset % page_size + size + page_size - 1) // page_size * page_size
+            staging_minimum = max(staging_minimum, padded_size)
     total = sum(sizes)
     quantile_threshold = staging_byte_quantile * total
     cumulative = quantile = 0
@@ -33,16 +35,22 @@ def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_dept
             quantile = size
             break
     if staging_size is None:
-        recommended = max(staging_minimum, 2 * quantile, quantile + io_depth * chunk_size) if total else 0
-        staging_size = min((recommended + page_size - 1) // page_size * page_size,
-                           staging_budget // page_size * page_size)
+        if total:
+            recommended = max(staging_minimum, 2 * quantile, quantile + io_depth * chunk_size)
+            staging_size = min((recommended + page_size - 1) // page_size * page_size,
+                               staging_budget // page_size * page_size)
+        else:
+            staging_size = staging_minimum
+    reserved = 2 * maximum_aligned
     if device_size is None:
-        shared = min(512 << 20, device_budget - 2 * maximum_aligned) if total else 0
-        device_size = 2 * maximum_aligned + shared
-    if staging_size < staging_minimum or staging_size < 0:
+        if device_budget < reserved + 1:
+            raise ValueError(f"device_buffer_size requires a resource budget of at least {reserved + 1} B")
+        shared = min(512 << 20, device_budget - reserved) if total else 1
+        device_size = reserved + shared
+    if staging_size < staging_minimum:
         raise ValueError(f"staging_buffer_size must be at least {staging_minimum} B")
-    if device_size < 2 * maximum_aligned or device_size < 0:
-        raise ValueError(f"device_buffer_size must be at least {2 * maximum_aligned} B for b0 and b1")
+    if device_size < reserved + 1:
+        raise ValueError(f"device_buffer_size must be at least {reserved + 1} B for b0 and b1 plus 1 B of shared capacity")
     if staging_size > staging_budget:
         raise ValueError("staging_buffer_size exceeds its resource budget")
     if device_size > device_budget:

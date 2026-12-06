@@ -7,6 +7,12 @@
 using namespace instanttensor;
 
 int main() {
+    BufferAllocator single_byte(1);
+    assert(single_byte.allocate(0, 16) == 0);
+    assert(!single_byte.allocate(0, 16));
+    single_byte.release(0, 0);
+    assert(single_byte.empty());
+
     BufferAllocator pool(4096);
     assert(pool.allocate(3, 1) == 0);
     assert(pool.allocate(16, 16) == 16);

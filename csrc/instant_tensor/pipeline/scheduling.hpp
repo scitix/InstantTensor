@@ -52,7 +52,8 @@ public:
 
     std::optional<size_t> allocate(size_t size, size_t alignment) {
         if (!alignment) throw std::invalid_argument("zero buffer alignment");
-        if (!size) return 0;
+        // An empty tensor still occupies a byte until its buffer is released.
+        size = std::max<size_t>(size, 1);
         for (auto it = this->free_ranges.begin(); it != this->free_ranges.end(); ++it) {
             size_t padding = (alignment - it->first % alignment) % alignment;
             if (padding > it->second || size > it->second - padding) continue;
@@ -67,7 +68,7 @@ public:
     }
 
     void release(size_t offset, size_t size) {
-        if (!size) return;
+        size = std::max<size_t>(size, 1);
         auto allocation = this->allocated.find(offset);
         if (allocation == this->allocated.end() || allocation->second != size)
             throw std::logic_error("invalid buffer release");
