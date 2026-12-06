@@ -109,7 +109,6 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
     context.chunks.resize(io_depth);
     for (const auto &filename : filenames) context.file_info.push_back({filename, -1, 0});
     try {
-        CUDA_CHECK(cudaSetDevice(device));
         context.io_backend = make_io_backend(context.backend, context);
         this->uses_host_staging = context.io_backend->needs_host_buffer();
         this->open_files();
@@ -262,7 +261,6 @@ void Loader::close() {
 }
 
 void Loader::destroy_buffer() {
-    CUDA_CHECK(cudaSetDevice(this->io_context.device_idx));
     auto &context = this->io_context;
     if (this->backend_buffer_initialized) {
         context.io_backend->destroy_buffer();

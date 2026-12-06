@@ -140,6 +140,7 @@ class TensorFilterTest(unittest.TestCase):
         ]
         for kwargs, selected in cases:
             with self.subTest(kwargs=kwargs), \
+                 mock.patch.object(impl.torch.cuda, "device"), \
                  mock.patch.object(safe_open, "_determine_io_params", side_effect=lambda config: None), \
                  mock.patch.object(safe_open, "backend", Backend.URING, create=True), \
                  mock.patch.object(safe_open, "chunk_size", 4096, create=True), \

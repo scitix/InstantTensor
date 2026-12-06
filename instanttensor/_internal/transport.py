@@ -33,9 +33,8 @@ class Transport:
         # The session collective initializes the parent's communicator on this
         # device. Borrow it exclusively until the native pipeline has drained.
         self.backend = parent._get_backend(device)
-        with torch.cuda.device(device):
-            torch.cuda.current_stream(device).synchronize()
-            self.communicator = self.backend._comm_ptr()
+        torch.cuda.current_stream(device).synchronize()
+        self.communicator = self.backend._comm_ptr()
         self.threads = []
         self.native = None
         self.abort_lock = threading.Lock()

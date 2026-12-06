@@ -1,4 +1,5 @@
 from contextlib import ExitStack, contextmanager
+import math
 import unittest
 from unittest import mock
 
@@ -26,6 +27,7 @@ class LoaderTimingTest(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(impl.time, "perf_counter", side_effect=lambda: self.now))
             stack.enter_context(mock.patch.object(impl, "env_debug", return_value=True))
+            stack.enter_context(mock.patch.object(torch.cuda, "device"))
             log = stack.enter_context(mock.patch.object(impl, "debug_log"))
             stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=False))
             stack.enter_context(mock.patch.object(impl, "negotiate_resources",
@@ -70,6 +72,18 @@ class LoaderTimingTest(unittest.TestCase):
                     self.assertEqual((prepare, outside, opened, load, closed), (14, 100, 7, 30, 11))
                     self.assertEqual(total, prepare + outside + opened + load + closed)
                     self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 4))
+
+    def test_close_without_enter_reports_available_timings(self):
+        with self.timed_loader(True) as (loader, log):
+            self.now += 100
+            loader._close()
+            total, prepare, outside, opened, load, closed = self.logged_values(log, "Time:")
+            self.assertEqual((total, prepare, opened, closed), (145, 14, 7, 11))
+            self.assertTrue(math.isnan(outside))
+            self.assertTrue(math.isnan(load))
+            throughput, load_throughput, yielded = self.logged_values(log, "Throughput:")
+            self.assertEqual((throughput, yielded), (0, 0))
+            self.assertTrue(math.isnan(load_throughput))
 
     def test_throughput_counts_only_yielded_tensors(self):
         for count in (0, 1, 2):

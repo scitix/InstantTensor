@@ -351,6 +351,7 @@ def open_metadata(path, *, integrated=False, fraction=0.1,
         return real_open(name, *args, **kwargs)
 
     with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(torch.cuda, "device"))
         stack.enter_context(mock.patch.object(torch.cuda, "get_device_properties",
             return_value=SimpleNamespace(is_integrated=integrated, managed_memory=True, unified_addressing=True)))
         stack.enter_context(mock.patch.object(torch.cuda, "mem_get_info",

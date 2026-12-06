@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from unittest.mock import Mock
 
 import pytest
@@ -22,7 +21,6 @@ def borrowed_transport(monkeypatch):
     monkeypatch.setattr(transport.dist, 'ProcessGroupGloo', Mock(return_value=control))
     monkeypatch.setattr(transport.dist, 'ProcessGroupNCCL',
                         Mock(side_effect=AssertionError('must borrow the existing NCCL backend')))
-    monkeypatch.setattr(torch.cuda, 'device', lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, 'current_stream', Mock())
     instance = transport.Transport(parent, torch.device('cpu'))
     assert instance.parent is parent

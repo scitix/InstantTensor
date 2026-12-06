@@ -126,3 +126,55 @@ def test_copy_true_correct_with_small_ring_buffer(ring_buffer_safetensors):
             collected = list(f.tensors())
     for name, tensor in collected:
         torch.testing.assert_close(tensor.cpu(), expected[name])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
+@pytest.mark.parametrize("load_now", [True, False])
+def test_device_restored_at_loader_boundaries(small_safetensors, load_now):
+    path, expected = small_safetensors
+    with torch.cuda.device(0):
+        loader = safe_open(path, "pt", 1, load_now=load_now)
+        assert torch.cuda.current_device() == 0
+        with loader:
+            assert torch.cuda.current_device() == 0
+            for name, tensor in loader.tensors():
+                assert torch.cuda.current_device() == 0
+                assert tensor.device.index == 1
+                torch.testing.assert_close(tensor.cpu(), expected[name])
+            # Close must preserve the caller's latest device selection.
+            if load_now:
+                torch.cuda.set_device(1)
+        assert torch.cuda.current_device() == (1 if load_now else 0)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
+def test_finalizer_closes_on_loader_device(small_safetensors, monkeypatch):
+    path, _ = small_safetensors
+    with torch.cuda.device(0):
+        loader = safe_open(path, "pt", 1)
+        closed_on = []
+        native_type = type(loader.loader_handle)
+        native_close = native_type.close
+
+        def close(native):
+            closed_on.append(torch.cuda.current_device())
+            native_close(native)
+
+        monkeypatch.setattr(native_type, "close", close)
+        del loader
+        assert closed_on == [1]
+        assert torch.cuda.current_device() == 0
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
+def test_native_open_failure_restores_device(small_safetensors):
+    path, _ = small_safetensors
+    with torch.cuda.device(0):
+        loader = safe_open(path, "pt", 1, load_now=False)
+        # Metadata preparation succeeds, but native open sees a truncated file.
+        with open(path, "wb"):
+            pass
+        with pytest.raises(RuntimeError, match="Tensor extends beyond end of file"):
+            with loader:
+                pytest.fail("unexpected successful open")
+        assert torch.cuda.current_device() == 0

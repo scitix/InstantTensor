@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import pytest
 from instanttensor._internal.buffers import resolve_buffer_sizes
 
@@ -63,6 +65,7 @@ def test_unaligned_explicit_pool_capacity_is_preserved():
 def prepared_loader(monkeypatch, filename='unused', **kwargs):
     from instanttensor._internal import loader as impl
     from instanttensor._internal.resources import ResourceBudget
+    monkeypatch.setattr(impl.torch.cuda, 'device', lambda _: nullcontext())
     monkeypatch.setattr(impl, 'file_in_memory', lambda _: False)
     monkeypatch.setattr(impl, 'negotiate_resources', lambda *a, **k: ResourceBudget(8, 1<<30, 1<<30, 1))
     monkeypatch.setattr(impl, 'read_safetensors_metadata', lambda _: (None,

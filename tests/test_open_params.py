@@ -20,6 +20,7 @@ def make_loader(process_group, device):
     loader.device = device
     loader.device_idx = device.index
     loader.filename = ['unused.safetensors']
+    loader._invalidated = False
     loader.loader_handle = None
     loader.staging_buffer_size = 1 << 26
     loader.device_buffer_size = 1 << 26
@@ -39,17 +40,21 @@ class OpenParamsTest(unittest.TestCase):
     def test_local_open_skips_collective(self):
         loader = make_loader(None, torch.device('cpu'))
         with mock.patch.object(dist, 'all_gather_into_tensor') as gather, \
-             mock.patch.object(impl._C, 'Loader', return_value=123) as native_open:
+             mock.patch.object(torch.cuda, 'device'), \
+             mock.patch.object(impl._C, 'Loader') as native_open:
             loader._check_open_params()
             loader._open()
         gather.assert_not_called()
         native_open.assert_called_once()
-        self.assertEqual(loader.loader_handle, 123)
+        self.assertIs(loader.loader_handle, native_open.return_value)
+        with mock.patch.object(torch.cuda, "device"), mock.patch.object(torch.cuda, "current_stream"):
+            loader._close()
 
     def test_constructor_rejects_before_native_open_even_when_deferred(self):
         metadata = {'weight': {'dtype': 'F32', 'shape': [1], 'data_offsets': [0, 4]}}
         for load_now in (False, True):
             with self.subTest(load_now=load_now), \
+                 mock.patch.object(torch.cuda, 'device'), \
                  mock.patch.object(impl.safe_open, '_determine_io_params'), \
                  mock.patch.object(impl.safe_open, '_read_metadata', return_value=[(None, metadata, 128)]), \
                  mock.patch.object(impl.safe_open, '_check_open_params', side_effect=ValueError('mismatch')) as check, \

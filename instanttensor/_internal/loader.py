@@ -11,6 +11,7 @@ import instanttensor._C as _C
 from .resources import negotiate_resources
 from .buffers import resolve_buffer_sizes
 from .transport import Transport
+from functools import wraps
 from enum import Enum
 from typing import Union, Generator, Optional, Callable, Literal
 import atexit
@@ -448,6 +449,14 @@ def compile_name_matcher(
     return lambda name: any(pattern.fullmatch(name) is not None for pattern in patterns)
 
 
+def on_loader_device(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with torch.cuda.device(self.device):
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class safe_open:
     """Load safetensors onto a GPU, optionally sharing storage reads across ranks.
 
@@ -517,6 +526,7 @@ class safe_open:
         See class docstring for detailed parameter descriptions.
         """ 
         self.created_at = time.perf_counter()
+        self.loader_handle = None
         if not copy:
             warnings.warn("copy=False is not supported in this version; overriding copy=True "
                           "to protect tensors being forwarded", RuntimeWarning, stacklevel=2)
@@ -545,7 +555,6 @@ class safe_open:
         self.device = device
         self.device_idx = device.index
         self.process_group = process_group
-        self.loader_handle = None
 
         self.transport = None
         self.tensor_ranges = []
@@ -562,6 +571,12 @@ class safe_open:
             max_free_mem_usage, backend, buffer_size=buffer_size,
             staging_buffer_size=staging_buffer_size, device_buffer_size=device_buffer_size,
         )
+        self._prepare(config, matches_tensor)
+        if load_now:
+            self._open()
+
+    @on_loader_device
+    def _prepare(self, config, matches_tensor):
         self._determine_io_params(config)
         requested_device_size = config.device_buffer_size
         requested_staging_size = config.staging_buffer_size
@@ -617,8 +632,6 @@ class safe_open:
         prepared_at = time.perf_counter()
         self.check_seconds = prepared_at - check_started_at
         self.prepare_seconds = prepared_at - self.created_at
-        if load_now:
-            self._open()
 
     def _determine_io_params(self, config: OpenConfig):
         chunk_size = config.chunk_size
@@ -730,9 +743,7 @@ class safe_open:
                 raise RuntimeError("Safetensors metadata could not be read on every rank") from error
             if self.distributed_metadata_read:
                 records = [None] * self.world_size
-                # Object collectives use the current CUDA device with NCCL.
-                with torch.cuda.device(self.device):
-                    dist.all_gather_object(records, results, group=self.process_group)
+                dist.all_gather_object(records, results, group=self.process_group)
                 results = [item for record in records for item in record]
         elif error is not None:
             raise error
@@ -764,6 +775,7 @@ class safe_open:
         if mismatched:
             raise ValueError('Loader open parameters differ across ranks: ' + ', '.join(dict.fromkeys(mismatched)))
 
+    @on_loader_device
     def _open(self):
         open_started_at = time.perf_counter()
         if self.world_size > 1:
@@ -789,6 +801,7 @@ class safe_open:
                     except RuntimeError:
                         pass
                 self.transport.close()
+                self.loader_handle = None
                 raise RuntimeError("Distributed loader initialization failed") from error
         elif error is not None:
             raise error
@@ -802,25 +815,38 @@ class safe_open:
         self.load_started_at = time.perf_counter()
         return self
 
+    def __del__(self):
+        if getattr(self, 'loader_handle', None) is not None:
+            self._close()
+
     def __exit__(self, _exc_type, _exc_value, _traceback) -> None:
-        stream = torch.cuda.current_stream(self.device)
-        stream.synchronize() # make sure all the data transfer is done
-        load_finished_at = time.perf_counter()
+        self._close()
+
+    @on_loader_device
+    def _close(self):
+        if self._invalidated:
+            return
         self._invalidated = True
         try:
-            self.loader_handle.close()
+            torch.cuda.current_stream(self.device).synchronize()
+            load_finished_at = time.perf_counter()
         finally:
-            if self.transport is not None:
-                self.transport.close()
+            try:
+                self.loader_handle.close()
+            finally:
+                if self.transport is not None:
+                    self.transport.close()
+
         closed_at = time.perf_counter()
         if env_debug():
             total_seconds = closed_at - self.created_at
             prepare_seconds = self.prepare_seconds
-            open_seconds = self.open_seconds
-            load_seconds = load_finished_at - self.load_started_at
+            open_seconds = getattr(self, "open_seconds", float("nan"))
+            load_started_at = getattr(self, "load_started_at", float("nan"))
+            load_seconds = load_finished_at - load_started_at
             close_seconds = closed_at - load_finished_at
             # Exclude preparation and open work from caller delays.
-            outside_seconds = max(self.load_started_at - self.created_at
+            outside_seconds = max(load_started_at - self.created_at
                                   - prepare_seconds - open_seconds, 0.0)
             debug_log(
                 "Time: total=%.2fs, prepare=%.2fs, outside=%.2fs, open=%.2fs, load=%.2fs, close=%.2fs",
@@ -840,8 +866,8 @@ class safe_open:
             )
             debug_log(
                 "Throughput: total=%.2fGB/s, load=%.2fGB/s, yielded=%d B",
-                self.yielded_bytes * 1e-9 / total_seconds if total_seconds > 0 else 0.0,
-                self.yielded_bytes * 1e-9 / load_seconds if load_seconds > 0 else 0.0,
+                self.yielded_bytes * 1e-9 / total_seconds,
+                self.yielded_bytes * 1e-9 / load_seconds,
                 self.yielded_bytes,
             )
 
