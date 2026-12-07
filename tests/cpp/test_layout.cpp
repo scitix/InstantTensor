@@ -25,6 +25,28 @@ int main() {
     rounded.release(0);
     assert(rounded.allocate(32) == 0);
 
+    BufferAllocator best_fit(256, TENSOR_ALIGNMENT);
+    for (auto [size, offset] : std::vector<std::pair<size_t, size_t>>{
+             {64, 0}, {16, 64}, {32, 80}, {16, 112}, {32, 128}, {16, 160}, {80, 176}})
+        assert(best_fit.allocate(size) == offset);
+    best_fit.release(0);
+    best_fit.release(80);
+    best_fit.release(128);
+    // Prefer the two 32-byte holes over the earlier 64-byte hole, with offset
+    // breaking ties. A 17-byte request occupies the entire aligned 32-byte hole.
+    assert(best_fit.allocate(17) == 80);
+    assert(best_fit.allocate(32) == 128);
+    assert(best_fit.allocate(48) == 0);
+    assert(best_fit.allocate(16) == 48);
+    assert(!best_fit.allocate(1));
+    // Release the middle of two free neighbors, then coalesce the whole pool.
+    best_fit.release(64);
+    best_fit.release(112);
+    best_fit.release(80);
+    for (size_t offset : {0, 48, 128, 160, 176}) best_fit.release(offset);
+    assert(best_fit.empty());
+    assert(best_fit.allocate(256) == 0);
+
     BufferAllocator pool(4096, TENSOR_ALIGNMENT);
     assert(pool.allocate(3) == 0);
     assert(pool.allocate(16) == 16);

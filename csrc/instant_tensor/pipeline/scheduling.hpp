@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -45,57 +46,72 @@ public:
 // Owned by one pipeline thread. Adjacent returned ranges coalesce so a large
 // tensor can use the pool again after smaller tensors have left it.
 class BufferAllocator {
+    struct Range {
+        size_t length;
+        bool allocated;
+    };
+    using OffsetMap = std::map<size_t, Range>;
+
 public:
     BufferAllocator(size_t capacity, size_t alignment) : alignment(alignment) {
         if (!this->alignment || (this->alignment & (this->alignment - 1)))
             throw std::invalid_argument("buffer alignment must be a nonzero power of two");
         if (!capacity || capacity % this->alignment)
             throw std::invalid_argument("buffer capacity must be positive and aligned");
-        this->free_ranges.emplace(0, capacity);
+        auto range = this->ranges_by_offset.emplace(0, Range{capacity, false}).first;
+        this->free_ranges_by_size.emplace(std::make_pair(capacity, 0), range);
     }
 
     std::optional<size_t> allocate(size_t size) {
         size = std::max<size_t>(size, 1);
         size += -size & (this->alignment - 1);
-        for (auto it = this->free_ranges.begin(); it != this->free_ranges.end(); ++it) {
-            auto [offset, length] = *it;
-            if (size > length) continue;
-            this->free_ranges.erase(it);
-            if (size < length)
-                this->free_ranges.emplace(offset + size, length - size);
-            this->allocated.emplace(offset, size);
-            return offset;
+        auto best_fit = this->free_ranges_by_size.lower_bound({size, 0});
+        if (best_fit == this->free_ranges_by_size.end()) return std::nullopt;
+        auto range = best_fit->second;
+        size_t offset = range->first, length = range->second.length;
+        if (size < length) {
+            auto remainder = this->ranges_by_offset.emplace(
+                offset + size, Range{length - size, false}).first;
+            this->free_ranges_by_size.emplace(
+                std::make_pair(length - size, offset + size), remainder);
         }
-        return std::nullopt;
+        this->free_ranges_by_size.erase(best_fit);
+        range->second = {size, true};
+        return offset;
     }
 
     void release(size_t offset) {
-        auto allocation = this->allocated.find(offset);
-        if (allocation == this->allocated.end())
+        auto range = this->ranges_by_offset.find(offset);
+        if (range == this->ranges_by_offset.end() || !range->second.allocated)
             throw std::logic_error("invalid buffer release");
-        size_t size = allocation->second;
-        this->allocated.erase(allocation);
-        auto next = this->free_ranges.lower_bound(offset);
-        if (next != this->free_ranges.begin()) {
-            auto previous = std::prev(next);
-            if (previous->first + previous->second == offset) {
-                offset = previous->first;
-                size += previous->second;
-                this->free_ranges.erase(previous);
+        range->second.allocated = false;
+        if (range != this->ranges_by_offset.begin()) {
+            auto previous = std::prev(range);
+            if (!previous->second.allocated) {
+                this->free_ranges_by_size.erase({previous->second.length, previous->first});
+                previous->second.length += range->second.length;
+                this->ranges_by_offset.erase(range);
+                range = previous;
             }
         }
-        if (next != this->free_ranges.end() && offset + size == next->first) {
-            size += next->second;
-            this->free_ranges.erase(next);
+        auto next = std::next(range);
+        if (next != this->ranges_by_offset.end() && !next->second.allocated) {
+            this->free_ranges_by_size.erase({next->second.length, next->first});
+            range->second.length += next->second.length;
+            this->ranges_by_offset.erase(next);
         }
-        this->free_ranges.emplace(offset, size);
+        this->free_ranges_by_size.emplace(
+            std::make_pair(range->second.length, range->first), range);
     }
 
-    bool empty() const { return this->allocated.empty(); }
+    bool empty() const {
+        return this->ranges_by_offset.size() == 1 && !this->ranges_by_offset.begin()->second.allocated;
+    }
 
 private:
     const size_t alignment;
-    std::map<size_t, size_t> free_ranges, allocated;
+    OffsetMap ranges_by_offset;
+    std::map<std::pair<size_t, size_t>, OffsetMap::iterator> free_ranges_by_size;
 };
 
 struct TensorInfo {

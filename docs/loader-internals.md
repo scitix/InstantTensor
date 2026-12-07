@@ -86,7 +86,7 @@ CUFILE/FGDS. Registration covers a large allocation once; tensors dynamically
 suballocate ranges. Host allocations can retain the existing process-level cache.
 
 The final GPU pool consists of b0, b1, and shared capacity. Each reserved region
-fits the largest selected tensor, rounded up to 16 bytes. First-fit allocation
+fits the largest selected tensor, rounded up to 16 bytes. Best-fit allocation
 splits free ranges and coalesces adjacent releases. Shared space may supplement
 either phase; neither phase borrows the other's reserved capacity.
 The aligned value is named `aligned_maximum_tensor_size` in Python and C++;
