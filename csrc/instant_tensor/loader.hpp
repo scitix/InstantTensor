@@ -10,7 +10,7 @@ namespace instanttensor {
 
 // Ranks are communicator-local, never global IDs. The Python bridge serializes
 // these named fields as nine int64 values; pipeline code never indexes a record.
-enum ControlKind { Claim=1, Claimed, Offer, SequenceRequest, SequenceGrant, RankDone, Finished, Failed, Shutdown };
+enum ControlKind { CLAIM=1, CLAIMED, OFFER, SEQUENCE_REQUEST, SEQUENCE_GRANT, RANK_DONE, FINISHED, FAILED, SHUTDOWN };
 struct ControlMessage {
     int64_t kind, tensor_id, source_rank, destination_rank, origin_rank, buffer_phase;
     int64_t source_msn, destination_msn, global_msn;
@@ -57,32 +57,32 @@ private:
     QueueStatistics<1> io_statistics;
     QueueStatistics<2> cuda_statistics;
     bool host_staging_registered = false, backend_buffer_initialized = false, files_open = false;
-    std::thread task_scheduler_thread, storage_io_thread, device_scheduler_thread, staging_copy_thread, nccl_transfer_thread;
+    std::thread coordinator_thread, storage_io_thread, device_manager_thread, staging_to_device_copy_thread, p2p_transfer_thread;
     std::atomic<bool> user_close_requested{false}, pipeline_failed{false}, distributed_loading_finished{false}, worker_stop_requested{false};
     std::atomic<bool> storage_claims_exhausted{false}, storage_io_drained{false}, device_tensors_drained{false};
     std::atomic<size_t> storage_read_tensor_count{0};
     std::mutex pipeline_error_mutex;
     std::exception_ptr pipeline_error;
-    Channel<RoutedControlMessage> loader_to_transport_control;
-    Channel<RoutedControlMessage> device_scheduler_to_loader_control;
-    Channel<ControlMessage> transport_to_loader_control;
-    Channel<ControlMessage> loader_to_device_scheduler_control;
+    Channel<RoutedControlMessage> control_send_queue;
+    Channel<RoutedControlMessage> scheduler_to_loader;
+    Channel<ControlMessage> control_recv_queue;
+    Channel<ControlMessage> loader_to_device_manager_control;
     Channel<size_t> loader_to_io_tensor_requests;
     Channel<size_t> io_to_loader_accepted_tensors;
     Channel<size_t> staging_copy_to_io_buffer_releases;
-    Channel<size_t> user_to_device_scheduler_releases;
-    Channel<StagingCopyTask> io_to_device_scheduler_ready_tensors;
-    Channel<StagingCopyTask> device_scheduler_to_staging_copy_tasks;
-    Channel<StagingCopyTask> staging_copy_to_device_scheduler_completions;
-    Channel<RankTransferTask> device_scheduler_to_nccl_transfer_tasks;
-    Channel<RankTransferTask> nccl_transfer_to_device_scheduler_completions;
+    Channel<size_t> user_released_tensors;
+    Channel<StagingCopyTask> io_completion_queue;
+    Channel<StagingCopyTask> S2D_submission_queue;
+    Channel<StagingCopyTask> S2D_completion_queue;
+    Channel<RankTransferTask> transfer_submission_queue;
+    Channel<RankTransferTask> transfer_completion_queue;
     Channel<UserReadyTensor> user_ready_tensors;
 
-    void run_task_scheduler();
+    void run_coordinator();
     void run_storage_io();
-    void run_device_scheduler();
+    void run_device_manager();
     void run_staging_to_device_copy();
-    void run_rank_to_rank_transfer();
+    void run_p2p_transfer();
     void record_error(std::exception_ptr error);
     void init_buffer();
     void destroy_buffer();

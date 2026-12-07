@@ -172,19 +172,19 @@ void Loader::init_threads() {
     auto &context = this->io_context;
     context.io_backend->init_threads();
     this->storage_io_thread = this->start_worker_thread(&Loader::run_storage_io, false);
-    this->staging_copy_thread = this->start_worker_thread(&Loader::run_staging_to_device_copy, true);
-    this->nccl_transfer_thread = this->start_worker_thread(&Loader::run_rank_to_rank_transfer, true);
-    this->device_scheduler_thread = this->start_worker_thread(&Loader::run_device_scheduler, false);
-    this->task_scheduler_thread = this->start_worker_thread(&Loader::run_task_scheduler, false);
+    this->staging_to_device_copy_thread = this->start_worker_thread(&Loader::run_staging_to_device_copy, true);
+    this->p2p_transfer_thread = this->start_worker_thread(&Loader::run_p2p_transfer, true);
+    this->device_manager_thread = this->start_worker_thread(&Loader::run_device_manager, false);
+    this->coordinator_thread = this->start_worker_thread(&Loader::run_coordinator, false);
 }
 
 void Loader::destroy_threads() {
-    // Normal close lets the task scheduler finish the distributed drain first.
+    // Normal close lets the coordinator finish the distributed drain first.
     // Initialization failure sets worker_stop_requested before joining here.
-    if (this->task_scheduler_thread.joinable()) this->task_scheduler_thread.join();
+    if (this->coordinator_thread.joinable()) this->coordinator_thread.join();
     this->worker_stop_requested = true;
-    for (auto *thread : {&this->storage_io_thread, &this->device_scheduler_thread,
-                         &this->staging_copy_thread, &this->nccl_transfer_thread})
+    for (auto *thread : {&this->storage_io_thread, &this->device_manager_thread,
+                         &this->staging_to_device_copy_thread, &this->p2p_transfer_thread})
         if (thread->joinable()) thread->join();
     if (this->io_context.io_backend) this->io_context.io_backend->destroy_threads();
 }
@@ -200,9 +200,9 @@ std::thread Loader::start_worker_thread(void (Loader::*body)(), bool uses_cuda) 
             (this->*body)();
         } catch (...) {
             this->record_error(std::current_exception());
-            if (body == &Loader::run_task_scheduler) {
+            if (body == &Loader::run_coordinator) {
                 for (int rank = 0; rank < this->world_size; ++rank)
-                    if (rank != this->rank) this->loader_to_transport_control.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
+                    if (rank != this->rank) this->control_send_queue.push({rank, {FAILED, 0, this->rank, 0, 0, 0, 0, 0, 0}});
                 this->distributed_loading_finished = true;
             }
         }
@@ -231,19 +231,19 @@ UserReadyTensor Loader::next() {
         std::this_thread::yield();
     }
 }
-void Loader::release(size_t tensor_id) { this->user_to_device_scheduler_releases.push(tensor_id); }
+void Loader::release(size_t tensor_id) { this->user_released_tensors.push(tensor_id); }
 std::optional<RoutedControlMessage> Loader::take_control() {
     RoutedControlMessage message;
-    while (!this->loader_to_transport_control.pop(message)) {
+    while (!this->control_send_queue.pop(message)) {
         if (this->distributed_loading_finished.load()) {
-            if (this->loader_to_transport_control.pop(message)) return message;
+            if (this->control_send_queue.pop(message)) return message;
             return std::nullopt;
         }
         std::this_thread::yield();
     }
     return message;
 }
-void Loader::receive_control(ControlMessage message) { this->transport_to_loader_control.push(message); }
+void Loader::receive_control(ControlMessage message) { this->control_recv_queue.push(message); }
 
 void Loader::close() {
     this->user_close_requested = true;
@@ -302,7 +302,7 @@ void Loader::run_storage_io() {
         --tensor_read.pending_chunk_count;
         free_read_slots.push_back(read_slot);
         if (!tensor_read.pending_chunk_count && tensor_read.submitted_read_bytes == tensor_read.padded_read_size) {
-            this->io_to_device_scheduler_ready_tensors.push({tensor_id, tensor_read.staging_offset, 0});
+            this->io_completion_queue.push({tensor_id, tensor_read.staging_offset, 0});
         }
     };
     try {
@@ -325,7 +325,7 @@ void Loader::run_storage_io() {
                     this->io_to_loader_accepted_tensors.push(tensor_id);
                     tensor_awaiting_staging_allocation.reset();
                     if (padded_read_size) tensors_awaiting_read_submission.push_back(tensor_id);
-                    else this->io_to_device_scheduler_ready_tensors.push({tensor_id, *staging_offset, 0});
+                    else this->io_completion_queue.push({tensor_id, *staging_offset, 0});
                     made_progress = true;
                 }
             }
@@ -405,12 +405,12 @@ void Loader::run_staging_to_device_copy() {
             in_flight_copy_slices.pop_front();
             if (copy_slice.is_final_slice) {
                 this->staging_copy_to_io_buffer_releases.push(copy_slice.copy_task.tensor_id);
-                this->staging_copy_to_device_scheduler_completions.push(copy_slice.copy_task);
+                this->S2D_completion_queue.push(copy_slice.copy_task);
             }
             made_progress = true;
         }
         StagingCopyTask queued_copy;
-        if (!active_copy && this->device_scheduler_to_staging_copy_tasks.pop(queued_copy)) {
+        if (!active_copy && this->S2D_submission_queue.pop(queued_copy)) {
             active_copy = queued_copy;
             submitted_copy_bytes = 0;
         }
@@ -436,7 +436,7 @@ void Loader::run_staging_to_device_copy() {
     for (const auto &copy_slice : in_flight_copy_slices) CUDA_CHECK(cudaEventSynchronize(copy_events[copy_slice.event_slot].event));
 }
 
-void Loader::run_rank_to_rank_transfer() {
+void Loader::run_p2p_transfer() {
     GPUStream transfer_stream;
     GPUEvent completion_event;
     std::optional<RankTransferTask> active_transfer;
@@ -444,13 +444,13 @@ void Loader::run_rank_to_rank_transfer() {
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
         if (active_transfer && completion_event.is_complete()) {
-            this->nccl_transfer_to_device_scheduler_completions.push(*active_transfer);
+            this->transfer_completion_queue.push(*active_transfer);
             active_transfer.reset();
             ++next_local_msn;
             made_progress = true;
         }
         RankTransferTask transfer_task;
-        if (!active_transfer && this->device_scheduler_to_nccl_transfer_tasks.pop(transfer_task)) {
+        if (!active_transfer && this->transfer_submission_queue.pop(transfer_task)) {
             if (transfer_task.local_msn != next_local_msn) throw std::logic_error("out-of-order NCCL MSN");
             void *tensor_data = (char*)this->final_device_buffer + transfer_task.device_offset;
             if (transfer_task.is_send) NCCL_CHECK(ncclSend_fn(tensor_data, this->tensors[transfer_task.tensor_id].size,
@@ -465,7 +465,7 @@ void Loader::run_rank_to_rank_transfer() {
     }
 }
 
-void Loader::run_device_scheduler() {
+void Loader::run_device_manager() {
     struct DeviceTensorState {
         size_t device_offset;
         int pool_index, buffer_phase, origin_rank;
@@ -513,31 +513,35 @@ void Loader::run_device_scheduler() {
         else {
             int buffer_phase = tensor_state.buffer_phase + (this->rank > next_rank);
             if (buffer_phase > 1) throw std::logic_error("tensor crossed rank ring twice");
-            this->device_scheduler_to_loader_control.push({next_rank, {Offer, static_cast<int64_t>(tensor_id), this->rank,
+            this->scheduler_to_loader.push({next_rank, {OFFER, static_cast<int64_t>(tensor_id), this->rank,
                 next_rank, tensor_state.origin_rank, buffer_phase, 0, 0, 0}});
         }
     };
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
         size_t tensor_id;
-        while (this->user_to_device_scheduler_releases.pop(tensor_id)) {
+        // user -> scheduler
+        while (this->user_released_tensors.pop(tensor_id)) {
             device_tensors.at(tensor_id).user_reference_released = true;
             made_progress = true;
         }
+        // H2D/D2D thread -> scheduler
         StagingCopyTask copy_task;
-        while (this->staging_copy_to_device_scheduler_completions.pop(copy_task)) {
+        while (this->S2D_completion_queue.pop(copy_task)) {
             --pending_staging_copy_count;
             deliver_and_offer_tensor(copy_task.tensor_id);
             made_progress = true;
         }
+        // Transfer thread -> scheduler
         RankTransferTask completed_transfer;
-        if (this->nccl_transfer_to_device_scheduler_completions.pop(completed_transfer)) {
+        if (this->transfer_completion_queue.pop(completed_transfer)) {
             if (completed_transfer.is_send) device_tensors.at(completed_transfer.tensor_id).forwarding_reference_released = true;
             else deliver_and_offer_tensor(completed_transfer.tensor_id);
             ++next_local_msn;
             nccl_transfer_in_flight = false;
             made_progress = true;
         }
+        // Free tensors
         for (auto it = device_tensors.begin(); it != device_tensors.end();) {
             auto &tensor_state = it->second;
             if (this->user_close_requested) tensor_state.user_reference_released = true;
@@ -548,45 +552,50 @@ void Loader::run_device_scheduler() {
                 made_progress = true;
             } else ++it;
         }
+        // ???
         ControlMessage control_message;
-        while (this->loader_to_device_scheduler_control.pop(control_message)) {
-            if (control_message.kind == Offer) pending_receive_offers.push_back(control_message);
-            else if (control_message.kind == SequenceGrant) {
+        while (this->loader_to_device_manager_control.pop(control_message)) {
+            if (control_message.kind == OFFER) pending_receive_offers.push_back(control_message);
+            else if (control_message.kind == SEQUENCE_GRANT) {
                 int64_t local_msn = this->rank == control_message.source_rank ? control_message.source_msn : control_message.destination_msn;
                 if (local_msn < next_local_msn || !sequence_grants_by_msn.emplace(local_msn, control_message).second)
                     throw std::logic_error("duplicate or stale MSN grant");
             } else throw std::logic_error("unexpected CUDA control message");
             made_progress = true;
         }
-        while (this->io_to_device_scheduler_ready_tensors.pop(copy_task)) copies_awaiting_device_memory.push_back(copy_task);
+        // IO thread -> scheduler
+        while (this->io_completion_queue.pop(copy_task)) copies_awaiting_device_memory.push_back(copy_task);
+        // scheduler -> ???
         // Try remote requests before local copies, preventing continuous local
         // IO from starving a tensor that already occupies an upstream buffer.
         for (auto it = pending_receive_offers.begin(); it != pending_receive_offers.end();) {
             if (try_allocate_device_tensor(it->tensor_id, it->buffer_phase, it->origin_rank)) {
                 auto sequence_request = *it;
-                sequence_request.kind = SequenceRequest;
+                sequence_request.kind = SEQUENCE_REQUEST;
                 // A numbered message already has both buffers reserved and its
                 // source data ready. Allocation must never block an MSN window.
-                this->device_scheduler_to_loader_control.push({0, sequence_request});
+                this->scheduler_to_loader.push({0, sequence_request});
                 it = pending_receive_offers.erase(it);
                 made_progress = true;
             } else ++it;
         }
+        // scheduler -> H2D/D2D thread
         for (auto it = copies_awaiting_device_memory.begin(); it != copies_awaiting_device_memory.end();) {
             if (try_allocate_device_tensor(it->tensor_id, 0, this->rank)) {
                 it->device_offset = device_tensors.at(it->tensor_id).device_offset;
-                this->device_scheduler_to_staging_copy_tasks.push(*it);
+                this->S2D_submission_queue.push(*it);
                 ++pending_staging_copy_count;
                 it = copies_awaiting_device_memory.erase(it);
                 made_progress = true;
             } else ++it;
         }
+        // scheduler -> transfer thread
         auto sequence_grant = sequence_grants_by_msn.find(next_local_msn);
         if (!nccl_transfer_in_flight && sequence_grant != sequence_grants_by_msn.end()) {
             const auto &control_message = sequence_grant->second;
             bool is_send = this->rank == control_message.source_rank;
             size_t tensor_id = control_message.tensor_id;
-            this->device_scheduler_to_nccl_transfer_tasks.push({tensor_id, device_tensors.at(tensor_id).device_offset,
+            this->transfer_submission_queue.push({tensor_id, device_tensors.at(tensor_id).device_offset,
                 static_cast<int>(is_send ? control_message.destination_rank : control_message.source_rank), is_send, next_local_msn});
             sequence_grants_by_msn.erase(sequence_grant);
             nccl_transfer_in_flight = true;
@@ -601,7 +610,7 @@ void Loader::run_device_scheduler() {
     }
 }
 
-void Loader::run_task_scheduler() {
+void Loader::run_coordinator() {
     std::unique_ptr<TensorTaskPool> global_tensor_tasks;
     std::unique_ptr<MessageSequencer> transfer_msn_allocator;
     if (this->rank == 0) {
@@ -613,40 +622,40 @@ void Loader::run_task_scheduler() {
     bool reported_rank_drained = false;
     auto route_control_message = [&](int rank, ControlMessage control_message) {
         if (rank == this->rank) local_control_messages.push_back(control_message);
-        else this->loader_to_transport_control.push({rank, control_message});
+        else this->control_send_queue.push({rank, control_message});
     };
-    route_control_message(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
+    route_control_message(0, {CLAIM, 0, this->rank, 0, 0, 0, 0, 0, 0});
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
         ControlMessage control_message;
-        while (this->transport_to_loader_control.pop(control_message)) local_control_messages.push_back(control_message);
+        while (this->control_recv_queue.pop(control_message)) local_control_messages.push_back(control_message);
         RoutedControlMessage queued_control_message;
-        while (this->device_scheduler_to_loader_control.pop(queued_control_message))
+        while (this->scheduler_to_loader.pop(queued_control_message))
             route_control_message(queued_control_message.peer_rank, queued_control_message.message);
         size_t accepted_tensor_id;
         if (this->io_to_loader_accepted_tensors.pop(accepted_tensor_id)) {
-            route_control_message(0, {Claim, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            route_control_message(0, {CLAIM, 0, this->rank, 0, 0, 0, 0, 0, 0});
             made_progress = true;
         }
         while (!local_control_messages.empty()) {
             control_message = local_control_messages.front();
             local_control_messages.pop_front();
             switch (control_message.kind) {
-                case Claim:
+                case CLAIM:
                     if (this->rank != 0) throw std::logic_error("claim sent to non-coordinator");
-                    route_control_message(control_message.source_rank, {Claimed, global_tensor_tasks->claim(control_message.source_rank), 0, control_message.source_rank, 0, 0, 0, 0, 0});
+                    route_control_message(control_message.source_rank, {CLAIMED, global_tensor_tasks->claim(control_message.source_rank), 0, control_message.source_rank, 0, 0, 0, 0, 0});
                     break;
-                case Claimed:
+                case CLAIMED:
                     if (control_message.tensor_id < 0) this->storage_claims_exhausted = true;
                     else {
                         ++this->storage_read_tensor_count;
                         this->loader_to_io_tensor_requests.push(control_message.tensor_id);
                     }
                     break;
-                case SequenceRequest: {
+                case SEQUENCE_REQUEST: {
                     if (this->rank != 0) throw std::logic_error("MSN request sent to non-coordinator");
                     auto assigned_sequences = transfer_msn_allocator->allocate(control_message.source_rank, control_message.destination_rank);
-                    control_message.kind = SequenceGrant;
+                    control_message.kind = SEQUENCE_GRANT;
                     control_message.source_msn = assigned_sequences.source;
                     control_message.destination_msn = assigned_sequences.destination;
                     control_message.global_msn = assigned_sequences.global;
@@ -654,19 +663,19 @@ void Loader::run_task_scheduler() {
                     route_control_message(control_message.destination_rank, control_message);
                     break;
                 }
-                case Offer: case SequenceGrant:
-                    this->loader_to_device_scheduler_control.push(control_message);
+                case OFFER: case SEQUENCE_GRANT:
+                    this->loader_to_device_manager_control.push(control_message);
                     break;
-                case RankDone:
+                case RANK_DONE:
                     drained_ranks.insert(control_message.source_rank);
                     if (drained_ranks.size() == static_cast<size_t>(this->world_size))
                         for (int rank = 0; rank < this->world_size; ++rank)
-                            route_control_message(rank, {Finished, 0, 0, 0, 0, 0, 0, 0, 0});
+                            route_control_message(rank, {FINISHED, 0, 0, 0, 0, 0, 0, 0, 0});
                     break;
-                case Finished:
+                case FINISHED:
                     this->distributed_loading_finished = true;
                     return;
-                case Failed:
+                case FAILED:
                     this->fail("Distributed tensor loading failed on rank " + std::to_string(control_message.source_rank));
                     break;
                 default: throw std::logic_error("unknown loader control message");
@@ -674,7 +683,7 @@ void Loader::run_task_scheduler() {
             made_progress = true;
         }
         if (!reported_rank_drained && this->storage_io_drained && this->device_tensors_drained) {
-            route_control_message(0, {RankDone, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            route_control_message(0, {RANK_DONE, 0, this->rank, 0, 0, 0, 0, 0, 0});
             reported_rank_drained = true;
             made_progress = true;
         }
@@ -682,7 +691,7 @@ void Loader::run_task_scheduler() {
     }
     if (this->pipeline_failed)
         for (int rank = 0; rank < this->world_size; ++rank)
-            if (rank != this->rank) this->loader_to_transport_control.push({rank, {Failed, 0, this->rank, 0, 0, 0, 0, 0, 0}});
+            if (rank != this->rank) this->control_send_queue.push({rank, {FAILED, 0, this->rank, 0, 0, 0, 0, 0, 0}});
     this->distributed_loading_finished = true;
 }
 

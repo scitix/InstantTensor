@@ -61,15 +61,15 @@ inside the runtime even though their APIs submit asynchronous work.
 
 | Worker loop | Responsibility |
 | --- | --- |
-| `run_task_scheduler` | Claims, control-message routing, MSN allocation and distributed completion |
+| `run_coordinator` | Claims, control-message routing, MSN allocation and distributed completion |
 | `run_storage_io` | Storage reads and staging allocation/reclamation |
-| `run_device_scheduler` | Final-device allocation, user delivery and forwarding dependencies |
+| `run_device_manager` | Final-device allocation, user delivery and forwarding dependencies |
 | `run_staging_to_device_copy` | Local H2D or D2D copies from staging to final tensor storage |
-| `run_rank_to_rank_transfer` | NCCL send/receive between ranks |
+| `run_p2p_transfer` | NCCL send/receive between ranks |
 
 Channels name their producer, consumer and payload, such as
 `staging_copy_to_io_buffer_releases` and
-`nccl_transfer_to_device_scheduler_completions`. `user_ready_tensors` delivers
+`transfer_completion_queue`. `user_ready_tensors` delivers
 completed tensors to Python.
 
 The Python-owned Gloo workers bridge native SPSC descriptor queues using
