@@ -46,32 +46,34 @@ public:
 // tensor can use the pool again after smaller tensors have left it.
 class BufferAllocator {
 public:
-    explicit BufferAllocator(size_t capacity) : capacity(capacity) {
-        if (capacity) this->free_ranges.emplace(0, capacity);
+    BufferAllocator(size_t capacity, size_t alignment) : alignment(alignment) {
+        if (!this->alignment || (this->alignment & (this->alignment - 1)))
+            throw std::invalid_argument("buffer alignment must be a nonzero power of two");
+        if (!capacity || capacity % this->alignment)
+            throw std::invalid_argument("buffer capacity must be positive and aligned");
+        this->free_ranges.emplace(0, capacity);
     }
 
-    std::optional<size_t> allocate(size_t size, size_t alignment) {
-        if (!alignment) throw std::invalid_argument("zero buffer alignment");
-        // An empty tensor still occupies a byte until its buffer is released.
+    std::optional<size_t> allocate(size_t size) {
         size = std::max<size_t>(size, 1);
+        size += -size & (this->alignment - 1);
         for (auto it = this->free_ranges.begin(); it != this->free_ranges.end(); ++it) {
-            size_t padding = (alignment - it->first % alignment) % alignment;
-            if (padding > it->second || size > it->second - padding) continue;
-            size_t start = it->first, length = it->second, aligned_offset = start + padding;
+            auto [offset, length] = *it;
+            if (size > length) continue;
             this->free_ranges.erase(it);
-            if (padding) this->free_ranges.emplace(start, padding);
-            if (length > padding + size) this->free_ranges.emplace(aligned_offset + size, length - padding - size);
-            this->allocated.emplace(aligned_offset, size);
-            return aligned_offset;
+            if (size < length)
+                this->free_ranges.emplace(offset + size, length - size);
+            this->allocated.emplace(offset, size);
+            return offset;
         }
         return std::nullopt;
     }
 
-    void release(size_t offset, size_t size) {
-        size = std::max<size_t>(size, 1);
+    void release(size_t offset) {
         auto allocation = this->allocated.find(offset);
-        if (allocation == this->allocated.end() || allocation->second != size)
+        if (allocation == this->allocated.end())
             throw std::logic_error("invalid buffer release");
+        size_t size = allocation->second;
         this->allocated.erase(allocation);
         auto next = this->free_ranges.lower_bound(offset);
         if (next != this->free_ranges.begin()) {
@@ -92,7 +94,7 @@ public:
     bool empty() const { return this->allocated.empty(); }
 
 private:
-    size_t capacity;
+    const size_t alignment;
     std::map<size_t, size_t> free_ranges, allocated;
 };
 

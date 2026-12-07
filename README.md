@@ -258,9 +258,10 @@ budget equally between host and device.
 
 Both pools must fit the largest tensor selected anywhere in the group, with
 page padding for storage IO and dtype alignment for GPU storage. The final pool
-reserves space for two such tensors plus at least one shared byte. For an empty
-payload, staging and shared capacity default to one byte each, and each
-reserved device region occupies one alignment unit. Explicit
+reserves space for two such tensors plus at least one shared alignment unit.
+Staging capacity must be a positive multiple of the page size, and device
+capacity a multiple of 16 B. Empty payloads default to one staging page and
+three device alignment units. Explicit
 sizes are never silently enlarged or reduced; unusable configurations fail.
 `buffer_size` is a deprecated alias for `device_buffer_size`.
 

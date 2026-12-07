@@ -7,40 +7,52 @@
 using namespace instanttensor;
 
 int main() {
-    BufferAllocator single_byte(1);
-    assert(single_byte.allocate(0, 16) == 0);
-    assert(!single_byte.allocate(0, 16));
-    single_byte.release(0, 0);
+    BufferAllocator single_byte(TENSOR_ALIGNMENT, TENSOR_ALIGNMENT);
+    assert(single_byte.allocate(0) == 0);
+    assert(!single_byte.allocate(0));
+    single_byte.release(0);
     assert(single_byte.empty());
 
-    BufferAllocator pool(4096);
-    assert(pool.allocate(3, 1) == 0);
-    assert(pool.allocate(16, 16) == 16);
-    pool.release(0, 3);
-    pool.release(16, 16);
+    for (size_t capacity : {size_t(0), size_t(1), size_t(19)}) {
+        bool rejected = false;
+        try { BufferAllocator invalid(capacity, TENSOR_ALIGNMENT); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    BufferAllocator rounded(32, TENSOR_ALIGNMENT);
+    assert(rounded.allocate(17) == 0);
+    assert(!rounded.allocate(1));
+    rounded.release(0);
+    assert(rounded.allocate(32) == 0);
+
+    BufferAllocator pool(4096, TENSOR_ALIGNMENT);
+    assert(pool.allocate(3) == 0);
+    assert(pool.allocate(16) == 16);
+    pool.release(0);
+    pool.release(16);
     assert(pool.empty());
-    assert(pool.allocate(4096, 4096) == 0);
-    assert(!pool.allocate(1, 1));
-    pool.release(0, 4096);
+    assert(pool.allocate(4096) == 0);
+    assert(!pool.allocate(1));
+    pool.release(0);
     std::mt19937 random(73);
     std::vector<std::pair<size_t,size_t>> allocations;
     for (int i = 0; i < 10000; ++i) {
         if (!allocations.empty() && random() % 2) {
             size_t j = random() % allocations.size();
-            pool.release(allocations[j].first, allocations[j].second);
+            pool.release(allocations[j].first);
             allocations.erase(allocations.begin() + j);
         } else {
-            size_t size = 1 + random() % 200, alignment = 1 << (random() % 7);
-            if (auto offset = pool.allocate(size, alignment)) {
-                assert(*offset % alignment == 0 && *offset + size <= 4096);
+            size_t size = 1 + random() % 200;
+            if (auto offset = pool.allocate(size)) {
+                assert(*offset % TENSOR_ALIGNMENT == 0 && *offset + size <= 4096);
                 for (auto [start, length] : allocations)
                     assert(*offset + size <= start || start + length <= *offset);
                 allocations.emplace_back(*offset, size);
             }
         }
     }
-    for (auto [offset, size] : allocations) pool.release(offset, size);
-    assert(pool.allocate(4096, 1) == 0);
+    for (auto allocation : allocations) pool.release(allocation.first);
+    assert(pool.allocate(4096) == 0);
 
     std::vector<TensorInfo> tensors{{0,0,100,{0,1}}, {0,100,70,{0}}, {0,170,5,{1}}, {0,175,999,{}}};
     TensorTaskPool tasks(tensors, 2);

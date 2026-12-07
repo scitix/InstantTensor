@@ -83,9 +83,11 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
         !this->aligned_maximum_tensor_size || this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT)
         throw std::invalid_argument("invalid tensor pipeline configuration");
-    if (!this->staging_size) throw std::invalid_argument("staging_size must be positive");
-    if (!this->device_buffer_size || this->aligned_maximum_tensor_size > (this->device_buffer_size - 1) / 2)
-        throw std::invalid_argument("device_buffer_size must fit both reserved regions and at least 1 shared byte");
+    if (!this->staging_size || this->staging_size % PAGE_SIZE)
+        throw std::invalid_argument("staging_size must be positive and page aligned");
+    if (this->device_buffer_size < TENSOR_ALIGNMENT || this->device_buffer_size % TENSOR_ALIGNMENT ||
+        this->aligned_maximum_tensor_size > (this->device_buffer_size - TENSOR_ALIGNMENT) / 2)
+        throw std::invalid_argument("device_buffer_size must fit both reserved regions and at least one shared alignment unit");
     for (const auto &tensor : this->tensors) {
         if (tensor.file_index >= filenames.size())
             throw std::invalid_argument("invalid tensor file index");
@@ -285,7 +287,7 @@ void Loader::destroy_buffer() {
 
 void Loader::run_storage_io() {
     struct TensorReadState { size_t staging_offset, padded_read_size, submitted_read_bytes = 0, pending_chunk_count = 0; };
-    BufferAllocator staging_allocator(this->staging_size);
+    BufferAllocator staging_allocator(this->staging_size, PAGE_SIZE);
     std::map<size_t, TensorReadState> tensor_reads;
     std::deque<size_t> tensors_awaiting_read_submission;
     std::optional<size_t> tensor_awaiting_staging_allocation;
@@ -309,7 +311,7 @@ void Loader::run_storage_io() {
             size_t tensor_id;
             while (this->staging_copy_to_io_buffer_releases.pop(tensor_id)) {
                 auto tensor_read = tensor_reads.at(tensor_id);
-                staging_allocator.release(tensor_read.staging_offset, tensor_read.padded_read_size);
+                staging_allocator.release(tensor_read.staging_offset);
                 tensor_reads.erase(tensor_id);
                 made_progress = true;
             }
@@ -318,7 +320,7 @@ void Loader::run_storage_io() {
                 tensor_id = *tensor_awaiting_staging_allocation;
                 const auto &tensor = this->tensors[tensor_id];
                 size_t padded_read_size = tensor.size ? ROUND_UP(tensor.file_offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
-                if (auto staging_offset = staging_allocator.allocate(padded_read_size, PAGE_SIZE)) {
+                if (auto staging_offset = staging_allocator.allocate(padded_read_size)) {
                     tensor_reads.emplace(tensor_id, TensorReadState{*staging_offset, padded_read_size});
                     this->io_to_loader_accepted_tensors.push(tensor_id);
                     tensor_awaiting_staging_allocation.reset();
@@ -469,9 +471,10 @@ void Loader::run_device_scheduler() {
         int pool_index, buffer_phase, origin_rank;
         bool user_reference_released = false, forwarding_reference_released = false;
     };
-    std::array<BufferAllocator, 3> device_pool_allocators{BufferAllocator(this->aligned_maximum_tensor_size),
-        BufferAllocator(this->aligned_maximum_tensor_size),
-        BufferAllocator(this->device_buffer_size - 2 * this->aligned_maximum_tensor_size)};
+    std::array<BufferAllocator, 3> device_pool_allocators{
+        BufferAllocator(this->aligned_maximum_tensor_size, TENSOR_ALIGNMENT),
+        BufferAllocator(this->aligned_maximum_tensor_size, TENSOR_ALIGNMENT),
+        BufferAllocator(this->device_buffer_size - 2 * this->aligned_maximum_tensor_size, TENSOR_ALIGNMENT)};
     std::array<size_t, 3> device_pool_offsets{0, this->aligned_maximum_tensor_size, 2 * this->aligned_maximum_tensor_size};
     std::map<size_t, DeviceTensorState> device_tensors;
     std::deque<StagingCopyTask> copies_awaiting_device_memory;
@@ -489,7 +492,7 @@ void Loader::run_device_scheduler() {
         // whose dependencies again increase rank. Never borrow the other
         // phase's reserved capacity: that would reintroduce a memory wait cycle.
         for (int pool_index : {buffer_phase, 2}) {
-            if (auto aligned_pool_offset = device_pool_allocators[pool_index].allocate(this->tensors[tensor_id].size, TENSOR_ALIGNMENT)) {
+            if (auto aligned_pool_offset = device_pool_allocators[pool_index].allocate(this->tensors[tensor_id].size)) {
                 device_tensors.emplace(tensor_id, DeviceTensorState{
                     device_pool_offsets[pool_index] + *aligned_pool_offset, pool_index, buffer_phase, origin_rank});
                 return true;
@@ -540,8 +543,7 @@ void Loader::run_device_scheduler() {
             if (this->user_close_requested) tensor_state.user_reference_released = true;
             if (tensor_state.user_reference_released && tensor_state.forwarding_reference_released) {
                 device_pool_allocators[tensor_state.pool_index].release(
-                    tensor_state.device_offset - device_pool_offsets[tensor_state.pool_index],
-                    this->tensors[it->first].size);
+                    tensor_state.device_offset - device_pool_offsets[tensor_state.pool_index]);
                 it = device_tensors.erase(it);
                 made_progress = true;
             } else ++it;

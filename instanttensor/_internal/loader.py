@@ -477,10 +477,11 @@ class safe_open:
             communication during loading. A runtime abort invalidates the group.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
             from tensor sizes, IO depth and the memory budget.
-            Uses pinned host memory, or device memory with CUFILE/FGDS.
+            Must be page aligned. Uses pinned host memory, or device memory with CUFILE/FGDS.
         device_buffer_size: Byte capacity of the final GPU pool. Must fit two
-            aligned maximum-sized tensors plus at least one shared byte.
+            aligned maximum-sized tensors plus at least one shared alignment unit.
             Shared capacity defaults to up to 512 MiB within the budget.
+            Must be a multiple of the tensor alignment (16 B).
             Explicit pool sizes are preserved; unusable sizes raise an error.
         buffer_size: Deprecated alias for ``device_buffer_size``.
         chunk_size: Maximum storage read size, rounded up to a page, at most

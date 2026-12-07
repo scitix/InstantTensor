@@ -31,14 +31,14 @@ def test_padding_and_dtype_alignment_are_part_of_minimum():
         resolve_buffer_sizes([(0,4095,4097)], [[0]], page_size=4096, chunk_size=4096,
             io_depth=1, staging_budget=1<<20, device_budget=1<<20,
             staging_size=4096, device_size=None)
-    assert resolve([17], device_size=65).aligned_maximum_tensor_size == 32
+    assert resolve([17], device_size=80).aligned_maximum_tensor_size == 32
     with pytest.raises(ValueError, match='b0 and b1'):
         resolve([17], device_size=64)
 
 
 def test_explicit_sizes_are_preserved():
-    result=resolve([16], staging_size=8192, device_size=101)
-    assert (result.staging,result.device)==(8192,101)
+    result=resolve([16], staging_size=8192, device_size=96)
+    assert (result.staging,result.device)==(8192,96)
     with pytest.raises(ValueError, match='resource budget'):
         resolve([16], device_size=(1<<30)+1)
 
@@ -46,17 +46,17 @@ def test_explicit_sizes_are_preserved():
 def test_empty_union_and_zero_tensors():
     for sizes in ([],[0,0]):
         result=resolve(sizes)
-        assert result.staging == 1
+        assert result.staging == 4096
         assert result.aligned_maximum_tensor_size == TENSOR_ALIGNMENT
-        assert result.device == 2 * TENSOR_ALIGNMENT + 1
+        assert result.device == 3 * TENSOR_ALIGNMENT
         for field in ("device_size", "staging_size", "device_budget", "staging_budget"):
             with pytest.raises(ValueError):
                 resolve(sizes, **{field: 0})
 
 
-@pytest.mark.parametrize("sizes, staging", [([], 1), ([0, 0], 1), ([0, 1], 4096)])
-def test_budget_must_fit_both_aligned_regions_and_one_shared_byte(sizes, staging):
-    minimum = 2 * TENSOR_ALIGNMENT + 1
+@pytest.mark.parametrize("sizes, staging", [([], 4096), ([0, 0], 4096), ([0, 1], 4096)])
+def test_budget_must_fit_both_aligned_regions_and_shared_capacity(sizes, staging):
+    minimum = 3 * TENSOR_ALIGNMENT
     result = resolve(sizes, staging_budget=staging, device_budget=minimum)
     assert result.staging == staging
     assert result.device == minimum
@@ -72,9 +72,14 @@ def test_union_does_not_count_filtered_or_duplicate_requests():
     assert a==b
 
 
-def test_unaligned_explicit_pool_capacity_is_preserved():
-    result = resolve([16], staging_size=8193, device_size=97)
-    assert (result.staging, result.device) == (8193, 97)
+@pytest.mark.parametrize("options", [{"staging_size": 8193}, {"device_size": 97}])
+def test_unaligned_explicit_pool_capacity_is_rejected(options):
+    with pytest.raises(ValueError, match="multiple"):
+        resolve([16], **options)
+
+
+def test_default_device_capacity_floors_the_budget():
+    assert resolve([1], device_budget=100).device == 96
 
 
 def prepared_loader(monkeypatch, filename='unused', **kwargs):

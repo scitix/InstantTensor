@@ -177,7 +177,7 @@ def test_fgds_ring_buffer_reuse(ring_buffer_safetensors):
     """
     path, expected = ring_buffer_safetensors
     collected = _load_all(
-        path, buffer_size=8 * 1024 * 1024 + 1, chunk_size=2 * 1024 * 1024,
+        path, buffer_size=8 * 1024 * 1024 + 16, chunk_size=2 * 1024 * 1024,
         io_depth=4, copy=True,
     )
     for name, exp in expected.items():
@@ -190,7 +190,7 @@ def test_fgds_copy_false_inline_consumption(ring_buffer_safetensors):
     seen = {}
     with safe_open(
         path, framework="pt", device=0, backend=Backend.FGDS,
-        buffer_size=8 * 1024 * 1024 + 1, chunk_size=2 * 1024 * 1024,
+        buffer_size=8 * 1024 * 1024 + 16, chunk_size=2 * 1024 * 1024,
         io_depth=4, copy=True,
     ) as f:
         for name, tensor in f.tensors():

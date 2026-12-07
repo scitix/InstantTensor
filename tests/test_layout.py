@@ -121,7 +121,7 @@ def exercise_gpu(backend, ranks):
                                        tensor_filter=filters,
                                        tensor_name_match_mode=mode,
                                        backend=Backend[backend], chunk_size=4096, io_depth=8,
-                                       device_buffer_size=131073, copy=True) as loader:
+                                       device_buffer_size=131088, copy=True) as loader:
                             assert set(loader.keys()) == set(expected)
                             assert loader.total_tensor_size == sum(t.numel() * t.element_size() for t in selected.values())
                             loaded = []

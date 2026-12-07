@@ -104,10 +104,13 @@ For host staging, budgets are negotiated available host and device memory.
 CUFILE/FGDS give each pool half the available device budget. The negotiated
 `max_free_mem_usage` fraction is already applied and is not applied again.
 Defaults respect budgets; explicit sizes are honored and checked for feasibility.
-Staging and shared capacity must each be at least one byte. When the selected
-payload is empty, both default to one byte and each reserved region occupies
-one alignment unit. An empty tensor holds one byte in each pool where it is
-allocated, while its read and transfer sizes are zero.
+Staging capacity is a positive multiple of the page size; each reserved device
+region and shared capacity is a positive multiple of the tensor alignment.
+Defaults round budgets down to complete alignment units. Explicit sizes must
+satisfy these constraints. Empty payloads default to one staging page and three
+device alignment units. Allocation rounds each request up to at least one
+alignment unit, so every free range starts and ends at an aligned offset.
+Empty tensors keep zero read and transfer sizes.
 
 ## Storage IO and copies
 
