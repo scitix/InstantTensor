@@ -43,6 +43,7 @@ See [Usage](#usage) for multi-file and distributed usage.
 - **Fast:** Pipeline I/O, GPU transfers, and prefetching.
 - **Distributed:** Coordinate reads across GPUs with NCCL.
 - **Selective:** Load only the tensors you need.
+- **Asymmetric [upcoming]:** With model parallelism, each GPU loads a distinct tensor set to avoid redundant I/O.
 - **Flexible:** Support Direct I/O, Buffered I/O, MMAP, and GPUDirect Storage.
 - **Memory-aware:** Reuse configurable staging buffers, with optional zero-copy views.
 
@@ -53,6 +54,7 @@ See [Usage](#usage) for multi-file and distributed usage.
 - Multi-GPU loading from shared checkpoints.
 - Loading only part of a checkpoint, such as MTP weights.
 - Repeated loading from the page cache or tmpfs.
+- Fast CPU loading [upcoming]
 
 Performance depends on your hardware and workload; benchmark before choosing.
 
