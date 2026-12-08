@@ -133,8 +133,7 @@ public:
     // include the requesting rank. Equal-priority tensors rotate across files,
     // preserving tensor-ID order within each file.
     TensorTaskPool(const std::vector<TensorInfo>& tensors, size_t world_size)
-        : claimed(tensors.size(), false), ordered(world_size), positions(world_size, 0),
-          preassigned_counts(world_size, 0), preassigned_exhaustion_reported(world_size, false) {
+        : claimed(tensors.size(), false), rank_tasks(world_size) {
         auto mode = _env_exp_tensor_assign_policy();
         bool disable_file_interleave = _env_exp_disable_file_interleave();
         if (!mode.empty() && mode != "SIZE" && mode != "TARGET_COUNT")
@@ -195,12 +194,14 @@ public:
         if (!mode.empty()) {
             const auto& order = mode == "SIZE" ? size_order : target_count_order;
             for (size_t id : order)
-                for (int rank : tensors[id].target_ranks) this->ordered.at(rank).push_back(id);
-            for (auto& tasks : this->ordered)
+                for (int rank : tensors[id].target_ranks) this->rank_tasks.at(rank).tensor_ids.push_back(id);
+            for (auto& rank_state : this->rank_tasks) {
+                auto& tasks = rank_state.tensor_ids;
                 interleave_files(tasks.begin(), tasks.end(), equal_priority([&](size_t a, size_t b) {
                     return mode == "SIZE" ? compare_size(a, b) : compare_target_count_and_size(a, b);
                 }));
-            std::fill(this->preassigned_exhaustion_reported.begin(), this->preassigned_exhaustion_reported.end(), true);
+                rank_state.preassigned_exhaustion_reported = true;
+            }
             debug_log("Tensor scheduling: mode=%s", mode.c_str());
             return;
         }
@@ -236,30 +237,29 @@ public:
 
         // Each rank consumes its assigned tensors first, then eligible steals.
         // Both sections follow descending size and interleave equal-size tasks across files.
-        for (size_t id : size_order) this->ordered.at(assignment.owners[id]).push_back(id);
-        for (size_t rank = 0; rank < world_size; ++rank)
-            this->preassigned_counts[rank] = this->ordered[rank].size();
+        for (size_t id : size_order) this->rank_tasks.at(assignment.owners[id]).tensor_ids.push_back(id);
+        for (auto& rank_state : this->rank_tasks)
+            rank_state.preassigned_count = rank_state.tensor_ids.size(); // statically assigned
         for (size_t id : size_order)
             for (int rank : tensors[id].target_ranks)
-                if (rank != assignment.owners[id]) this->ordered.at(rank).push_back(id);
-        for (size_t rank = 0; rank < world_size; ++rank) {
-            auto& tasks = this->ordered[rank];
-            auto assigned_end = tasks.begin() + this->preassigned_counts[rank];
+                if (rank != assignment.owners[id]) this->rank_tasks.at(rank).tensor_ids.push_back(id); // dynamically stealable
+        for (auto& rank_state : this->rank_tasks) {
+            auto& tasks = rank_state.tensor_ids;
+            auto assigned_end = tasks.begin() + rank_state.preassigned_count;
             interleave_files(tasks.begin(), assigned_end, equal_priority(compare_size));
             interleave_files(assigned_end, tasks.end(), equal_priority(compare_size));
         }
     }
 
     int64_t claim(int rank) {
-        auto& tasks = this->ordered.at(rank);
-        auto& position = this->positions.at(rank);
+        auto& rank_state = this->rank_tasks.at(rank);
         for (;;) {
-            if (position == this->preassigned_counts[rank] && !this->preassigned_exhaustion_reported[rank]) {
+            if (rank_state.consume_position == rank_state.preassigned_count && !rank_state.preassigned_exhaustion_reported) {
                 debug_log("Rank %d exhausted its preassigned tensors; checking for tasks to steal", rank);
-                this->preassigned_exhaustion_reported[rank] = true;
+                rank_state.preassigned_exhaustion_reported = true;
             }
-            if (position == tasks.size()) return -1;
-            size_t id = tasks[position++];
+            if (rank_state.consume_position == rank_state.tensor_ids.size()) return -1;
+            size_t id = rank_state.tensor_ids[rank_state.consume_position++];
             if (!this->claimed[id]) {
                 this->claimed[id] = true;
                 return static_cast<int64_t>(id);
@@ -268,11 +268,14 @@ public:
     }
 
 private:
+    struct RankTasks {
+        std::vector<size_t> tensor_ids;
+        size_t consume_position = 0;
+        size_t preassigned_count = 0;
+        bool preassigned_exhaustion_reported = false;
+    };
     std::vector<bool> claimed;
-    std::vector<std::vector<size_t>> ordered;
-    std::vector<size_t> positions;
-    std::vector<size_t> preassigned_counts;
-    std::vector<bool> preassigned_exhaustion_reported;
+    std::vector<RankTasks> rank_tasks;
 };
 
 struct MessageSequence {
