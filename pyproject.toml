@@ -19,6 +19,8 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development",
@@ -48,7 +50,10 @@ where = ["."]
 include = ["instanttensor*"]
 
 [tool.cibuildwheel]
-build = "cp310-manylinux_* cp311-manylinux_* cp312-manylinux_* cp313-manylinux_* cp314-manylinux_*"
+build = "cp3{10,11,12,13,14}-manylinux_* cp3{10,11,12,13,14}-win_amd64 cp3{11,12,13}-win_arm64"
 
 before-test = "pip install torch --index-url https://download.pytorch.org/whl/cpu"
 test-command = "python -c \"from instanttensor import safe_open\""
+
+[tool.cibuildwheel.windows]
+test-command = 'python "{project}\tests\test_windows.py"'
