@@ -33,7 +33,8 @@ reports the selected strategy and both maximum loads.
 
 Each rank receives its preassigned tensors in descending size order. After
 exhausting them, it steals the largest unclaimed tensor that includes it in
-its target ranks. Equal-size tasks preserve tensor-ID order. Claiming is final,
+its target ranks. Equal-size tasks rotate across files in file-index order,
+preserving tensor-ID order within each file. Claiming is final,
 so owners skip tasks already stolen. The IO thread must allocate the claimed
 tensor's staging range and acknowledge acceptance before the requester claims
 another. Each tensor is read by exactly one demander.
@@ -41,10 +42,18 @@ another. Each tensor is read by exactly one demander.
 For comparisons, `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY=SIZE` disables preassignment
 and issues the largest unclaimed tensor whose targets include the requester.
 `TARGET_COUNT` orders eligible tensors by ascending target count, then
-descending size. Both preserve tensor-ID ties and global claim exclusivity.
+descending size. Equal-priority groups rotate across files, and both modes
+preserve global claim exclusivity.
 Unset or empty uses normal preassignment. Rank zero reads this environment variable when
 constructing each task pool and reports the chosen mode in debug output.
 Preassignment-exhaustion messages apply only to normal preassignment.
+
+File interleaving is applied to each strategy's global order and again to each
+rank's final order after filtering. Normal preassignment interleaves the assigned
+and stealable sections separately, without moving tasks across that boundary.
+For `TARGET_COUNT`, an equal-priority group must match both target count and size.
+`INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE=1` skips interleaving for all policies;
+the default is `0`.
 
 At the Python/C++ boundary, file ranges and target ranks become one `TensorInfo`
 per tensor, with `file_index`, `file_offset`, `size`, and `target_ranks` fields.

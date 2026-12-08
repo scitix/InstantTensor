@@ -152,6 +152,45 @@ int main() {
     assert(naive_empty.claim(0) == -1);
     assert(naive_empty.claim(1) == -1);
 
+    // Filtering removes file 0's first tensor from rank 0's order. Interleave
+    // again for that rank, while keeping the larger tensor ahead of this group.
+    std::vector<TensorInfo> filtered_files{
+        {0,0,10,{1}}, {0,10,10,{0}}, {1,0,10,{0}}, {1,10,10,{0}}, {1,20,20,{0}}};
+    for (const char* policy : {"", "SIZE", "TARGET_COUNT"}) {
+        setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", policy, 1);
+        TensorTaskPool interleaved(filtered_files, 2);
+        for (int64_t id : {4, 1, 2, 3}) assert(interleaved.claim(0) == id);
+        assert(interleaved.claim(0) == -1);
+        assert(interleaved.claim(1) == 0);
+        assert(interleaved.claim(1) == -1);
+    }
+
+    // Target-count sorting must restore round robin within the two-target group.
+    // The one-target tensor takes priority despite being smaller.
+    setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "TARGET_COUNT", 1);
+    TensorTaskPool count_interleaved({{0,0,10,{1}}, {0,10,10,{0,1}},
+        {1,0,10,{0,1}}, {1,10,10,{0,1}}, {2,0,1,{0}}}, 2);
+    for (int64_t id : {4, 1, 2, 3}) assert(count_interleaved.claim(0) == id);
+    assert(count_interleaved.claim(0) == -1);
+    assert(count_interleaved.claim(1) == 0);
+    assert(count_interleaved.claim(1) == -1);
+
+    // Global round robin determines owners. Each rank then interleaves its own
+    // assigned and stealable sections independently, keeping assigned work first.
+    unsetenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY");
+    TensorTaskPool assigned_interleaved({{0,0,10,{0,1}}, {0,10,10,{0,1}},
+        {0,20,10,{0,1}}, {0,30,10,{0,1}}, {1,0,10,{0,1}}, {1,10,10,{0,1}},
+        {2,0,10,{0,1}}, {2,10,10,{0,1}}}, 2);
+    for (int64_t id : {0, 5, 6, 2, 1, 4, 7, 3}) assert(assigned_interleaved.claim(0) == id);
+    assert(assigned_interleaved.claim(0) == -1);
+    assert(assigned_interleaved.claim(1) == -1);
+
+    TensorTaskPool empty_interleaved({{0,0,0,{0,1}}, {0,0,0,{0,1}},
+        {1,0,0,{0,1}}, {1,0,0,{0,1}}, {2,0,0,{0,1}}}, 2);
+    for (int64_t id : {0, 2, 4, 1, 3}) assert(empty_interleaved.claim(1) == id);
+    assert(empty_interleaved.claim(0) == -1);
+    assert(empty_interleaved.claim(1) == -1);
+
     setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "INVALID", 1);
     bool invalid_mode_rejected = false;
     try { TensorTaskPool invalid_mode({}, 2); }

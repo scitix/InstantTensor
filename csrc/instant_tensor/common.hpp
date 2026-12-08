@@ -60,14 +60,22 @@ inline std::optional<string> get_env(const string& name) {
     }
 }
 
-inline bool _env_cache_buffer(){
-    static bool ret = get_env("INSTANTTENSOR_CACHE_BUFFER").value_or("0") == "1";
+inline bool _env_debug() {
+    // Cache this for repeated calls
+    static bool ret = get_env("INSTANTTENSOR_DEBUG").value_or("0") == "1";
     return ret;
 }
 
-inline bool _env_debug() {
-    static bool ret = get_env("INSTANTTENSOR_DEBUG").value_or("0") == "1";
-    return ret;
+inline bool _env_cache_buffer(){
+    return get_env("INSTANTTENSOR_CACHE_BUFFER").value_or("0") == "1";
+}
+
+inline string _env_exp_tensor_assign_policy() {
+    return get_env("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY").value_or("");
+}
+
+inline bool _env_exp_disable_file_interleave() {
+    return get_env("INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE").value_or("0") == "1";
 }
 
 template <typename... Args>

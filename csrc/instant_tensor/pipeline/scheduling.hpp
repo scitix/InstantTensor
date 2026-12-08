@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -129,11 +130,13 @@ public:
     //   TARGET_COUNT: no preassignment; claim by ascending target-rank count,
     //                 then descending size within each count.
     // Both experimental modes only issue unclaimed tensors whose target_ranks
-    // include the requesting rank. Equal-priority tensors retain tensor-ID order.
+    // include the requesting rank. Equal-priority tensors rotate across files,
+    // preserving tensor-ID order within each file.
     TensorTaskPool(const std::vector<TensorInfo>& tensors, size_t world_size)
         : claimed(tensors.size(), false), ordered(world_size), positions(world_size, 0),
           preassigned_counts(world_size, 0), preassigned_exhaustion_reported(world_size, false) {
-        auto mode = get_env("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY").value_or("");
+        auto mode = _env_exp_tensor_assign_policy();
+        bool disable_file_interleave = _env_exp_disable_file_interleave();
         if (!mode.empty() && mode != "SIZE" && mode != "TARGET_COUNT")
             throw std::invalid_argument("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY must be empty, SIZE or TARGET_COUNT");
         std::vector<size_t> size_order;
@@ -143,19 +146,60 @@ public:
             size_order.push_back(id);
             assigned_bytes += tensors[id].size;
         }
-        std::stable_sort(size_order.begin(), size_order.end(), [&](size_t a, size_t b) {
+        auto compare_size = [&](size_t a, size_t b) {
             return tensors[a].size > tensors[b].size;
-        });
-        // IMPORTANT: Stable sorting keeps descending size within each target-count group.
+        };
+        auto compare_target_count_and_size = [&](size_t a, size_t b) {
+            if (tensors[a].target_ranks.size() != tensors[b].target_ranks.size())
+                return tensors[a].target_ranks.size() < tensors[b].target_ranks.size();
+            return compare_size(a, b);
+        };
+        auto equal_priority = [](auto compare) {
+            return [compare](size_t a, size_t b) {
+                return !compare(a, b) && !compare(b, a);
+            };
+        };
+        auto interleave_files = [&](std::vector<size_t>::iterator first,
+                                    std::vector<size_t>::iterator last, auto same_priority) {
+            if (disable_file_interleave) return;
+            while (first != last) {
+                auto group_end = std::next(first);
+                while (group_end != last && same_priority(*first, *group_end))
+                    ++group_end;
+                if (group_end == std::next(first)) {
+                    first = group_end;
+                    continue;
+                }
+                std::map<size_t, std::deque<size_t>> tasks_by_file;
+                for (auto task = first; task != group_end; ++task)
+                    tasks_by_file[tensors[*task].file_index].push_back(*task);
+                auto output = first;
+                while (!tasks_by_file.empty()) {
+                    for (auto file = tasks_by_file.begin(); file != tasks_by_file.end();) {
+                        *output++ = file->second.front();
+                        file->second.pop_front();
+                        if (file->second.empty()) file = tasks_by_file.erase(file);
+                        else ++file;
+                    }
+                }
+                first = group_end;
+            }
+        };
+        std::stable_sort(size_order.begin(), size_order.end(), compare_size);
+        interleave_files(size_order.begin(), size_order.end(), equal_priority(compare_size));
+        // Stable sorting preserves the existing order among equal-priority tensors.
         auto target_count_order = size_order;
-        std::stable_sort(target_count_order.begin(), target_count_order.end(), [&](size_t a, size_t b) {
-            return tensors[a].target_ranks.size() < tensors[b].target_ranks.size();
-        });
+        std::stable_sort(target_count_order.begin(), target_count_order.end(), compare_target_count_and_size);
+        interleave_files(target_count_order.begin(), target_count_order.end(), equal_priority(compare_target_count_and_size));
 
         if (!mode.empty()) {
             const auto& order = mode == "SIZE" ? size_order : target_count_order;
             for (size_t id : order)
                 for (int rank : tensors[id].target_ranks) this->ordered.at(rank).push_back(id);
+            for (auto& tasks : this->ordered)
+                interleave_files(tasks.begin(), tasks.end(), equal_priority([&](size_t a, size_t b) {
+                    return mode == "SIZE" ? compare_size(a, b) : compare_target_count_and_size(a, b);
+                }));
             std::fill(this->preassigned_exhaustion_reported.begin(), this->preassigned_exhaustion_reported.end(), true);
             debug_log("Tensor scheduling: mode=%s", mode.c_str());
             return;
@@ -191,13 +235,19 @@ public:
             size_assignment.maximum_load, target_count_assignment.maximum_load);
 
         // Each rank consumes its assigned tensors first, then eligible steals.
-        // Both sections follow descending size with stable tensor-ID ties.
+        // Both sections follow descending size and interleave equal-size tasks across files.
         for (size_t id : size_order) this->ordered.at(assignment.owners[id]).push_back(id);
         for (size_t rank = 0; rank < world_size; ++rank)
             this->preassigned_counts[rank] = this->ordered[rank].size();
         for (size_t id : size_order)
             for (int rank : tensors[id].target_ranks)
                 if (rank != assignment.owners[id]) this->ordered.at(rank).push_back(id);
+        for (size_t rank = 0; rank < world_size; ++rank) {
+            auto& tasks = this->ordered[rank];
+            auto assigned_end = tasks.begin() + this->preassigned_counts[rank];
+            interleave_files(tasks.begin(), assigned_end, equal_priority(compare_size));
+            interleave_files(assigned_end, tasks.end(), equal_priority(compare_size));
+        }
     }
 
     int64_t claim(int rank) {
