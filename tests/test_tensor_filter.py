@@ -1,12 +1,10 @@
 import fnmatch
 import random
-import sys
 import unittest
-from contextlib import ExitStack
 from unittest import mock
 
 from instanttensor import safe_open
-import instanttensor._internal.metadata as impl
+import instanttensor._internal.loader as impl
 
 
 class TensorFilterTest(unittest.TestCase):
@@ -119,11 +117,11 @@ class TensorFilterTest(unittest.TestCase):
             self.assertTrue(impl.compile_name_matcher(["broken["], mode)("broken["))
 
     def test_public_api_validates_before_reading_metadata(self):
-        with mock.patch(f"{safe_open.__module__}.read_safetensors_metadata") as read:
+        with mock.patch.object(safe_open, "_read_metadata") as read:
             with self.assertRaisesRegex(ValueError, "tensor_name_match_mode"):
-                safe_open("mock.safetensors", "pt", "cuda:0", tensor_name_match_mode="auto")
+                safe_open([], "pt", "cuda:0", tensor_name_match_mode="auto")
             with self.assertRaisesRegex(ValueError, "Invalid regex"):
-                safe_open("mock.safetensors", "pt", "cuda:0", tensor_filter=["["], tensor_name_match_mode="regex")
+                safe_open([], "pt", "cuda:0", tensor_filter=["["], tensor_name_match_mode="regex")
             read.assert_not_called()
 
     def test_selection_uses_only_the_explicit_mode(self):
@@ -140,19 +138,16 @@ class TensorFilterTest(unittest.TestCase):
             ({"tensor_filter": None}, names),
             ({"tensor_filter": []}, []),
         ]
-        with ExitStack() as mocks:
-            if sys.platform != "win32":
-                mocks.enter_context(mock.patch.object(safe_open, "_determine_io_params"))
-                mocks.enter_context(mock.patch.object(safe_open, "_finalize_buffer_size"))
-            mocks.enter_context(mock.patch(f"{safe_open.__module__}.read_safetensors_metadata",
-                                           return_value=(None, metadata, 64)))
-            for kwargs, selected in cases:
-                with self.subTest(kwargs=kwargs):
-                    loader = safe_open("mock.safetensors", "pt", "cuda:0", load_now=False, **kwargs)
-                    self.assertEqual(loader.keys(), selected)
-                    self.assertEqual(loader.total_tensor_size, 4 * len(selected))
-                    self.assertEqual(loader.tensor_keep, [name in selected for name in names])
-                    self.assertTrue(all(type(keep) is bool for keep in loader.tensor_keep))
+        for kwargs, selected in cases:
+            with self.subTest(kwargs=kwargs), \
+                 mock.patch.object(safe_open, "_determine_io_params"), \
+                 mock.patch.object(safe_open, "_finalize_buffer_size"), \
+                 mock.patch.object(safe_open, "_read_metadata", return_value=[(None, metadata, 64)]):
+                loader = safe_open("mock.safetensors", "pt", "cuda:0", load_now=False, **kwargs)
+                self.assertEqual(loader.keys(), selected)
+                self.assertEqual(loader.total_tensor_size, 4 * len(selected))
+                self.assertEqual(loader.tensor_keep, [name in selected for name in names])
+                self.assertTrue(all(type(keep) is bool for keep in loader.tensor_keep))
 
 
 if __name__ == "__main__":

@@ -73,21 +73,12 @@ Performance depends on your hardware and workload; benchmark before choosing.
   pip install instanttensor
   ```
 
-Windows wheels are built for CPython **3.10–3.14 on x64** and **3.11–3.13
-on ARM64**. On ARM64, install native PyTorch from its CPU wheel index first:
-
-```powershell
-python -m pip install "torch>=2.8" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install instanttensor
-```
-
-On Windows, `safe_open(path, "pt", "cpu")` uses buffered Win32 `ReadFile`
-I/O. A CUDA device can also be used with a CUDA-enabled PyTorch install.
-`Backend.WIN32` (the default) and `BackendPolicy.BUFFERED` select this reader.
-It supports shard lists, tensor filters and `chunk_size`. Each tensor owns its
-storage even with `copy=False`; there is no shared ring buffer. Distributed
-loading and the Linux buffer, concurrency, I/O depth and memory-budget
-settings are not supported on Windows.
+Windows wheels support CPython 3.10–3.14 on x64 and 3.11–3.13 on ARM64.
+On ARM64, first run `python -m pip install "torch>=2.8" --index-url https://download.pytorch.org/whl/cpu`.
+`safe_open(path, "pt", "cpu")` uses buffered Win32 reads (`Backend.WIN32`);
+CUDA devices work with CUDA-enabled PyTorch. The reader supports sharding,
+filters and `chunk_size`, but not distributed loading or Linux buffer tuning.
+Tensors own their storage even with `copy=False`.
 
 ### Method 2: Build from source
   ```bash
@@ -98,9 +89,8 @@ settings are not supported on Windows.
   # For a debug build, set "DEBUG=1" before "pip"
   ```
 
-On Windows, install the Visual Studio C++ build tools and Windows SDK for
-your Python architecture, then run `python -m pip install .`. The Win32
-extension does not require the Linux submodules.
+On Windows, install the Visual Studio C++ build tools and Windows SDK, skip
+the Linux submodules, and run `python -m pip install .`.
 
 ## Usage
 
