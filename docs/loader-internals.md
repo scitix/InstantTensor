@@ -24,11 +24,27 @@ The resource budget includes `max_local_world_size`, the largest number of group
 members sharing a host or cgroup. Default AIO/URING/CUFILE/FGDS IO depths use
 this divisor instead of the global group size.
 
-Rank zero owns a task pool sorted by `tensor_bytes / demander_count`, descending,
-with stable tensor-ID ties. Each requester claims its highest-priority unclaimed
-tensor. The IO thread must allocate that tensor's staging range and acknowledge
-acceptance before the requester claims another. Allocation pressure cannot cause
-it to skip the claimed task. Each tensor is read by exactly one demander.
+Rank zero preassigns tensors by comparing two greedy strategies. The first
+considers tensors by descending size; the second by ascending target-rank
+count, then descending size. Each assigns the tensor to its least-loaded target
+rank by assigned bytes, breaking load ties by rank ID. The plan with the lower
+maximum rank load wins, with the first strategy winning ties. Debug output
+reports the selected strategy and both maximum loads.
+
+Each rank receives its preassigned tensors in descending size order. After
+exhausting them, it steals the largest unclaimed tensor that includes it in
+its target ranks. Equal-size tasks preserve tensor-ID order. Claiming is final,
+so owners skip tasks already stolen. The IO thread must allocate the claimed
+tensor's staging range and acknowledge acceptance before the requester claims
+another. Each tensor is read by exactly one demander.
+
+For comparisons, `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY=SIZE` disables preassignment
+and issues the largest unclaimed tensor whose targets include the requester.
+`TARGET_COUNT` orders eligible tensors by ascending target count, then
+descending size. Both preserve tensor-ID ties and global claim exclusivity.
+Unset or empty uses normal preassignment. Rank zero reads this environment variable when
+constructing each task pool and reports the chosen mode in debug output.
+Preassignment-exhaustion messages apply only to normal preassignment.
 
 At the Python/C++ boundary, file ranges and target ranks become one `TensorInfo`
 per tensor, with `file_index`, `file_offset`, `size`, and `target_ranks` fields.
