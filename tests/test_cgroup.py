@@ -40,6 +40,7 @@ class CgroupTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cgroup.v2_path(text)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory file descriptors")
     def test_resource_files_and_missing_controllers(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             path = Path(directory)
@@ -77,6 +78,7 @@ class CgroupTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 cgroup.resources(0, entry(1).key, "/")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux /proc/self/fdinfo")
     def test_query_includes_unlimited_parents_and_visible_root(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -128,6 +130,8 @@ class CgroupTest(unittest.TestCase):
         self.run_distributed("nccl")
 
     def run_distributed(self, backend):
+        if sys.platform != "linux":
+            self.skipTest("distributed resource discovery reads Linux cgroup v2")
         root = Path(__file__).resolve().parents[1]
         env = dict(os.environ, PYTHONPATH=str(root))
         result = subprocess.run([

@@ -80,7 +80,7 @@ class ResourceAllocationTest(unittest.TestCase):
         with mock.patch.object(cgroup, "get_host_boot_id", return_value=BOOT), \
              mock.patch.object(cgroup, "query_resources", side_effect=ValueError("No v2")), \
              mock.patch.object(resources.os, "cpu_count", return_value=8), \
-             mock.patch.object(resources.os, "sched_getaffinity", return_value={1, 2}), \
+             mock.patch.object(resources.os, "sched_getaffinity", return_value={1, 2}, create=True), \
              mock.patch.object(resources, "host_available_bytes", return_value=500), \
              mock.patch.object(resources.torch.cuda, "get_device_properties", return_value=mock.Mock(is_integrated=False)), \
              mock.patch.object(resources.torch.cuda, "mem_get_info", return_value=(1000, 2000)):
@@ -110,15 +110,16 @@ class ResourceAllocationTest(unittest.TestCase):
             with self.subTest(integrated=integrated), \
                  mock.patch.object(cgroup, "get_host_boot_id", return_value=BOOT), \
                  mock.patch.object(cgroup, "query_resources", return_value=cgroup.CgroupSnapshot((), True)), \
+                 mock.patch.object(resources.os, "sched_getaffinity", return_value={0}, create=True), \
                  mock.patch.object(resources, "host_available_bytes", return_value=500), \
                  mock.patch.object(resources.torch.cuda, "get_device_properties", return_value=mock.Mock(is_integrated=integrated)) as properties, \
                  mock.patch.object(resources.torch.cuda, "mem_get_info", return_value=(1000, 2000)) as query:
                 local = resources.query_rank_resources("cuda:1", max_free_mem_usage=0.25)
-            properties.assert_called_once_with("cuda:1")
-            query.assert_called_once_with("cuda:1")
-            self.assertEqual(local.device_free_mem, 1000)
-            self.assertEqual(local.is_integrated, integrated)
-            self.assertEqual(local.max_free_mem_usage, 0.25)
+                properties.assert_called_once_with("cuda:1")
+                query.assert_called_once_with("cuda:1")
+                self.assertEqual(local.device_free_mem, 1000)
+                self.assertEqual(local.is_integrated, integrated)
+                self.assertEqual(local.max_free_mem_usage, 0.25)
 
     def test_rank_configuration_must_match(self):
         for field, value in (("max_free_mem_usage", 0.5), ("is_integrated", True)):

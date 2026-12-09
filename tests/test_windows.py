@@ -49,6 +49,30 @@ class WindowsWheelTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "shape or byte range"):
                     list(loader.tensors())
 
+    def test_win32_chunk_size_must_fit_a_positive_dword(self):
+        for size in (0, -1, 1 << 32):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "chunk_size"):
+                safe_open([], "pt", "cpu", chunk_size=size)
+
+    def test_linux_options_and_process_groups_are_rejected(self):
+        for option in ("buffer_size", "io_depth", "concurrency", "max_free_mem_usage"):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, option):
+                safe_open([], "pt", "cpu", **{option: 1})
+        with self.assertRaisesRegex(ValueError, "distributed"):
+            safe_open([], "pt", "cpu", process_group=object())
+
+    def test_deferred_open_reports_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_shard(Path(tmp, "weights"), {
+                "one": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]},
+            }, b"x")
+            loader = safe_open(path, "pt", "cpu", load_now=False)
+            with self.assertRaisesRegex(RuntimeError, "requires an open"):
+                next(loader.tensors())
+            Path(path).unlink()
+            with self.assertRaises(FileNotFoundError), loader:
+                self.fail("Win32 open unexpectedly succeeded")
+
     def test_native_reads_above_four_gib(self):
         import ctypes
         import msvcrt

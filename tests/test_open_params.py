@@ -31,6 +31,7 @@ def make_loader(process_group, device):
     return loader
 
 
+@unittest.skipUnless(sys.platform == "linux", "requires the Linux native open and distributed loader")
 class OpenParamsTest(unittest.TestCase):
     def test_local_open_skips_collective(self):
         loader = make_loader(None, torch.device('cpu'))

@@ -1,3 +1,4 @@
+import sys
 import unittest
 from unittest import mock
 
@@ -7,6 +8,7 @@ import instanttensor._internal.loader as impl
 
 
 class ChunkLimitTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux page-aligned I/O backend")
     def test_chunk_size_is_limited_after_page_alignment(self):
         loader = impl.safe_open.__new__(impl.safe_open)
         loader.filename = ["model.safetensors"]

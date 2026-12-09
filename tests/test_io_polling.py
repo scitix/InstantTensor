@@ -8,6 +8,7 @@ import unittest
 import warnings
 
 
+@unittest.skipUnless(sys.platform == "linux", "requires the Linux native I/O backends")
 class IOPollingTest(unittest.TestCase):
     def test_gpu_early_close(self):
         import torch

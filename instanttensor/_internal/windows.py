@@ -47,6 +47,8 @@ class safe_open(BaseLoader):
         self.loader_handle = None
 
     def tensors(self):
+        if self._invalidated:
+            raise RuntimeError("tensors() called after safe_open context exited")
         if self.loader_handle is None:
             raise RuntimeError("tensors() requires an open safe_open context")
         if self.iterated:
