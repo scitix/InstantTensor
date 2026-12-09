@@ -1,14 +1,16 @@
 """Tests for the copy=True/copy=False API on safe_open (issues #8 and #9)."""
 
+import sys
 import warnings
 
 import pytest
 import torch
 
 cuda_available = torch.cuda.is_available()
-pytestmark = pytest.mark.skipif(not cuda_available, reason="CUDA required")
+device = 0 if cuda_available else "cpu"
+pytestmark = pytest.mark.skipif(not cuda_available and sys.platform != "win32", reason="Linux loader requires CUDA")
 
-if cuda_available:
+if cuda_available or sys.platform == "win32":
     from safetensors.torch import save_file
 
     from instanttensor import safe_open
@@ -26,6 +28,8 @@ def small_safetensors(tmp_path):
 @pytest.fixture
 def ring_buffer_safetensors(tmp_path):
     """16 x 4 MiB tensors so an 8 MiB buffer forces ring-buffer reuse."""
+    if sys.platform == "win32":
+        pytest.skip("the Win32 reader does not reuse a ring buffer")
     tensors = {
         f"w{i}": torch.full((1024 * 1024,), float(i), dtype=torch.float32)
         for i in range(16)
@@ -38,7 +42,7 @@ def ring_buffer_safetensors(tmp_path):
 def test_copy_true_default_yields_owning_tensors(small_safetensors):
     path, expected = small_safetensors
     collected = {}
-    with safe_open(path, framework="pt", device=0) as f:
+    with safe_open(path, framework="pt", device=device) as f:
         for name, tensor in f.tensors():
             collected[name] = tensor
     for name, exp in expected.items():
@@ -47,7 +51,7 @@ def test_copy_true_default_yields_owning_tensors(small_safetensors):
 
 def test_copy_true_tensors_have_independent_storage(small_safetensors):
     path, _ = small_safetensors
-    with safe_open(path, framework="pt", device=0, copy=True) as f:
+    with safe_open(path, framework="pt", device=device, copy=True) as f:
         collected = list(f.tensors())
     intervals = sorted(
         (
@@ -69,7 +73,7 @@ def test_copy_true_tensors_have_independent_storage(small_safetensors):
 def test_copy_true_survives_list_materialization(small_safetensors):
     """Issue #8: list(f.tensors()) then exit, then read."""
     path, expected = small_safetensors
-    with safe_open(path, framework="pt", device=0) as f:
+    with safe_open(path, framework="pt", device=device) as f:
         weights_list = list(f.tensors())
     for name, tensor in weights_list:
         torch.testing.assert_close(tensor.cpu(), expected[name])
@@ -92,16 +96,18 @@ def test_copy_false_warns_when_buffer_smaller_than_total(ring_buffer_safetensors
 
 
 @pytest.mark.parametrize("copy", [False, True])
-def test_filtered_copy_warning_includes_alignment_padding(small_safetensors, copy):
-    """Tensor bytes fitting in the buffer must not suppress filtered warnings."""
+def test_filtered_copy_warns_only_for_ring_views(small_safetensors, copy):
+    """Filtered ring views can overlap even when tensor bytes fit in the buffer."""
     path, expected = small_safetensors
     selected = ["w[0]", "w2", "w4", "w6"]
+    ring_options = {} if sys.platform == "win32" else {"io_depth": 1, "buffer_size": 65536}
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with safe_open(path, "pt", 0, tensor_filter=selected,
+        with safe_open(path, "pt", device, tensor_filter=selected,
                        tensor_name_match_mode="exact", copy=copy,
-                       chunk_size=4096, io_depth=1, buffer_size=65536) as f:
-            assert f.buffer_size >= f.total_tensor_size
+                       chunk_size=4096, **ring_options) as f:
+            if ring_options:
+                assert f.buffer_size >= f.total_tensor_size
             loaded = {}
             for name, tensor in f.tensors():
                 loaded[name] = tensor.cpu()
@@ -109,7 +115,7 @@ def test_filtered_copy_warning_includes_alignment_padding(small_safetensors, cop
     for name, tensor in loaded.items():
         torch.testing.assert_close(tensor, expected[name])
     messages = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
-    assert any("copy=False" in message for message in messages) is (not copy)
+    assert any("copy=False" in message for message in messages) == (bool(ring_options) and not copy)
 
 
 def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):
@@ -127,15 +133,16 @@ def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):
 
 
 def test_buffer_size_and_total_tensor_size_are_public(small_safetensors):
-    path, _ = small_safetensors
-    with safe_open(path, framework="pt", device=0) as f:
-        assert isinstance(f.buffer_size, int) and f.buffer_size > 0
-        assert isinstance(f.total_tensor_size, int) and f.total_tensor_size > 0
+    path, expected = small_safetensors
+    with safe_open(path, framework="pt", device=device) as f:
+        if sys.platform != "win32":
+            assert isinstance(f.buffer_size, int) and f.buffer_size > 0
+        assert f.total_tensor_size == sum(t.numel() * t.element_size() for t in expected.values())
 
 
 def test_tensors_after_exit_raises(small_safetensors):
     path, _ = small_safetensors
-    with safe_open(path, framework="pt", device=0) as f:
+    with safe_open(path, framework="pt", device=device) as f:
         pass
     with pytest.raises(RuntimeError, match="context exited"):
         next(iter(f.tensors()))

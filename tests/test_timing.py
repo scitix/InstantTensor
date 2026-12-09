@@ -1,4 +1,5 @@
 from contextlib import ExitStack, contextmanager
+import sys
 import unittest
 from unittest import mock
 
@@ -8,6 +9,7 @@ import instanttensor._internal.loader as impl
 from instanttensor._internal.resources import ResourceBudget
 
 
+@unittest.skipUnless(sys.platform == "linux", "measures stages of the Linux GPU loader")
 class LoaderTimingTest(unittest.TestCase):
     @contextmanager
     def timed_loader(self, load_now):

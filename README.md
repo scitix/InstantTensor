@@ -62,7 +62,7 @@ Performance depends on your hardware and workload; benchmark before choosing.
 
 ### Requirements
 
-- GPU platforms: CUDA, ROCm
+- Linux GPU platforms: CUDA, ROCm
 - Framework: PyTorch
 - `URING`/`URING_BUFFERED`: Linux kernel 5.6 or newer; 5.15 or newer is recommended
 - `FGDS`: the [fgds](https://github.com/Storage-and-OS-for-AI/fgds) kernel module and `libfgds.so` must be installed (available in the process via `LD_PRELOAD` or on the `LD_LIBRARY_PATH`)
@@ -73,6 +73,13 @@ Performance depends on your hardware and workload; benchmark before choosing.
   pip install instanttensor
   ```
 
+Windows wheels support CPython 3.10–3.14 on x64 and 3.11–3.13 on ARM64.
+On ARM64, first run `python -m pip install "torch>=2.8" --index-url https://download.pytorch.org/whl/cpu`.
+`safe_open(path, "pt", "cpu")` uses buffered Win32 reads (`Backend.WIN32`);
+CUDA devices work with CUDA-enabled PyTorch. The reader supports sharding,
+filters and `chunk_size`, but not distributed loading or Linux buffer tuning.
+Tensors own their storage even with `copy=False`.
+
 ### Method 2: Build from source
   ```bash
   git clone https://github.com/scitix/InstantTensor.git
@@ -81,6 +88,9 @@ Performance depends on your hardware and workload; benchmark before choosing.
   pip install .
   # For a debug build, set "DEBUG=1" before "pip"
   ```
+
+On Windows, install the Visual Studio C++ build tools and Windows SDK, skip
+the Linux submodules, and run `python -m pip install .`.
 
 ## Usage
 

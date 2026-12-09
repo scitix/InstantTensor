@@ -1,12 +1,13 @@
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 class CufileWorkerTest(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("g++"), "g++ required")
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("g++"), "requires Linux and g++")
     def test_complete_read_in_worker(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:

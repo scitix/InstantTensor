@@ -6,9 +6,7 @@ import re
 import fnmatch
 import warnings
 import torch # must before instanttensor._C
-import torch.distributed as dist
 import instanttensor._C as _C
-from .resources import negotiate_resources
 from enum import Enum
 from typing import Union, Generator, Optional, Callable, Literal
 import threading
@@ -31,11 +29,8 @@ def debug_log(message, *args):
         print(f"[InstantTensor][DEBUG] {message}", file=sys.stderr, flush=True)
 
 
-try:
+if hasattr(_C, "cleanup"):
     atexit.register(_C.cleanup)
-except AttributeError:
-    # _C module is mocked (e.g., during Sphinx documentation build)
-    debug_log("instanttensor._C is mocked, skipping cleanup registration")
 
 
 # How to choose a backend:
@@ -61,32 +56,37 @@ except AttributeError:
 #   InstantTensor uses MMAP by default for in-memory filesystems. In other cases,
 #   it tries URING first and falls back to AIO to balance performance and broad
 #   compatibility.
-_backend_values = _C.backend_values()
+if sys.platform == "win32":
+    class Backend(Enum):
+        WIN32 = "WIN32"
 
+    default_buffered_io_backend = [Backend.WIN32]
+else:
+    import torch.distributed as dist
+    from .resources import negotiate_resources
 
-class Backend(Enum):
-    AIO = _backend_values["AIO"]
-    AIO_BUFFERED = _backend_values["AIO_BUFFERED"]
-    URING = _backend_values["URING"]
-    URING_BUFFERED = _backend_values["URING_BUFFERED"]
-    CUFILE = _backend_values["CUFILE"]
-    MMAP = _backend_values["MMAP"]
-    FGDS = _backend_values["FGDS"]
+    _backend_values = _C.backend_values()
 
+    class Backend(Enum):
+        AIO = _backend_values["AIO"]
+        AIO_BUFFERED = _backend_values["AIO_BUFFERED"]
+        URING = _backend_values["URING"]
+        URING_BUFFERED = _backend_values["URING_BUFFERED"]
+        CUFILE = _backend_values["CUFILE"]
+        MMAP = _backend_values["MMAP"]
+        FGDS = _backend_values["FGDS"]
 
-del _backend_values
+    del _backend_values
+    default_backend = [Backend.URING, Backend.AIO]
+    default_buffered_io_backend = [Backend.URING_BUFFERED, Backend.MMAP]
+    default_in_memory_backend = [Backend.MMAP]
+    available_in_memory_backends = [Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED]
+    MAX_IO_DEPTH = _C.MAX_IO_DEPTH
+    MAX_CHUNK_SIZE = _C.MAX_CHUNK_SIZE
 
 
 class BackendPolicy(Enum):
     BUFFERED = "BUFFERED"
-
-
-default_backend = [Backend.URING, Backend.AIO]
-default_buffered_io_backend = [Backend.URING_BUFFERED, Backend.MMAP]
-default_in_memory_backend = [Backend.MMAP]
-available_in_memory_backends = [Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED]
-MAX_IO_DEPTH = _C.MAX_IO_DEPTH
-MAX_CHUNK_SIZE = _C.MAX_CHUNK_SIZE
 
 
 BackendCandidate = Union[Backend, BackendPolicy]
@@ -619,11 +619,10 @@ class safe_open:
         if isinstance(filename, str):
             filename = [filename]
 
-        filename.sort()
+        filename = sorted(filename)
 
         device = torch.device(device)
-        if device.type != "cuda":
-            raise ValueError("InstantTensor only supports CUDA devices for now")
+        self._validate_target(device, process_group)
         if framework != "pt":
             raise ValueError("InstantTensor only supports pytorch for now")
 
@@ -684,7 +683,17 @@ class safe_open:
         self.total_tensor_size = sum(self.tensor_sizes)
         self.metadata_seconds = time.perf_counter() - metadata_started_at
 
-        self._finalize_buffer_size(config.buffer_size)
+        self._prepare_open(config.buffer_size, tensor_filter)
+        if load_now:
+            self._open()
+
+    @staticmethod
+    def _validate_target(device, process_group):
+        if device.type != "cuda":
+            raise ValueError("InstantTensor only supports CUDA devices for now")
+
+    def _prepare_open(self, buffer_size, tensor_filter):
+        self._finalize_buffer_size(buffer_size)
 
         if not self.copy and (tensor_filter is not None or self.buffer_size < self.total_tensor_size):
             warnings.warn(
@@ -702,8 +711,6 @@ class safe_open:
         prepared_at = time.perf_counter()
         self.check_seconds = prepared_at - check_started_at
         self.prepare_seconds = prepared_at - self.created_at
-        if load_now:
-            self._open()
 
     def _determine_io_params(self, config: OpenConfig):
         buffer_size = config.buffer_size
@@ -1098,7 +1105,7 @@ class safe_open:
         """
         return self.offset_keys()
 
-    def metadata(self) -> dict:
+    def metadata(self) -> Optional[dict]:
         """Safetensors-compatible API: get the file-level metadata from the safetensors file(s).
         
         This method returns the special non-tensor information stored in the
@@ -1114,7 +1121,7 @@ class safe_open:
             ...     if meta:
             ...         print(f"File format: {meta.get('format', 'pt')}")
         """
-        return dict(self.file_metadata)
+        return None if self.file_metadata is None else dict(self.file_metadata)
 
     def offset_keys(self) -> list[str]:
         """Safetensors-compatible API: get the names of all tensors, ordered by their offset in the file.

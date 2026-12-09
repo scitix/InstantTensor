@@ -81,6 +81,9 @@ class BuildExt(build_ext):
 
 
 def get_ext_modules():
+    if os.name == "nt":
+        return [Extension(f"{package_name}._C", ["csrc/instant_tensor/io/windows.c"])]
+
     debug = os.environ.get("DEBUG", "0") == "1"
     cxx_flags = ["-std=c++17", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]
     cxx_flags += ["-O0", "-g"] if debug else []
@@ -112,5 +115,5 @@ def get_ext_modules():
 
 setup(
     ext_modules=get_ext_modules(),
-    cmdclass={"build_ext": BuildExt},
+    cmdclass={} if os.name == "nt" else {"build_ext": BuildExt},
 )
