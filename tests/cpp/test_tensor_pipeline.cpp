@@ -48,6 +48,64 @@ void cleanup_io_backends() {}
 }
 #include "../../csrc/instant_tensor/loader.cpp"
 
+// Simulate rank 1 receiving enough tensors to reuse the P2P event slots.
+static void test_pipelined_receives() {
+    constexpr int64_t tensor_count = 24;
+    struct MockEvent { int64_t sequence; void *destination; };
+    static int64_t submitted = 0;
+    static void *receive_buffer = nullptr;
+    nccl_binding::lib_handle = reinterpret_cast<void*>(2);
+    ncclRecv_fn = [](void *dst, size_t size, ncclDataType_t, int peer, ncclComm_t, cudaStream_t) {
+        assert(peer == 0 && size == 16);
+        receive_buffer = dst;
+        return ncclSuccess;
+    };
+    cudaEventCreateWithFlags_fn = [](cudaEvent_t *event, unsigned) {
+        *event = new MockEvent{};
+        return cudaSuccess;
+    };
+    cudaEventRecord_fn = [](cudaEvent_t event, cudaStream_t) {
+        auto &pending = *static_cast<MockEvent*>(event);
+        assert(!pending.destination);
+        pending = {++submitted, receive_buffer};
+        return cudaSuccess;
+    };
+    cudaEventQuery_fn = [](cudaEvent_t event) {
+        auto &pending = *static_cast<MockEvent*>(event);
+        // Each receive except the last needs a later submission to complete.
+        if (pending.sequence == submitted && submitted < tensor_count) return cudaErrorNotReady;
+        memset(pending.destination, pending.sequence, 16);
+        pending.destination = nullptr;
+        return cudaSuccess;
+    };
+    cudaEventDestroy_fn = [](cudaEvent_t event) {
+        delete static_cast<MockEvent*>(event);
+        return cudaSuccess;
+    };
+
+    Loader receiver({"unused"}, 0,1,2,1,4096,4096,16,4096,2,Backend::MMAP,
+                    std::vector<TensorInfo>(tensor_count, {0,0,16,{0,1}}));
+    assert(receiver.take_control()->message.kind == CLAIM);
+    receiver.receive_control({CLAIMED, -1});
+    for (int64_t id = 0; id < tensor_count; ++id)
+        receiver.receive_control({TRANSFER_REQUEST, id, 0, 1});
+    for (int64_t id = 0; id < tensor_count; ++id) {
+        auto request = receiver.take_control()->message;
+        assert(request.kind == TRANSFER_MSN_REQUEST && request.tensor_id == id);
+    }
+    // A missing MSN must hold back every later grant.
+    for (int64_t id = tensor_count - 1; id >= 0; --id)
+        receiver.receive_control({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+    for (size_t id = 0; id < tensor_count; ++id) {
+        auto tensor = receiver.next();
+        assert(tensor.tensor_id == id && *static_cast<unsigned char*>(tensor.data) == id + 1);
+        receiver.release(id);
+    }
+    assert(receiver.take_control()->message.kind == RANK_DONE);
+    receiver.receive_control({FINISHED});
+    receiver.close();
+}
+
 int main() {
     cuda_binding::lib_handle = reinterpret_cast<void*>(2);
     cudaSetDevice_fn = [](int) { return cudaSuccess; };
@@ -95,4 +153,5 @@ int main() {
     assert(caught);
     try { loader.close(); } catch (const std::runtime_error&) {}
     assert(aborts > 0 && active == 0);
+    test_pipelined_receives();
 }

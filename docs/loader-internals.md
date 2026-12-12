@@ -196,18 +196,21 @@ additional NCCL group or warmup is needed. Loading has exclusive use of this
 communicator until close, since unrelated operations would not follow the MSN
 ordering protocol.
 
-Source readiness causes an OFFER. The receiver reserves its target buffer,
-then requests a sequence assignment from rank zero. The allocator atomically
-assigns `(global_msn, source_msn, destination_msn)` and informs both endpoints.
-A rank's sends and receives share a single local sequence and a width-one window.
-Out-of-order grants are cached until their local MSN becomes current.
+Once the source data is ready, the sender issues a `TRANSFER_REQUEST`.
+The receiver reserves its target buffer and sends a `TRANSFER_MSN_REQUEST`
+to rank zero. Rank zero assigns `(global_msn, source_msn, destination_msn)`
+atomically and sends both endpoints a `TRANSFER_MSN_GRANT`.
 
-The local MSN advances after the operation's CUDA event completes, not after
-`ncclSend`/`ncclRecv` returns. There is no global execution barrier: disjoint
-endpoint pairs may proceed concurrently. Every rank's order is a projection of
-the global assignment order, so dependencies cannot form a cycle. This argument
-requires both buffers and source data to be ready before numbering; numbered
-messages cannot be silently cancelled or skipped.
+Sends and receives share one local MSN sequence. The device manager queues
+every contiguous run of grants and holds later grants until gaps close. The
+P2P worker enqueues up to two operations on one CUDA stream in local MSN
+order. It checks events in FIFO order and reports each completion separately.
+Only then may the manager release a send reference or deliver a received tensor.
+
+Each rank follows the same global order restricted to its own transfers, so
+ordering dependencies cannot form a cycle. Disjoint endpoint pairs may proceed
+concurrently. Both buffers and the source data must be ready before numbering,
+and every numbered transfer must run.
 
 ## Delivery, reclamation and close
 

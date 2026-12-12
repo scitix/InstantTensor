@@ -83,6 +83,14 @@ inline ncclResult_t ncclCommUserRank(const ncclComm_t comm, int* rank) {
 inline ncclResult_t ncclCommCount(const ncclComm_t comm, int* count) {
     return ncclCommCount_fn(comm, count);
 }
+inline ncclResult_t ncclSend(const void* sendbuff, size_t count, ncclDataType_t datatype,
+    int peer, ncclComm_t comm, cudaStream_t stream) {
+    return ncclSend_fn(sendbuff, count, datatype, peer, comm, stream);
+}
+inline ncclResult_t ncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype,
+    int peer, ncclComm_t comm, cudaStream_t stream) {
+    return ncclRecv_fn(recvbuff, count, datatype, peer, comm, stream);
+}
 inline const char* ncclGetErrorString(ncclResult_t result) {
     return ncclGetErrorString_fn(result);
 }
