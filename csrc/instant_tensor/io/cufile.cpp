@@ -109,7 +109,7 @@ IOSubmitStatus CuFileBackend::start_read_chunk(chunk_id_t id) {
     size_t file_offset = state.rank_file_offset;
     size_t device_offset = chunk.staging_buffer_offset + (file_offset - chunk.file_offset);
     size_t logical_size = state.rank_size;
-    this->worker_threads->submit(state.io_request_id, [=]() {
+    this->worker_threads->submit(state.io_request_id, [=, this]() {
         size_t completed = 0;
         while (completed < logical_size) {
             // cuFile supports unaligned ranges on O_DIRECT files, including retry tails.

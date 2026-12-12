@@ -31,29 +31,41 @@ rank by assigned bytes, breaking load ties by rank ID. The plan with the lower
 maximum rank load wins, with the first strategy winning ties. Debug output
 reports the selected strategy and both maximum loads.
 
-Each rank receives its preassigned tensors in descending size order. After
-exhausting them, it steals the largest unclaimed tensor that includes it in
-its target ranks. Equal-size tasks rotate across files in file-index order,
-preserving tensor-ID order within each file. Claiming is final,
-so owners skip tasks already stolen. The IO thread must allocate the claimed
-tensor's staging range and acknowledge acceptance before the requester claims
-another. Each tensor is read by exactly one demander.
+After selecting a preassignment plan, rank zero groups tensors by exact size
+and identical target-rank lists. Within each group, files are ordered by
+descending tensor count and ranks by descending assigned count, breaking ties
+by file/rank ID. File blocks are distributed round-robin across these ranks,
+removing a rank once its original quota is filled. The cursor continues across
+files. This preserves every rank's assigned bytes and per-group tensor count.
 
-For comparisons, `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY=SIZE` disables preassignment
-and issues the largest unclaimed tensor whose targets include the requester.
-`TARGET_COUNT` orders eligible tensors by ascending target count, then
-descending size. Equal-priority groups rotate across files, and both modes
-preserve global claim exclusivity.
-Unset or empty uses normal preassignment. Rank zero reads this environment variable when
-constructing each task pool and reports the chosen mode in debug output.
+Each rank first consumes its own preassigned list, skipping stolen tasks.
+The coordinator indexes unclaimed tensors by their position in the global
+order. A reverse index from tensor ID to map iterator lets a claim remove
+the task immediately. Each rank resumes stealing at its own numeric position
+using `lower_bound`, even if another rank has claimed the next task. Tasks
+ineligible for the requester remain available to other ranks.
+
+The coordinator interleaves each preassigned list separately and the global
+order once, before filtering by requesting rank. Within each descending
+power-of-two size bucket `[2^k, 2^(k+1))`, a file with n tensors contributes
+them at relative positions `(i + 0.5) / n` for zero-based i. File index breaks
+ties. Zero-byte tensors have their own bucket. Each file retains descending
+size order and tensor-ID order for ties. IO must allocate a tensor's staging range and
+acknowledge acceptance before its requester claims another tensor.
+
+For comparisons, `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY=SIZE` disables
+preassignment and uses descending size buckets for eligible tasks.
+`TARGET_COUNT` prioritizes ascending target count, then descending size buckets.
+Both modes start directly in the shared task map. File rotation in `TARGET_COUNT`
+also keeps different target counts separate. Both preserve global claim
+exclusivity. Unset or empty uses normal preassignment. Rank zero reads the mode
+when constructing the task pool and reports it in debug output.
 Preassignment-exhaustion messages apply only to normal preassignment.
 
-File interleaving is applied to each strategy's global order and again to each
-rank's final order after filtering. Normal preassignment interleaves the assigned
-and stealable sections separately, without moving tasks across that boundary.
-For `TARGET_COUNT`, an equal-priority group must match both target count and size.
-`INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE=1` skips interleaving for all policies;
-the default is `0`.
+`INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE=1` skips both post-assignment owner
+redistribution and file rotation in all task lists. Tasks then retain strict size
+ordering within each section and target-count priority where applicable.
+No file interleaving is performed before or during preassignment.
 
 At the Python/C++ boundary, file ranges and target ranks become one `TensorInfo`
 per tensor, with `file_index`, `file_offset`, `size`, and `target_ranks` fields.

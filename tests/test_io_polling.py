@@ -69,7 +69,7 @@ class IOPollingTest(unittest.TestCase):
             ]
             sanitize = os.environ.get("IO_TEST_SANITIZE")
             build = subprocess.run([
-                "g++", "-std=c++17", "-pthread", "-ffunction-sections",
+                "g++", "-std=c++20", "-pthread", "-ffunction-sections",
                 "-fdata-sections", "-Wl,--gc-sections", "-g",
                 *([f"-fsanitize={sanitize}", "-fno-omit-frame-pointer"] if sanitize else []),
                 *(f"-I{path}" for path in includes),

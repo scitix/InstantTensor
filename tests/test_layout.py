@@ -18,7 +18,7 @@ class LayoutTest(unittest.TestCase):
                 root / "csrc/third_party/atomic_queue/include",
             ]
             build = subprocess.run([
-                "g++", "-std=c++17", "-O2", "-pthread", "-ffunction-sections", "-fdata-sections",
+                "g++", "-std=c++20", "-O2", "-pthread", "-ffunction-sections", "-fdata-sections",
                 "-Wl,--gc-sections", *(f"-I{path}" for path in includes),
                 str(root / "tests/cpp/test_layout.cpp"),
                 "-ldl", "-o", str(executable),

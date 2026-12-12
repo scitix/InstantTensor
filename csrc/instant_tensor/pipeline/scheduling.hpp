@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <queue>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -123,158 +126,242 @@ struct TensorInfo {
 };
 
 class TensorTaskPool {
+    using UnclaimedTasks = std::map<size_t, size_t>; // Global order index -> tensor ID.
+
 public:
+    // The reverse index contains iterators into this pool's own map.
+    TensorTaskPool(const TensorTaskPool&) = delete;
+    TensorTaskPool(std::vector<TensorInfo>&&, size_t) = delete;
+
     // INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY controls task assignment:
     //   Empty/unset: choose the better preassignment plan, then allow stealing.
-    //   SIZE: no preassignment; claim tensors by descending size.
+    //   SIZE: no preassignment; claim tensors by descending size bucket.
     //   TARGET_COUNT: no preassignment; claim by ascending target-rank count,
-    //                 then descending size within each count.
+    //                 then descending size bucket within each count.
     // Both experimental modes only issue unclaimed tensors whose target_ranks
-    // include the requesting rank. Equal-priority tensors rotate across files,
-    // preserving tensor-ID order within each file.
+    // include the requesting rank. Each file's share of a size bucket sets
+    // its frequency, preserving descending size and tensor-ID order for ties.
+    // The coordinator borrows Loader's immutable metadata for eligibility checks.
     TensorTaskPool(const std::vector<TensorInfo>& tensors, size_t world_size)
-        : claimed(tensors.size(), false), rank_tasks(world_size) {
-        auto mode = _env_exp_tensor_assign_policy();
-        bool disable_file_interleave = _env_exp_disable_file_interleave();
-        if (!mode.empty() && mode != "SIZE" && mode != "TARGET_COUNT")
+        : tensor_metadata(tensors), task_by_tensor_id(tensors.size(), this->unclaimed_by_order.end()),
+          rank_tasks(world_size) {
+        const auto assignment_policy = _env_exp_tensor_assign_policy();
+        const bool interleave_enabled = !_env_exp_disable_file_interleave();
+        if (!assignment_policy.empty() && assignment_policy != "SIZE" && assignment_policy != "TARGET_COUNT")
             throw std::invalid_argument("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY must be empty, SIZE or TARGET_COUNT");
-        std::vector<size_t> size_order;
-        size_t assigned_bytes = 0;
-        for (size_t id = 0; id < tensors.size(); ++id) {
-            if (tensors[id].target_ranks.empty()) continue;
-            size_order.push_back(id);
-            assigned_bytes += tensors[id].size;
+
+        std::vector<size_t> tensor_order;
+        for (size_t tensor_id = 0; tensor_id < tensors.size(); ++tensor_id)
+            if (!tensors[tensor_id].target_ranks.empty()) tensor_order.push_back(tensor_id);
+        std::stable_sort(tensor_order.begin(), tensor_order.end(),
+            [&](size_t a, size_t b) { return tensors[a].size > tensors[b].size; });
+
+        if (assignment_policy.empty()) {
+            auto tensor_owners = this->preassign(tensors, tensor_order);
+            if (interleave_enabled) this->redistribute_by_file(tensors, tensor_owners);
+            for (size_t tensor_id : tensor_order)
+                this->rank_tasks.at(tensor_owners[tensor_id]).preassigned_tensor_ids.push_back(tensor_id);
+        } else {
+            if (assignment_policy == "TARGET_COUNT") this->sort_by_target_count(tensors, tensor_order);
+            for (auto& rank_state : this->rank_tasks) rank_state.preassigned_exhaustion_reported = true;
+            debug_log("Tensor scheduling: mode=%s", assignment_policy.c_str());
         }
-        auto compare_size = [&](size_t a, size_t b) {
-            return tensors[a].size > tensors[b].size;
-        };
-        auto compare_target_count_and_size = [&](size_t a, size_t b) {
-            if (tensors[a].target_ranks.size() != tensors[b].target_ranks.size())
-                return tensors[a].target_ranks.size() < tensors[b].target_ranks.size();
-            return compare_size(a, b);
-        };
-        auto equal_priority = [](auto compare) {
-            return [compare](size_t a, size_t b) {
-                return !compare(a, b) && !compare(b, a);
-            };
-        };
-        auto interleave_files = [&](std::vector<size_t>::iterator first,
-                                    std::vector<size_t>::iterator last, auto same_priority) {
-            if (disable_file_interleave) return;
-            while (first != last) {
-                auto group_end = std::next(first);
-                while (group_end != last && same_priority(*first, *group_end))
-                    ++group_end;
-                if (group_end == std::next(first)) {
-                    first = group_end;
-                    continue;
-                }
-                std::map<size_t, std::deque<size_t>> tasks_by_file;
-                for (auto task = first; task != group_end; ++task)
-                    tasks_by_file[tensors[*task].file_index].push_back(*task);
-                auto output = first;
-                while (!tasks_by_file.empty()) {
-                    for (auto file = tasks_by_file.begin(); file != tasks_by_file.end();) {
-                        *output++ = file->second.front();
-                        file->second.pop_front();
-                        if (file->second.empty()) file = tasks_by_file.erase(file);
-                        else ++file;
-                    }
-                }
-                first = group_end;
-            }
-        };
-        std::stable_sort(size_order.begin(), size_order.end(), compare_size);
-        interleave_files(size_order.begin(), size_order.end(), equal_priority(compare_size));
-        // Stable sorting preserves the existing order among equal-priority tensors.
-        auto target_count_order = size_order;
-        std::stable_sort(target_count_order.begin(), target_count_order.end(), compare_target_count_and_size);
-        interleave_files(target_count_order.begin(), target_count_order.end(), equal_priority(compare_target_count_and_size));
-
-        if (!mode.empty()) {
-            const auto& order = mode == "SIZE" ? size_order : target_count_order;
-            for (size_t id : order)
-                for (int rank : tensors[id].target_ranks) this->rank_tasks.at(rank).tensor_ids.push_back(id);
-            for (auto& rank_state : this->rank_tasks) {
-                auto& tasks = rank_state.tensor_ids;
-                interleave_files(tasks.begin(), tasks.end(), equal_priority([&](size_t a, size_t b) {
-                    return mode == "SIZE" ? compare_size(a, b) : compare_target_count_and_size(a, b);
-                }));
-                rank_state.preassigned_exhaustion_reported = true;
-            }
-            debug_log("Tensor scheduling: mode=%s", mode.c_str());
-            return;
+        if (interleave_enabled) {
+            for (auto& rank_state : this->rank_tasks)
+                this->interleave_files(rank_state.preassigned_tensor_ids, false);
+            this->interleave_files(tensor_order, assignment_policy == "TARGET_COUNT");
         }
-
-        struct Assignment {
-            std::vector<int> owners;
-            size_t maximum_load = 0;
-        };
-        auto static_assign_tensors_to_ranks = [&](const std::vector<size_t>& order) {
-            Assignment result{std::vector<int>(tensors.size(), -1)};
-            std::vector<size_t> rank_loads(world_size, 0);
-            for (size_t id : order) {
-                const auto& targets = tensors[id].target_ranks;
-                // target_ranks are sorted, so equal loads favor the lowest rank.
-                int owner = *std::min_element(targets.begin(), targets.end(), [&](int a, int b) {
-                    return rank_loads.at(a) < rank_loads.at(b);
-                });
-                result.owners[id] = owner;
-                rank_loads[owner] += tensors[id].size;
-                result.maximum_load = std::max(result.maximum_load, rank_loads[owner]);
-            }
-            return result;
-        };
-        auto size_assignment = static_assign_tensors_to_ranks(size_order);
-        auto target_count_assignment = static_assign_tensors_to_ranks(target_count_order);
-        bool use_target_count = target_count_assignment.maximum_load < size_assignment.maximum_load;
-        const auto& assignment = use_target_count ? target_count_assignment : size_assignment;
-        double average_rank_bytes = static_cast<double>(assigned_bytes) / world_size;
-        debug_log("Tensor preassignment: strategy=%d (%s), maximum_rank_bytes=%zu, average_rank_bytes=%.2f, max/avg=%.3f, strategy1=%zu, strategy2=%zu",
-            use_target_count ? 2 : 1, use_target_count ? "target count ascending, size descending" : "size descending",
-            assignment.maximum_load, average_rank_bytes, assignment.maximum_load / average_rank_bytes,
-            size_assignment.maximum_load, target_count_assignment.maximum_load);
-
-        // Each rank consumes its assigned tensors first, then eligible steals.
-        // Both sections follow descending size and interleave equal-size tasks across files.
-        for (size_t id : size_order) this->rank_tasks.at(assignment.owners[id]).tensor_ids.push_back(id);
-        for (auto& rank_state : this->rank_tasks)
-            rank_state.preassigned_count = rank_state.tensor_ids.size(); // statically assigned
-        for (size_t id : size_order)
-            for (int rank : tensors[id].target_ranks)
-                if (rank != assignment.owners[id]) this->rank_tasks.at(rank).tensor_ids.push_back(id); // dynamically stealable
-        for (auto& rank_state : this->rank_tasks) {
-            auto& tasks = rank_state.tensor_ids;
-            auto assigned_end = tasks.begin() + rank_state.preassigned_count;
-            interleave_files(tasks.begin(), assigned_end, equal_priority(compare_size));
-            interleave_files(assigned_end, tasks.end(), equal_priority(compare_size));
+        for (size_t order_index = 0; order_index < tensor_order.size(); ++order_index) {
+            size_t tensor_id = tensor_order[order_index];
+            this->task_by_tensor_id[tensor_id] = this->unclaimed_by_order.emplace_hint(
+                this->unclaimed_by_order.end(), order_index, tensor_id);
         }
     }
 
     int64_t claim(int rank) {
         auto& rank_state = this->rank_tasks.at(rank);
-        for (;;) {
-            if (rank_state.consume_position == rank_state.preassigned_count && !rank_state.preassigned_exhaustion_reported) {
-                debug_log("Rank %d exhausted its preassigned tensors; checking for tasks to steal", rank);
-                rank_state.preassigned_exhaustion_reported = true;
-            }
-            if (rank_state.consume_position == rank_state.tensor_ids.size()) return -1;
-            size_t id = rank_state.tensor_ids[rank_state.consume_position++];
-            if (!this->claimed[id]) {
-                this->claimed[id] = true;
-                return static_cast<int64_t>(id);
-            }
+        while (rank_state.preassigned_position < rank_state.preassigned_tensor_ids.size()) {
+            size_t tensor_id = rank_state.preassigned_tensor_ids[rank_state.preassigned_position++];
+            auto task = this->task_by_tensor_id[tensor_id];
+            if (task != this->unclaimed_by_order.end()) return this->claim_task(task);
         }
+        if (!rank_state.preassigned_exhaustion_reported) {
+            debug_log("Rank %d exhausted its preassigned tensors; checking for tasks to steal", rank);
+            rank_state.preassigned_exhaustion_reported = true;
+        }
+        // Another rank may erase the next candidate between calls. Resume by key.
+        auto task = this->unclaimed_by_order.lower_bound(rank_state.next_steal_index);
+        for (; task != this->unclaimed_by_order.end(); ++task) {
+            rank_state.next_steal_index = task->first + 1;
+            const auto& target_ranks = this->tensor_metadata[task->second].target_ranks;
+            if (std::binary_search(target_ranks.begin(), target_ranks.end(), rank))
+                return this->claim_task(task);
+        }
+        return -1;
     }
 
 private:
     struct RankTasks {
-        std::vector<size_t> tensor_ids;
-        size_t consume_position = 0;
-        size_t preassigned_count = 0;
+        std::vector<size_t> preassigned_tensor_ids;
+        size_t preassigned_position = 0;
+        size_t next_steal_index = 0;
         bool preassigned_exhaustion_reported = false;
     };
-    std::vector<bool> claimed;
+
+    int64_t claim_task(UnclaimedTasks::iterator task) {
+        size_t tensor_id = task->second;
+        this->task_by_tensor_id[tensor_id] = this->unclaimed_by_order.end();
+        this->unclaimed_by_order.erase(task);
+        return static_cast<int64_t>(tensor_id);
+    }
+
+    static void sort_by_target_count(const std::vector<TensorInfo>& tensors, std::vector<size_t>& tensor_order) {
+        // The input already follows descending size within each target count.
+        std::stable_sort(tensor_order.begin(), tensor_order.end(), [&](size_t a, size_t b) {
+            return tensors[a].target_ranks.size() < tensors[b].target_ranks.size();
+        });
+    }
+
+    std::vector<int> preassign(const std::vector<TensorInfo>& tensors,
+                               const std::vector<size_t>& size_order) const {
+        struct Assignment {
+            std::vector<int> tensor_owners;
+            size_t maximum_rank_bytes = 0;
+        };
+        auto static_assign_tensors_to_ranks = [&](const std::vector<size_t>& tensor_order) {
+            Assignment candidate{std::vector<int>(tensors.size(), -1)};
+            std::vector<size_t> assigned_bytes_by_rank(this->rank_tasks.size(), 0);
+            for (size_t tensor_id : tensor_order) {
+                const auto& target_ranks = tensors[tensor_id].target_ranks;
+                // target_ranks are sorted, so equal loads favor the lowest rank.
+                int owner = *std::min_element(target_ranks.begin(), target_ranks.end(), [&](int a, int b) {
+                    return assigned_bytes_by_rank.at(a) < assigned_bytes_by_rank.at(b);
+                });
+                candidate.tensor_owners[tensor_id] = owner;
+                assigned_bytes_by_rank[owner] += tensors[tensor_id].size;
+                candidate.maximum_rank_bytes = std::max(candidate.maximum_rank_bytes, assigned_bytes_by_rank[owner]);
+            }
+            return candidate;
+        };
+        auto size_assignment = static_assign_tensors_to_ranks(size_order);
+        auto target_count_order = size_order;
+        this->sort_by_target_count(tensors, target_count_order);
+        auto target_count_assignment = static_assign_tensors_to_ranks(target_count_order);
+        bool prefer_target_count = target_count_assignment.maximum_rank_bytes < size_assignment.maximum_rank_bytes;
+        auto& selected_assignment = prefer_target_count ? target_count_assignment : size_assignment;
+        if (_env_debug()) {
+            size_t assigned_bytes = 0;
+            for (size_t tensor_id : size_order) assigned_bytes += tensors[tensor_id].size;
+            double average_rank_bytes = static_cast<double>(assigned_bytes) / this->rank_tasks.size();
+            debug_log("Tensor preassignment: strategy=%d (%s), maximum_rank_bytes=%zu, average_rank_bytes=%.2f, max/avg=%.3f, strategy1=%zu, strategy2=%zu",
+                prefer_target_count ? 2 : 1, prefer_target_count ? "target count ascending, size descending" : "size descending",
+                selected_assignment.maximum_rank_bytes, average_rank_bytes, selected_assignment.maximum_rank_bytes / average_rank_bytes,
+                size_assignment.maximum_rank_bytes, target_count_assignment.maximum_rank_bytes);
+        }
+        return std::move(selected_assignment.tensor_owners);
+    }
+
+    static void redistribute_by_file(const std::vector<TensorInfo>& tensors, std::vector<int>& tensor_owners) {
+        // Equal sizes and identical eligible ranks allow owner changes without
+        // changing any rank's byte load or its quota within this group.
+        using SizeAndTargetRanks = std::pair<size_t, std::vector<int>>;
+        std::map<SizeAndTargetRanks, std::vector<size_t>> tensor_ids_by_size_and_targets;
+        for (size_t tensor_id = 0; tensor_id < tensors.size(); ++tensor_id) {
+            const auto& tensor = tensors[tensor_id];
+            if (tensor.target_ranks.size() > 1)
+                tensor_ids_by_size_and_targets[{tensor.size, tensor.target_ranks}].push_back(tensor_id);
+        }
+        for (const auto& [group_key, tensor_ids] : tensor_ids_by_size_and_targets) {
+            if (tensor_ids.size() == 1) continue;
+            std::map<size_t, std::vector<size_t>> tensor_ids_by_file;
+            std::map<int, size_t> quota_by_rank;
+            for (size_t tensor_id : tensor_ids) {
+                tensor_ids_by_file[tensors[tensor_id].file_index].push_back(tensor_id);
+                ++quota_by_rank[tensor_owners[tensor_id]];
+            }
+            std::vector<std::vector<size_t>> file_batches;
+            for (auto& [file_index, file_tensor_ids] : tensor_ids_by_file)
+                file_batches.push_back(std::move(file_tensor_ids));
+            // Stable sorting breaks ties by file index and rank ID.
+            std::stable_sort(file_batches.begin(), file_batches.end(), [](const auto& a, const auto& b) {
+                return a.size() > b.size();
+            });
+            struct RankQuota { int rank; size_t remaining_tensors; };
+            std::deque<RankQuota> rank_rotation;
+            for (auto [rank, tensor_count] : quota_by_rank)
+                rank_rotation.push_back({rank, tensor_count});
+            std::stable_sort(rank_rotation.begin(), rank_rotation.end(), [](const auto& a, const auto& b) {
+                return a.remaining_tensors > b.remaining_tensors;
+            });
+            // Continue the same rank rotation across files until all quotas are filled.
+            for (const auto& file_tensor_ids : file_batches) {
+                for (size_t tensor_id : file_tensor_ids) {
+                    auto next_rank_quota = rank_rotation.front();
+                    rank_rotation.pop_front();
+                    tensor_owners[tensor_id] = next_rank_quota.rank;
+                    if (--next_rank_quota.remaining_tensors) rank_rotation.push_back(next_rank_quota);
+                }
+            }
+        }
+    }
+
+    void interleave_files(std::vector<size_t>& tensor_ids, bool prioritize_target_count) const {
+        if (tensor_ids.size() > UINT32_MAX)
+            throw std::length_error("file interleaving supports at most UINT32_MAX tensors");
+
+        struct FileCursor {
+            size_t file_index;
+            std::span<const size_t> tensor_ids;
+            size_t next = 0;
+        };
+        // Spread n tensors evenly over the bucket at positions (i + 0.5) / n.
+        // For distinct files, each product is below 2*n_a*n_b <= (n_a+n_b)^2/2 < 2^63.
+        auto later_position = [](const FileCursor& a, const FileCursor& b) {
+            if (a.file_index == b.file_index) return a.next > b.next;
+            int64_t left = (2 * static_cast<int64_t>(a.next) + 1) * std::ssize(b.tensor_ids);
+            int64_t right = (2 * static_cast<int64_t>(b.next) + 1) * std::ssize(a.tensor_ids);
+            return left != right ? left > right : a.file_index > b.file_index;
+        };
+        // Bit length groups sizes in [2^k, 2^(k+1)), with zero in its own bucket.
+        auto same_bucket = [&](size_t a, size_t b) {
+            const auto& left = this->tensor_metadata[a];
+            const auto& right = this->tensor_metadata[b];
+            return std::bit_width(left.size) == std::bit_width(right.size) &&
+                   (!prioritize_target_count || left.target_ranks.size() == right.target_ranks.size());
+        };
+        auto first = tensor_ids.begin();
+        const auto last = tensor_ids.end();
+        while (first != last) {
+            auto bucket_end = std::next(first);
+            while (bucket_end != last && same_bucket(*first, *bucket_end))
+                ++bucket_end;
+            if (bucket_end == std::next(first)) {
+                first = bucket_end;
+                continue;
+            }
+            std::map<size_t, std::vector<size_t>> tensor_ids_by_file;
+            for (auto task = first; task != bucket_end; ++task)
+                tensor_ids_by_file[this->tensor_metadata[*task].file_index].push_back(*task);
+            if (tensor_ids_by_file.size() == 1) {
+                first = bucket_end;
+                continue;
+            }
+            std::priority_queue<FileCursor, std::vector<FileCursor>, decltype(later_position)>
+                files_by_position(later_position);
+            for (const auto& [file_index, file_tensor_ids] : tensor_ids_by_file)
+                files_by_position.push({file_index, file_tensor_ids});
+            while (!files_by_position.empty()) {
+                auto file = files_by_position.top();
+                files_by_position.pop();
+                *first++ = file.tensor_ids[file.next++];
+                if (file.next < file.tensor_ids.size()) files_by_position.push(file);
+            }
+        }
+    }
+
+    const std::vector<TensorInfo>& tensor_metadata;
+    UnclaimedTasks unclaimed_by_order;
+    std::vector<UnclaimedTasks::iterator> task_by_tensor_id;
     std::vector<RankTasks> rank_tasks;
 };
 
