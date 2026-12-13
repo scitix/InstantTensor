@@ -38,7 +38,8 @@ def worker():
         path = str(Path(directory) / 'weights.safetensors')
         save_file(data, path)
         # Runtime failure aborts WORLD, so it must be the final scenario.
-        for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'early-close', 'all-empty', 'subgroup', 'forced-wrap', 'init-failure', 'failure'):
+        for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'empty-msn-rank',
+                         'early-close', 'all-empty', 'subgroup', 'forced-wrap', 'init-failure', 'failure'):
             group = dist.new_group([0, 2], backend='nccl') if scenario == 'subgroup' else dist.group.WORLD
             if scenario == 'subgroup' and rank == 1:
                 dist.barrier(coordination)
@@ -51,6 +52,8 @@ def worker():
                 names = [name for i, name in enumerate(data) if i % world == local_rank]
             elif scenario in ('empty-coordinator', 'forced-wrap'):
                 names = [] if local_rank == 0 else list(data)
+            elif scenario == 'empty-msn-rank':
+                names = [] if local_rank == world - 1 else list(data)
             elif scenario == 'all-empty':
                 names = []
             else:

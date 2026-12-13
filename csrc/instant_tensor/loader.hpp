@@ -86,6 +86,8 @@ private:
     Channel<RankTransferTask> transfer_completion_queue;
     Channel<UserReadyTensor> user_ready_tensors;
 
+    int tensor_claim_rank() const { return 0; }
+    int msn_allocator_rank() const { return this->world_size - 1; }
     void run_coordinator();
     void run_storage_io();
     void run_device_manager();

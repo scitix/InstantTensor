@@ -24,14 +24,15 @@ The resource budget includes `max_local_world_size`, the largest number of group
 members sharing a host or cgroup. Default AIO/URING/CUFILE/FGDS IO depths use
 this divisor instead of the global group size.
 
-Rank zero preassigns tensors by comparing two greedy strategies. The first
+Rank zero owns the tensor task pool and answers all tensor claims. It
+compares two greedy preassignment strategies. The first
 considers tensors by descending size; the second by ascending target-rank
 count, then descending size. Each assigns the tensor to its least-loaded target
 rank by assigned bytes, breaking load ties by rank ID. The plan with the lower
 maximum rank load wins, with the first strategy winning ties. Debug output
 reports the selected strategy and both maximum loads.
 
-After selecting a preassignment plan, rank zero groups tensors by exact size
+After selecting a preassignment plan, the task pool groups tensors by exact size
 and identical target-rank lists. Within each group, files are ordered by
 descending tensor count and ranks by descending assigned count, breaking ties
 by file/rank ID. File blocks are distributed round-robin across these ranks,
@@ -39,13 +40,13 @@ removing a rank once its original quota is filled. The cursor continues across
 files. This preserves every rank's assigned bytes and per-group tensor count.
 
 Each rank first consumes its own preassigned list, skipping stolen tasks.
-The coordinator indexes unclaimed tensors by their position in the global
+The task pool indexes unclaimed tensors by their position in the global
 order. A reverse index from tensor ID to map iterator lets a claim remove
 the task immediately. Each rank resumes stealing at its own numeric position
 using `lower_bound`, even if another rank has claimed the next task. Tasks
 ineligible for the requester remain available to other ranks.
 
-The coordinator interleaves each preassigned list separately and the global
+The task pool interleaves each preassigned list separately and the global
 order once, before filtering by requesting rank. Within each descending
 power-of-two size bucket `[2^k, 2^(k+1))`, a file with n tensors contributes
 them at relative positions `(i + 0.5) / n` for zero-based i. File index breaks
@@ -90,7 +91,9 @@ flowchart LR
     Loader <-->|queues| Gloo[Gloo send / receive workers]
 ```
 
-The loader handles claims, rank-zero scheduling/MSN allocation and termination.
+Rank zero handles tensor claims and coordinates global completion. The last
+rank in the group (`world_size - 1`) assigns transfer MSNs. A single rank
+performs both roles when loading alone.
 The IO thread alone owns the staging allocator and backend submit/poll calls.
 The CUDA manager owns the final-device allocator and tensor forwarding state.
 Two additional native workers isolate copy and NCCL submission, which can block
@@ -199,8 +202,9 @@ ordering protocol.
 
 Once the source data is ready, the sender issues a `TRANSFER_REQUEST`.
 The receiver reserves its target buffer and sends a `TRANSFER_MSN_REQUEST`
-to rank zero. Rank zero assigns `(global_msn, source_msn, destination_msn)`
-atomically and sends both endpoints a `TRANSFER_MSN_GRANT`.
+to the last rank in the group. That rank atomically assigns
+`(global_msn, source_msn, destination_msn)` and sends both endpoints a
+`TRANSFER_MSN_GRANT`.
 
 Sends and receives share one local MSN sequence. The device manager queues
 every contiguous run of grants and holds later grants until gaps close. The

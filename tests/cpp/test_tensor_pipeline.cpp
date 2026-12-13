@@ -83,15 +83,19 @@ static void test_pipelined_receives() {
         return cudaSuccess;
     };
 
-    Loader receiver({"unused"}, 0,1,2,1,4096,4096,16,4096,2,Backend::MMAP,
+    // Rank 1 claims from rank 0 but requests transfer MSNs from rank 2.
+    Loader receiver({"unused"}, 0,1,3,1,4096,4096,16,4096,2,Backend::MMAP,
                     std::vector<TensorInfo>(tensor_count, {0,0,16,{0,1}}));
-    assert(receiver.take_control()->message.kind == TENSOR_CLAIM_REQUEST);
-    receiver.receive_control({TENSOR_CLAIM_RESPONSE, -1});
+    auto claim = receiver.take_control().value();
+    assert(claim.peer_rank == 0 && claim.message.kind == TENSOR_CLAIM_REQUEST);
+    assert(claim.message.source_rank == 1 && claim.message.destination_rank == 0);
+    receiver.receive_control({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
     for (int64_t id = 0; id < tensor_count; ++id)
         receiver.receive_control({TRANSFER_REQUEST, id, 0, 1});
     for (int64_t id = 0; id < tensor_count; ++id) {
-        auto request = receiver.take_control()->message;
-        assert(request.kind == TRANSFER_MSN_REQUEST && request.tensor_id == id);
+        auto request = receiver.take_control().value();
+        assert(request.peer_rank == 2 && request.message.kind == TRANSFER_MSN_REQUEST);
+        assert(request.message.tensor_id == id);
     }
     // A missing MSN must hold back every later grant.
     for (int64_t id = tensor_count - 1; id >= 0; --id)

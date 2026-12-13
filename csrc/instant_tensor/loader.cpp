@@ -565,7 +565,7 @@ void Loader::run_device_manager() {
                 msn_request.kind = TRANSFER_MSN_REQUEST;
                 // A numbered message already has both buffers reserved and its
                 // source data ready. Allocation must never block an MSN window.
-                this->scheduler_to_loader.push({0, msn_request});
+                this->scheduler_to_loader.push({this->msn_allocator_rank(), msn_request});
                 it = pending_transfer_requests.erase(it);
                 made_progress = true;
             } else ++it;
@@ -624,12 +624,13 @@ void Loader::run_device_manager() {
 }
 
 void Loader::run_coordinator() {
+    const int claim_rank = this->tensor_claim_rank();
     std::unique_ptr<TensorTaskPool> global_tensor_tasks;
     std::unique_ptr<MessageSequencer> transfer_msn_allocator;
-    if (this->rank == 0) {
+    if (this->rank == claim_rank)
         global_tensor_tasks = std::make_unique<TensorTaskPool>(this->tensors, this->world_size);
+    if (this->rank == this->msn_allocator_rank())
         transfer_msn_allocator = std::make_unique<MessageSequencer>(this->world_size);
-    }
     std::deque<ControlMessage> local_control_messages;
     std::set<int> drained_ranks;
     bool reported_rank_drained = false;
@@ -637,7 +638,8 @@ void Loader::run_coordinator() {
         if (rank == this->rank) local_control_messages.push_back(control_message);
         else this->control_send_queue.push({rank, control_message});
     };
-    route_control_message(0, {TENSOR_CLAIM_REQUEST, 0, this->rank, 0, 0, 0, 0, 0, 0});
+    const ControlMessage claim_request{TENSOR_CLAIM_REQUEST, 0, this->rank, claim_rank, 0, 0, 0, 0, 0};
+    route_control_message(claim_rank, claim_request);
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
         ControlMessage control_message;
@@ -647,7 +649,7 @@ void Loader::run_coordinator() {
             route_control_message(queued_control_message.peer_rank, queued_control_message.message);
         size_t accepted_tensor_id;
         if (this->io_to_loader_accepted_tensors.pop(accepted_tensor_id)) {
-            route_control_message(0, {TENSOR_CLAIM_REQUEST, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            route_control_message(claim_rank, claim_request);
             made_progress = true;
         }
         while (!local_control_messages.empty()) {
@@ -655,9 +657,9 @@ void Loader::run_coordinator() {
             local_control_messages.pop_front();
             switch (control_message.kind) {
                 case TENSOR_CLAIM_REQUEST:
-                    if (this->rank != 0) throw std::logic_error("claim sent to non-coordinator");
+                    if (this->rank != claim_rank) throw std::logic_error("tensor claim sent to the wrong rank");
                     route_control_message(control_message.source_rank, {TENSOR_CLAIM_RESPONSE,
-                        global_tensor_tasks->claim(control_message.source_rank), 0, control_message.source_rank, 0, 0, 0, 0, 0});
+                        global_tensor_tasks->claim(control_message.source_rank), claim_rank, control_message.source_rank, 0, 0, 0, 0, 0});
                     break;
                 case TENSOR_CLAIM_RESPONSE:
                     if (control_message.tensor_id < 0) this->storage_claims_exhausted = true;
@@ -667,7 +669,7 @@ void Loader::run_coordinator() {
                     }
                     break;
                 case TRANSFER_MSN_REQUEST: {
-                    if (this->rank != 0) throw std::logic_error("MSN request sent to non-coordinator");
+                    if (this->rank != this->msn_allocator_rank()) throw std::logic_error("MSN request sent to the wrong rank");
                     auto assigned_sequences = transfer_msn_allocator->allocate(control_message.source_rank, control_message.destination_rank);
                     control_message.kind = TRANSFER_MSN_GRANT;
                     control_message.source_msn = assigned_sequences.source;
