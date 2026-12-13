@@ -11,7 +11,8 @@ namespace instanttensor {
 // Ranks are communicator-local, never global IDs. The Python bridge serializes
 // these named fields as nine int64 values; pipeline code never indexes a record.
 enum ControlKind {
-    CLAIM=1, CLAIMED, TRANSFER_REQUEST, TRANSFER_MSN_REQUEST, TRANSFER_MSN_GRANT,
+    TENSOR_CLAIM_REQUEST = 1, TENSOR_CLAIM_RESPONSE,
+    TRANSFER_REQUEST, TRANSFER_MSN_REQUEST, TRANSFER_MSN_GRANT,
     RANK_DONE, FINISHED, FAILED, SHUTDOWN
 };
 struct ControlMessage {
@@ -49,6 +50,8 @@ public:
     int device() const { return this->io_context.device_idx; }
 
 private:
+    static constexpr size_t copy_depth = 2;
+    static constexpr size_t copy_slice_size = 16 << 20;
     static constexpr int64_t transfer_depth = 2;
 
     IOContext io_context;

@@ -85,8 +85,8 @@ static void test_pipelined_receives() {
 
     Loader receiver({"unused"}, 0,1,2,1,4096,4096,16,4096,2,Backend::MMAP,
                     std::vector<TensorInfo>(tensor_count, {0,0,16,{0,1}}));
-    assert(receiver.take_control()->message.kind == CLAIM);
-    receiver.receive_control({CLAIMED, -1});
+    assert(receiver.take_control()->message.kind == TENSOR_CLAIM_REQUEST);
+    receiver.receive_control({TENSOR_CLAIM_RESPONSE, -1});
     for (int64_t id = 0; id < tensor_count; ++id)
         receiver.receive_control({TRANSFER_REQUEST, id, 0, 1});
     for (int64_t id = 0; id < tensor_count; ++id) {

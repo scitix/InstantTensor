@@ -390,10 +390,8 @@ void Loader::run_storage_io() {
 }
 
 void Loader::run_staging_to_device_copy() {
-    constexpr size_t copy_depth = 2;
-    constexpr size_t copy_slice_size = 16 << 20;
     GPUStream copy_stream;
-    std::array<GPUEvent, copy_depth> copy_events;
+    std::array<GPUEvent, Loader::copy_depth> copy_events;
     struct CopySliceCompletion { size_t event_slot; bool is_final_slice; StagingCopyTask copy_task; };
     std::deque<CopySliceCompletion> in_flight_copy_slices;
     std::optional<StagingCopyTask> active_copy;
@@ -414,15 +412,15 @@ void Loader::run_staging_to_device_copy() {
             active_copy = queued_copy;
             submitted_copy_bytes = 0;
         }
-        if (active_copy && in_flight_copy_slices.size() < copy_depth) {
+        if (active_copy && in_flight_copy_slices.size() < this->copy_depth) {
             const auto &tensor = this->tensors[active_copy->tensor_id];
-            size_t copy_size = std::min(copy_slice_size, tensor.size - submitted_copy_bytes);
+            size_t copy_size = std::min(this->copy_slice_size, tensor.size - submitted_copy_bytes);
             void *staging_base = this->uses_host_staging ? this->io_context.host_staging_buffer : this->io_context.aligned_device_staging_buffer;
             if (copy_size) CUDA_CHECK(cudaMemcpyAsync(
                 (char*)this->final_device_buffer + active_copy->device_offset + submitted_copy_bytes,
                 (char*)staging_base + active_copy->staging_offset + tensor.file_offset % PAGE_SIZE + submitted_copy_bytes,
                 copy_size, this->uses_host_staging ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, copy_stream.stream));
-            size_t event_slot = next_event_index++ % copy_depth;
+            size_t event_slot = next_event_index++ % this->copy_depth;
             CUDA_CHECK(cudaEventRecord(copy_events[event_slot].event, copy_stream.stream));
             submitted_copy_bytes += copy_size;
             bool is_final_slice = submitted_copy_bytes == tensor.size;
@@ -639,7 +637,7 @@ void Loader::run_coordinator() {
         if (rank == this->rank) local_control_messages.push_back(control_message);
         else this->control_send_queue.push({rank, control_message});
     };
-    route_control_message(0, {CLAIM, 0, this->rank, 0, 0, 0, 0, 0, 0});
+    route_control_message(0, {TENSOR_CLAIM_REQUEST, 0, this->rank, 0, 0, 0, 0, 0, 0});
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
         ControlMessage control_message;
@@ -649,18 +647,19 @@ void Loader::run_coordinator() {
             route_control_message(queued_control_message.peer_rank, queued_control_message.message);
         size_t accepted_tensor_id;
         if (this->io_to_loader_accepted_tensors.pop(accepted_tensor_id)) {
-            route_control_message(0, {CLAIM, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            route_control_message(0, {TENSOR_CLAIM_REQUEST, 0, this->rank, 0, 0, 0, 0, 0, 0});
             made_progress = true;
         }
         while (!local_control_messages.empty()) {
             control_message = local_control_messages.front();
             local_control_messages.pop_front();
             switch (control_message.kind) {
-                case CLAIM:
+                case TENSOR_CLAIM_REQUEST:
                     if (this->rank != 0) throw std::logic_error("claim sent to non-coordinator");
-                    route_control_message(control_message.source_rank, {CLAIMED, global_tensor_tasks->claim(control_message.source_rank), 0, control_message.source_rank, 0, 0, 0, 0, 0});
+                    route_control_message(control_message.source_rank, {TENSOR_CLAIM_RESPONSE,
+                        global_tensor_tasks->claim(control_message.source_rank), 0, control_message.source_rank, 0, 0, 0, 0, 0});
                     break;
-                case CLAIMED:
+                case TENSOR_CLAIM_RESPONSE:
                     if (control_message.tensor_id < 0) this->storage_claims_exhausted = true;
                     else {
                         ++this->storage_read_tensor_count;
