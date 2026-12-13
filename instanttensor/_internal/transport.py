@@ -5,6 +5,7 @@ No tensor scheduling or memory ownership lives in these transport workers.
 """
 import threading
 import uuid
+from collections import deque
 
 import torch
 import torch.distributed as dist
@@ -20,6 +21,9 @@ class Transport:
         self.rank = dist.get_rank(parent)
         self.world_size = dist.get_world_size(parent)
         self.device = device
+        self.queue_depth = 4
+        # Close every peer's stream and match all preposted receives, even in small groups.
+        self.shutdown_count = max(self.world_size - 1, self.queue_depth)
         # Give the new Gloo context a fresh rendezvous namespace on every open.
         # Prefixing the parent's store also supports non-global subgroups.
         session = torch.zeros(16, dtype=torch.uint8, device=device)
@@ -62,32 +66,49 @@ class Transport:
             self.threads.append(thread)
 
     def send(self):
+        pending = deque()
+
+        def submit(peer, packet):
+            if len(pending) == self.queue_depth:
+                oldest, _ = pending.popleft()
+                oldest.wait()
+            pending.append((self.control_backend.send([packet], peer, 0), packet))
+
         while (item := self.native.take_control()) is not None:
             peer, message = item
             if message[0] == FAILED:
                 self.abort()
-            packet = torch.tensor(message, dtype=torch.int64)
-            self.control_backend.send([packet], peer, 0).wait()
-        # Every sender closes its own stream of records. A receiver stays alive
-        # until all senders finish, including when failures race with queued
-        # messages; exiting on the first shutdown could strand another send.
+            submit(peer, torch.tensor(message, dtype=torch.int64))
+
+        # Walk peers in rank-relative order so every rank receives the same
+        # number of shutdowns, including any extra rounds for small groups.
         packet = torch.tensor([SHUTDOWN, 0, self.rank] + [0] * 6, dtype=torch.int64)
-        for peer in range(self.world_size):
-            if peer != self.rank:
-                self.control_backend.send([packet], peer, 0).wait()
+        for i in range(self.shutdown_count):
+            peer = (self.rank + 1 + i % (self.world_size - 1)) % self.world_size
+            submit(peer, packet)
+        for work, packet in pending:
+            work.wait()
 
     def receive(self):
-        finished = set()
-        while len(finished) < self.world_size - 1:
+        pending = deque()
+        for _ in range(self.queue_depth):
             packet = torch.empty(9, dtype=torch.int64)
-            self.control_backend.recv_anysource([packet], 0).wait()
+            pending.append((self.control_backend.recv_anysource([packet], 0), packet))
+
+        remaining_shutdowns = self.shutdown_count
+        while pending:
+            work, packet = pending.popleft()
+            work.wait()
             message = packet.tolist()
             if message[0] == SHUTDOWN:
-                finished.add(message[2])
-                continue
-            self.native.receive_control(message)
-            if message[0] == FAILED:
-                self.abort()
+                remaining_shutdowns -= 1
+            else:
+                self.native.receive_control(message)
+                if message[0] == FAILED:
+                    self.abort()
+            # Each remaining shutdown guarantees one more matching send.
+            if len(pending) < remaining_shutdowns:
+                pending.append((self.control_backend.recv_anysource([packet], 0), packet))
 
     def close(self):
         for thread in self.threads:

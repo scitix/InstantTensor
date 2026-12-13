@@ -49,3 +49,46 @@ def test_runtime_abort_invalidates_borrowed_backend_once(borrowed_transport):
     backend.abort.assert_called_once()
     backend.shutdown.assert_not_called()
     control.shutdown.assert_called_once()
+
+
+def test_control_queues_pipeline_and_drain(borrowed_transport):
+    instance, _, control = borrowed_transport
+    messages = [[3, i, 0, 1, 0, 0, 0, 0, 0] for i in range(12)]
+    instance.native = Mock()
+    instance.native.take_control.side_effect = [(1, msg) for msg in messages] + [None]
+    packets = []
+    pending = []
+    depths = []
+    assert instance.queue_depth == 4
+
+    def track(packet):
+        assert all(packet is not other for other in pending)
+        pending.append(packet)
+        depths.append(len(pending))
+
+        def wait():
+            assert pending.pop(0) is packet
+
+        return Mock(wait=wait)
+
+    def send(tensors, peer, tag):
+        assert peer == 1 and tag == 0
+        packets.append(tensors[0].clone())
+        return track(packets[-1])
+
+    control.send.side_effect = send
+    instance.send()
+    assert not pending and max(depths) == instance.queue_depth
+    assert len(packets) == len(messages) + instance.queue_depth
+    depths.clear()
+
+    # Replay this two-rank stream, including all shutdowns, as the peer.
+    def receive(tensors, tag):
+        packet = tensors[0]
+        packet.copy_(packets.pop(0))
+        return track(packet)
+
+    control.recv_anysource.side_effect = receive
+    instance.receive()
+    assert not pending and not packets and max(depths) == instance.queue_depth
+    assert [call.args[0] for call in instance.native.receive_control.call_args_list] == messages

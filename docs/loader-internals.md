@@ -110,9 +110,10 @@ Channels name their producer, consumer and payload, such as
 completed tensors to Python.
 
 The Python-owned Gloo workers bridge native SPSC descriptor queues using
-PyTorch's process-group API; there is no dependency on private Gloo object
-layouts or an additional libtorch link dependency. The receiving worker may
-block. Native scheduling loops use polling and yield when no progress is made.
+PyTorch's process-group API. This avoids relying on private Gloo object
+layouts or linking against libtorch. Each rank can have up to four sends
+and four any-source receives in flight. The workers wait for completions
+in submission order. Native scheduling loops poll and yield when idle.
 Native calls that wait for progress release the GIL. Descriptor queues do not
 block a producer on an unconsumed result, so releases and close can keep moving.
 
@@ -224,8 +225,11 @@ order; key enumeration uses file-offset order and includes unselected tensors.
 Closing early stops user delivery, releases local references to discarded ready
 results, and continues all loading and forwarding. Each rank reports completion
 only after its staging allocations and final-device allocations are empty.
-Rank zero announces global completion; control workers then wake their blocking
-receivers and Python closes the Gloo control context. Normal close does not
+After rank zero announces global completion, each sender sends a shutdown
+record to every peer. Small groups repeat the peer rotation until every rank
+has four records to match its preposted receives. Receivers stop replenishing
+their queues as the remaining shutdown count falls below the queue depth.
+Python then closes the Gloo control context. Normal close does not
 shut down the borrowed NCCL backend. Empty-selection ranks still
 participate, including an empty rank zero.
 
