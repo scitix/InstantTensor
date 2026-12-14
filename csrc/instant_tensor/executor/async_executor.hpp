@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <functional>
@@ -128,8 +130,7 @@ public:
             throw std::logic_error("executor is stopped");
         }
 
-        TaskItem task = TaskItem::make_task(request_id, std::move(payload), needs_result);
-        this->task_queue.push(std::move(task));
+        this->enqueue_task(TaskItem::make_task(request_id, std::move(payload), needs_result));
     }
 
     // Reaper side only.
@@ -200,8 +201,7 @@ public:
         this->stop_requested = true;
 
         for (size_t i = 0; i < this->worker_count; ++i) {
-            TaskItem task = TaskItem::make_stop();
-            this->task_queue.push(std::move(task));
+            this->enqueue_task(TaskItem::make_stop());
         }
     }
 
@@ -246,6 +246,21 @@ private:
     size_t worker_count = 0;
     std::vector<std::thread> worker_threads;
 
+    alignas(64) std::atomic<uint32_t> task_generation{0};
+
+    void enqueue_task(TaskItem&& task) {
+        this->task_queue.push(std::move(task));
+        this->task_generation.fetch_add(1, std::memory_order_release);
+        this->task_generation.notify_one();
+    }
+
+    void wait_for_task() {
+        // Recheck after sampling so a push between try_pop and wait cannot be missed.
+        const uint32_t generation = this->task_generation.load(std::memory_order_acquire);
+        if (this->task_queue.empty())
+            this->task_generation.wait(generation, std::memory_order_acquire);
+    }
+
     // Worker side only.
     void worker_loop() {
         try {
@@ -270,7 +285,7 @@ private:
                 }
 
                 if (!received_task && !driver->has_pending_tasks()) {
-                    std::this_thread::yield();
+                    this->wait_for_task();
                     continue;
                 }
 
