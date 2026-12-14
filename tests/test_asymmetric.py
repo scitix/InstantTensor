@@ -79,6 +79,7 @@ def worker():
             try:
                 loader = safe_open(path, 'pt', rank, process_group=group, tensor_filter=names,
                     backend=Backend.URING, chunk_size=16384, io_depth=3, load_now=False,
+                    copy=scenario not in ('early-close', 'forced-wrap'),
                     staging_buffer_size=405504, device_buffer_size=800016)
                 if scenario == 'init-failure':
                     if local_rank == 0:
@@ -95,7 +96,8 @@ def worker():
                     for name, tensor in loader.tensors():
                         assert torch.equal(tensor.cpu(), data[name]), name
                         seen.add(name)
-                        tensor.fill_(-1)  # Independent clones must not corrupt forwarding.
+                        if loader.copy:
+                            tensor.fill_(-1)  # Independent clones must not corrupt forwarding.
                         if scenario == 'early-close' and local_rank == 0:
                             break
                     if scenario != 'early-close' or local_rank != 0:

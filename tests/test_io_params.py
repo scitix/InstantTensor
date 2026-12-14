@@ -186,7 +186,7 @@ class IOParamsTest(unittest.TestCase):
         )
 
         self.assertEqual(loader.chunk_size, 2 * 1024 * 1024)
-        self.assertEqual(loader.io_depth, 28)
+        self.assertEqual(loader.io_depth, 32)
 
     def test_cufile_default_depth_matches_worker_budget(self):
         loader = self.determine_io_params(
@@ -199,7 +199,7 @@ class IOParamsTest(unittest.TestCase):
         self.assertEqual(loader.io_depth, 16)
 
     def test_cpu_reservation_is_per_rank_with_minimum_one(self):
-        for cpus, world_size, workers in ((64, 1, 28), (64, 2, 28), (8, 2, 4), (1, 8, 1)):
+        for cpus, world_size, workers in ((64, 1, 32), (64, 2, 32), (32, 1, 28), (8, 2, 4), (1, 8, 1)):
             with self.subTest(cpus=cpus, world_size=world_size):
                 loader = self.determine_io_params(selected_backend=impl.Backend.MMAP,
                     in_memory=False, cpus=cpus, world_size=world_size)

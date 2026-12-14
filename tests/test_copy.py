@@ -75,14 +75,50 @@ def test_copy_true_survives_list_materialization(small_safetensors):
         torch.testing.assert_close(tensor.cpu(), expected[name])
 
 
-def test_copy_false_warns_and_yields_independent_tensors(small_safetensors):
-    path, expected = small_safetensors
-    with pytest.warns(RuntimeWarning, match="copy=False.*overriding copy=True"):
-        with safe_open(path, framework="pt", device=0, copy=False) as loader:
-            assert loader.copy is True
-            collected = dict(loader.tensors())
+def test_copy_false_reuses_storage_after_async_reads(ring_buffer_safetensors):
+    path, expected = ring_buffer_safetensors
+    # Only one tensor fits in b0 and none fit in the shared region.
+    with safe_open(path, "pt", 0, copy=False, device_buffer_size=(8 << 20) + 16) as loader:
+        assert loader.copy is False
+        addresses = set()
+        collected = {}
+        for name, tensor in loader.tensors():
+            addresses.add(tensor.data_ptr())
+            collected[name] = tensor.clone()
+    assert len(addresses) == 1
+    assert collected.keys() == expected.keys()
     for name, tensor in collected.items():
         torch.testing.assert_close(tensor.cpu(), expected[name])
+
+
+def test_copy_false_holds_view_until_advance_or_close(small_safetensors, monkeypatch):
+    path, expected = small_safetensors
+    released = []
+    stream = torch.cuda.Stream(device=0)
+    with safe_open(path, "pt", 0, copy=False) as loader:
+        native_type = type(loader.loader_handle)
+        release = native_type.release
+
+        def record_release(native, tensor_id):
+            assert stream.query()
+            released.append(tensor_id)
+            release(native, tensor_id)
+
+        monkeypatch.setattr(native_type, "release", record_release)
+        tensors = loader.tensors()
+        with torch.cuda.stream(stream):
+            first_name, first = next(tensors)
+            first_copy = first.clone()
+            assert not released
+            second_name, second = next(tensors)
+            second_copy = second.clone()
+            assert released == [loader.tensor_name_to_index[first_name]]
+        # Exit without advancing again, on a different current stream.
+    assert stream.query()
+    torch.testing.assert_close(first_copy.cpu(), expected[first_name])
+    torch.testing.assert_close(second_copy.cpu(), expected[second_name])
+    with pytest.raises(RuntimeError, match="context exited"):
+        next(tensors)
 
 
 def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):

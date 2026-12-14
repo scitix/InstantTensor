@@ -28,7 +28,7 @@ with safe_open("model.safetensors", framework="pt", device=0) as f:
         tensors[name] = tensor
 ```
 
-Yielded tensors own their memory (`copy=True`) and arrive in readiness order.
+By default, yielded tensors own their memory (`copy=True`) and arrive in readiness order.
 
 See [Usage](#usage) for multi-file and distributed usage.
 
@@ -152,9 +152,14 @@ variable.
 
 ### Tensor ownership and early exit
 
-Yielded tensors are independent clones and remain valid after the `with` block.
-`copy=False` currently warns and falls back to `copy=True`: mutating a view into
-the internal pool could corrupt a concurrent transfer to another rank.
+With `copy=True` (default), tensors own their memory and remain valid after the
+`with` block. With `copy=False`, consume each view before requesting the next
+tensor or leaving the block. Clone the view if you need to keep it.
+
+**Treat `copy=False` views as read-only.** Writing to a view while the loader
+forwards it can cause other ranks to receive incorrect data. The loader waits
+for reads on the CUDA stream current at delivery. Finish reads on any other
+streams before advancing or exiting.
 
 Exiting early discards unconsumed local results, but continues loading and
 forwarding until all ranks finish. Every process-group member must participate,
@@ -242,7 +247,7 @@ argument takes precedence over its corresponding environment variable.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `INSTANTTENSOR_BACKEND` | Comma-separated backend or policy candidates, for example `URING,AIO` or `BUFFERED`. | Automatically select by filesystem type. |
-| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Tensor sizes, IO settings and staging budget. |
+| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Based on tensor sizes, chunk size and IO depth. The default can exceed `40 GiB // max_local_world_size` to fit the largest tensor within the staging budget. |
 | `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Two maximum-sized tensors plus up to 512 MiB shared capacity. |
 | `INSTANTTENSOR_BUFFER_SIZE` | Deprecated alias for the final GPU pool size. | Unset. |
 | `INSTANTTENSOR_CHUNK_SIZE` | File I/O chunk size in bytes. | Automatically determined for the selected backend. |

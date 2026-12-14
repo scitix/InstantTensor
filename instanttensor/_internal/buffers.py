@@ -14,7 +14,7 @@ class BufferSizes:
     aligned_maximum_tensor_size: int
 
 
-def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_depth,
+def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_depth, max_local_world_size,
                          staging_budget, device_budget, staging_size, device_size):
     selected = [(offset, size) for (_, offset, size), ranks in zip(ranges, target_ranks) if ranks]
     sizes = sorted(size for _, size in selected)
@@ -36,7 +36,8 @@ def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_dept
             break
     if staging_size is None:
         if total:
-            recommended = max(staging_minimum, 2 * quantile, quantile + io_depth * chunk_size)
+            per_rank_cap = (40 << 30) // max_local_world_size // page_size * page_size
+            recommended = max(staging_minimum, min(max(quantile, chunk_size) * io_depth, per_rank_cap))
             staging_size = min((recommended + page_size - 1) // page_size * page_size,
                                staging_budget // page_size * page_size)
         else:

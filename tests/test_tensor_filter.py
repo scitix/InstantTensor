@@ -144,6 +144,7 @@ class TensorFilterTest(unittest.TestCase):
                  mock.patch.object(safe_open, "_determine_io_params", side_effect=lambda config: None), \
                  mock.patch.object(safe_open, "backend", Backend.URING, create=True), \
                  mock.patch.object(safe_open, "chunk_size", 4096, create=True), \
+                 mock.patch.object(safe_open, "max_local_world_size", 1, create=True), \
                  mock.patch.object(safe_open, "io_depth", 1, create=True), \
                  mock.patch.object(safe_open, "host_memory_budget", 1 << 30, create=True), \
                  mock.patch.object(safe_open, "device_memory_budget", 1 << 30, create=True), \

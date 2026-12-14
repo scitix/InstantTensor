@@ -460,7 +460,7 @@ def on_loader_device(method):
 class safe_open:
     """Load safetensors onto a GPU, optionally sharing storage reads across ranks.
 
-    ``tensors()`` yields independent tensors in readiness order. ``keys()`` and
+    ``tensors()`` yields tensors in readiness order. ``keys()`` and
     ``offset_keys()`` enumerate all names in static file-offset order.
     Use a context manager: exiting early finishes outstanding loading and
     forwarding, and waits for the other ranks before releasing the pools.
@@ -476,7 +476,7 @@ class safe_open:
             its NCCL communicator until close; do not use this group for other
             communication during loading. A runtime abort invalidates the group.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
-            from tensor sizes, IO depth and the memory budget.
+            from tensor sizes, chunk size, IO depth and the memory budget.
             Must be page aligned. Uses pinned host memory, or device memory with CUFILE/FGDS.
         device_buffer_size: Byte capacity of the final GPU pool. Must fit two
             aligned maximum-sized tensors plus at least one shared alignment unit.
@@ -495,9 +495,12 @@ class safe_open:
             scaled host budget equally between host and device.
         load_now: Start background loading immediately (default True). False
             prepares metadata/configuration and starts loading on context entry.
-        copy: False currently emits a warning and is overridden to True.
-            Clones isolate user mutations from concurrent NCCL forwarding and
-            remain valid after the context exits.
+        copy: True (default) returns independent tensors that remain valid
+            after the context exits. False returns views into the loader's
+            GPU buffer. Consume each view before advancing the iterator or
+            exiting the context, whichever comes first.
+            Treat these views as read-only. Writing to a ``copy=False`` tensor
+            can cause other ranks to receive incorrect data during forwarding.
         tensor_filter: Optional name-pattern list interpreted using
             ``tensor_name_match_mode``. None selects all, [] selects none.
             Selections may differ across ranks. Each needed tensor is read once
@@ -528,11 +531,6 @@ class safe_open:
         """ 
         self.created_at = time.perf_counter()
         self.loader_handle = None
-        if not copy:
-            warnings.warn("copy=False is not supported in this version; overriding copy=True "
-                          "to protect tensors being forwarded", RuntimeWarning, stacklevel=2)
-            copy = True
-
         matches_tensor = compile_name_matcher(tensor_filter, tensor_name_match_mode)
 
         if isinstance(filename, str):
@@ -622,7 +620,7 @@ class safe_open:
         staging_budget = device_budget if device_staging else self.host_memory_budget
         sizes = resolve_buffer_sizes(
             self.tensor_ranges, self.tensor_target_ranks, page_size=os.sysconf('SC_PAGE_SIZE'),
-            chunk_size=self.chunk_size, io_depth=self.io_depth,
+            chunk_size=self.chunk_size, io_depth=self.io_depth, max_local_world_size=self.max_local_world_size,
             staging_budget=staging_budget, device_budget=device_budget,
             staging_size=requested_staging_size, device_size=requested_device_size)
         self.staging_buffer_size = sizes.staging
@@ -662,6 +660,7 @@ class safe_open:
         self.resources_seconds = time.perf_counter() - resources_started_at
         self.host_memory_budget = resources.avail_mem
         self.cpus = resources.avail_cpus
+        self.max_local_world_size = resources.max_local_world_size
         self.device_memory_budget = resources.avail_device_mem
         debug_log("Rank resource limits: CPUs=%d, host_memory=%d bytes, device_memory=%d bytes",
                   self.cpus, self.host_memory_budget, self.device_memory_budget)
@@ -679,11 +678,11 @@ class safe_open:
             if backend in (Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED):
                 io_depth = default_cpu_io_depth
             elif backend in (Backend.URING, Backend.AIO):
-                io_depth = max(512 // resources.max_local_world_size, 3)
+                io_depth = max(512 // self.max_local_world_size, 3)
             elif backend == Backend.CUFILE:
-                io_depth = max(32 // resources.max_local_world_size, 1)
+                io_depth = max(32 // self.max_local_world_size, 1)
             elif backend == Backend.FGDS:
-                io_depth = max(16 // resources.max_local_world_size, 1)
+                io_depth = max(16 // self.max_local_world_size, 1)
 
         if chunk_size <= 0:
             raise ValueError("chunk_size must be greater than zero")
@@ -779,6 +778,7 @@ class safe_open:
     @on_loader_device
     def _open(self):
         open_started_at = time.perf_counter()
+        self.borrowed_stream = None
         if self.world_size > 1:
             self.transport = Transport(self.process_group, self.device)
         communicator = self.transport.communicator if self.transport is not None else 0
@@ -829,7 +829,10 @@ class safe_open:
             return
         self._invalidated = True
         try:
-            torch.cuda.current_stream(self.device).synchronize()
+            stream = torch.cuda.current_stream(self.device)
+            if self.borrowed_stream is not None and self.borrowed_stream != stream:
+                self.borrowed_stream.synchronize()
+            stream.synchronize()
             load_finished_at = time.perf_counter()
         finally:
             try:
@@ -875,12 +878,14 @@ class safe_open:
     def tensors(self) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Iterate over all tensors in the safetensors file(s).
 
-        Yields independent ``(name, tensor)`` pairs in readiness order.
+        Yields ``(name, tensor)`` pairs in readiness order.
         The order can differ between ranks and between runs.
 
         Note:
-            Synchronizes the current CUDA stream to ensure data transfer
-            completion.
+            With ``copy=False``, use the view only for reading during this
+            iteration. The loader synchronizes the CUDA stream current at
+            delivery before reusing the buffer. Finish reads on other streams
+            before advancing the iterator or exiting the context.
         """
         if self._invalidated:
             raise RuntimeError("tensors() called after safe_open context exited")
@@ -892,13 +897,23 @@ class safe_open:
             name, metadata = self.ordered_tensor_metadatas[tensor_index]
             dtype = safetensors_to_torch_dtype[metadata["dtype"]]
             view = torch.from_dlpack(capsule)
-            # Release only after the clone has finished reading native storage.
-            # User mutations then affect independent memory, never a NCCL source.
-            tensor = view.clone().view(dtype).view(torch.Size(metadata["shape"]))
-            torch.cuda.current_stream(self.device).synchronize()
-            self.loader_handle.release(tensor_index)
+            stream = torch.cuda.current_stream(self.device)
+            if self.copy:
+                view = view.clone()
+                stream.synchronize()
+                self.loader_handle.release(tensor_index)
+            else:
+                # Keep the native allocation alive while the caller reads it.
+                self.borrowed_stream = stream
+            tensor = view.view(dtype).view(torch.Size(metadata["shape"]))
             self.yielded_bytes += tensor.numel() * tensor.element_size()
             yield name, tensor
+            if self._invalidated:
+                raise RuntimeError("tensors() called after safe_open context exited")
+            if self.borrowed_stream is not None:
+                stream.synchronize()
+                self.loader_handle.release(tensor_index)
+                self.borrowed_stream = None
 
     def keys(self) -> list[str]:
         """Safetensors-compatible API: get the names of all tensors in the safetensors file(s).

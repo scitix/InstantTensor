@@ -135,11 +135,15 @@ The aligned value is named `aligned_maximum_tensor_size` in Python and C++;
 
 Let M be the largest selected tensor and Q the byte-weighted 90th-percentile
 size. Q is the first size in ascending order whose cumulative bytes reach 90%
-of the total. Pool defaults are:
+of the total. The default staging target is
+`max(staging_minimum, min(max(Q, chunk_size) * io_depth, per_rank_cap))`,
+rounded up to a page. The per-rank cap is `40 GiB // max_local_world_size`
+rounded down to a page. The largest page-aligned tensor interval determines
+the minimum, which can exceed this cap. Explicit sizes can also exceed the
+cap. The negotiated staging budget remains a hard limit in both cases.
 
-- staging: `min(max(M, 2Q, Q + io_depth * aligned_chunk_size), staging_budget)`,
-  adjusted for complete page-aligned tensor intervals;
-- final device: `2 * align_up(M, 16) + min(512 MiB, device_budget - 2 * align_up(M, 16))`.
+The default final device pool size is
+`2 * align_up(M, 16) + min(512 MiB, device_budget - 2 * align_up(M, 16))`.
 
 For host staging, budgets are negotiated available host and device memory.
 CUFILE/FGDS give each pool half the available device budget. The negotiated
@@ -171,7 +175,7 @@ through their executor result queue.
 For MMAP/CUFILE/FGDS, the worker pool also has exactly `io_depth` threads.
 There is no independent concurrency parameter or end-to-end task-depth limit;
 staging and final-device pool capacities constrain outstanding tensors.
-MMAP and buffered AIO/URING default to `max(min(32, avail_cpus) - 4, 1)`;
+MMAP and buffered AIO/URING default to `max(min(32, avail_cpus - 4), 1)`;
 direct AIO/URING to `max(512 // max_local_world_size, 3)`; CUFILE and FGDS to
 `max(32 // max_local_world_size, 1)` and `max(16 // max_local_world_size, 1)`.
 
@@ -219,12 +223,16 @@ and every numbered transfer must run.
 
 ## Delivery, reclamation and close
 
-Ready tensors arrive through DLPack and are cloned in Python. The clone's stream
-is synchronized before notifying C++ that local use is complete. The native
-allocation is released only after both local use and downstream forwarding
-complete. User mutation is therefore isolated from transfers. `copy=False`
-emits a warning and is overridden to `copy=True`. `tensors()` uses readiness
-order; key enumeration uses file-offset order and includes unselected tensors.
+Ready tensors arrive through DLPack. With `copy=True`, Python clones each tensor
+and waits for the clone to complete before releasing its local reference.
+With `copy=False`, Python yields a view and waits for the stream current at
+delivery when the iterator advances or the context closes. Callers must
+finish reads on other streams by then. Writing to the view can corrupt data
+being forwarded to other ranks. The native allocator reclaims storage only
+after both local use and downstream forwarding complete.
+
+`tensors()` uses readiness order. Key enumeration uses file-offset order
+and includes unselected tensors.
 
 Closing early stops user delivery, releases local references to discarded ready
 results, and continues all loading and forwarding. Each rank reports completion
