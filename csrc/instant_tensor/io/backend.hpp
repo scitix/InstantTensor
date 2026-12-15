@@ -47,6 +47,9 @@ public:
     void abort() override;
 
 protected:
+    template<class F>
+    void submit_read(int request_id, F read);
+
     // CPU-only workers need no CUDA context; device backends override this.
     virtual void init_worker() {}
 };

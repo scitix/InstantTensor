@@ -68,7 +68,7 @@ PYBIND11_MODULE(_C, m) {
                         size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
                         int backend,
                         const vector<std::tuple<size_t, size_t, size_t>>& tensor_ranges,
-                        vector<vector<int>> tensor_target_ranks) {
+                        vector<vector<int>> tensor_target_ranks, bool trace_enabled) {
             if (tensor_ranges.size() != tensor_target_ranks.size())
                 throw std::invalid_argument("tensor ranges and target ranks must have the same length");
             vector<instanttensor::TensorInfo> tensors;
@@ -80,7 +80,7 @@ PYBIND11_MODULE(_C, m) {
             }
             return std::make_unique<Loader>(filenames, device, rank, world_size, communicator,
                 staging_size, device_buffer_size, aligned_maximum_tensor_size,
-                chunk_size, io_depth, backend, std::move(tensors));
+                chunk_size, io_depth, backend, std::move(tensors), trace_enabled);
         }), py::call_guard<py::gil_scoped_release>())
         .def("next", [](Loader &loader) {
             instanttensor::UserReadyTensor result;
@@ -91,6 +91,30 @@ PYBIND11_MODULE(_C, m) {
         })
         .def("release", &Loader::release)
         .def("close", &Loader::close, py::call_guard<py::gil_scoped_release>())
+        .def("take_trace", [](Loader &loader) {
+            auto recorder = loader.take_trace();
+            py::dict result;
+            auto export_log = [&](const char *name, const instanttensor::tracing::Log &log) {
+                py::list records;
+                for (const auto &event : log.events)
+                    records.append(py::make_tuple(event.kind, event.tensor_id, event.start,
+                                                  event.end, event.arg0, event.arg1, event.arg2));
+                result[name] = std::move(records);
+            };
+            export_log("io", recorder->io);
+            export_log("device", recorder->device);
+            export_log("coordinator", recorder->coordinator);
+            auto export_gpu = [&](const char *name, const std::deque<instanttensor::tracing::GPUOperation> &log) {
+                py::list records;
+                for (const auto &op : log)
+                    records.append(py::make_tuple(op.tensor_id, op.submitted, op.enqueued, op.start,
+                                                  op.stop, op.observed, op.arg0, op.arg1));
+                result[name] = std::move(records);
+            };
+            export_gpu("copy", recorder->copy);
+            export_gpu("transfer", recorder->transfer);
+            return result;
+        })
         .def("check_error", &Loader::check_error)
         .def("fail", &Loader::fail)
         .def_property_readonly("storage_reads", &Loader::storage_reads)

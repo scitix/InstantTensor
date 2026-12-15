@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InstantTensor · Loading timeline</title>
+<style>
+* { box-sizing:border-box }
+:root { font:14px system-ui,sans-serif; color:#183247; background:#f3f6f9; --label:235px; --line:#dce5ec }
+body,h1,h2,p { margin:0 }
+body { font-variant-numeric:tabular-nums }
+header { background:#102c3e; color:white }
+main,.head { max-width:1800px; margin:auto; padding:0 3vw }
+.head { padding-block:22px }
+.brand { color:#95e2d5; display:flex; align-items:center; gap:9px; font:bold 14px monospace }
+h1 { font:600 25px system-ui; margin:7px 0 }
+h2 { font:600 16px system-ui }
+.head p { color:#cadce7; font-size:13px }
+.row { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+.between { justify-content:space-between }
+#metrics { display:flex; gap:20px; flex-wrap:wrap }
+.metric { border-left:1px solid #426073; padding-left:20px; font-size:12px; color:#bdd2df }
+.metric strong { display:block; margin-top:4px; color:white; font-size:22px; font-weight:600 }
+.panel { background:white; border:1px solid var(--line); border-radius:10px; margin-top:14px }
+.pad { padding:13px 16px }
+small,.note,summary { font-size:12px; color:#536b7e }
+.note { line-height:1.6 }
+summary { font-weight:600; cursor:pointer }
+details p,details .scroll { margin-top:9px }
+button,input,select { background:white; border:1px solid #cedbe4; font:13px system-ui; color:inherit; padding:6px 9px; min-height:33px; border-radius:6px; max-width:100% }
+button,select { cursor:pointer }
+button:hover,#channel { color:#096e70; background:#edf8f7; border-color:#aed9d7 }
+button:disabled { opacity:.45; cursor:default }
+input { width:165px }
+#channel { font-weight:600 }
+#filters { position:sticky; top:0; background:white; z-index:1; border-radius:10px 10px 0 0; box-shadow:0 1px 0 var(--line) }
+#filters .row { gap:7px }
+#legend { padding:0 16px 9px; font-size:12px; color:#40596b }
+.dot { display:inline-block; width:9px; height:9px; margin-right:4px; border-radius:2px }
+#count { background:#ecf5f6; color:#086e71; border-radius:6px; padding:4px 8px; font-size:12px }
+svg { display:block; width:100%; min-width:0; overflow:hidden }
+svg text { font:11px system-ui; fill:#50697d }
+#overview,#axis { touch-action:none; cursor:crosshair }
+#scale,.item { display:grid; grid-template-columns:var(--label) minmax(0,1fr); align-items:center }
+#scale { background:#f4f8fa; padding:0; border-top:1px solid var(--line) }
+#scale span { padding-left:14px }
+#axis { height:30px }
+.item { border-bottom:1px solid #e6edf3; cursor:pointer; background:white; border-radius:0 }
+.item:nth-child(even) { background:#fafcfd }
+.item:hover,.item:focus-visible { background:#eafbfa }
+.name { padding:0 10px 0 13px; display:flex; gap:10px; align-items:center; justify-content:space-between; min-width:0; font:12px/16px ui-monospace,monospace }
+.name b { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; direction:rtl; text-align:left }
+.name span { color:#587286; font-size:11px; flex-shrink:0 }
+#rows { position:relative }
+#cursor { position:absolute; width:1px; background:#173f6066; inset-block:0; pointer-events:none }
+#tip { position:fixed; pointer-events:none; z-index:5; padding:9px 12px; border-radius:7px; font-size:12px; color:white; background:#102c3ef5; line-height:1.7; max-width:min(480px,95vw); overflow-wrap:anywhere; white-space:pre-line }
+#tip:empty { display:none }
+dialog { border:0; padding:0; width:min(1360px,96vw); max-width:none; max-height:94vh; border-radius:12px; color:inherit }
+dialog::backdrop { background:#09203199 }
+body:has(dialog[open]) { overflow:hidden }
+.dhead { position:sticky; top:0; z-index:2; background:white; border-bottom:1px solid var(--line) }
+.dhead h2 { overflow-wrap:anywhere; max-width:85% }
+#detail h3 { font-size:14px; margin:16px 0 8px }
+.scroll { border-radius:7px; border:1px solid var(--line); overflow:auto }
+table { width:100%; border-collapse:collapse; white-space:nowrap; font-size:12px; text-align:right }
+th,td { padding:7px 10px; border-bottom:1px solid #e6edf3 }
+th { font-weight:600; background:#f3f7fa }
+td:first-child,th:first-child { text-align:left }
+tr:last-child td { border:0 }
+tr:hover { background:#f3fbfa }
+footer { margin:18px 0 36px; overflow-wrap:anywhere }
+@media(max-width:780px) {
+ :root { --label:135px }
+ main,.head { padding-inline:10px }
+ .pad { padding:9px }
+ .name { padding:0 4px; gap:3px; font-size:10px }
+ .name span { font-size:10px }
+ .metric { padding-left:0; border:none }
+ .metric strong { font-size:17px }
+ #filters { position:static }
+ button,select,input { font-size:12px; min-height:28px; padding:4px }
+}
+</style>
+</head>
+<body>
+<header><div class="head row between">
+<div><div class="brand"><svg style="width:30px;height:20px" aria-hidden="true"><path stroke="#72d2c4" stroke-width="3.5" stroke-linecap="round" d="M2 3h13M8 10h18M14 17h8"/></svg>InstantTensor</div>
+<h1>Loading timeline</h1><p id="info"></p></div><div id="metrics"></div>
+</div></header>
+<main>
+<section class="panel">
+<div class="row between pad"><h2 id="summary"></h2><span id="stats" class="note"></span></div>
+<svg id="overview" aria-label="Whole session. Drag to zoom."></svg>
+<div class="row between pad note"><span id="hint"></span><span>Drag across the overview or time axis to zoom. Double-click to reset.</span></div>
+</section>
+<details class="panel pad note"><summary>Configuration and timing details</summary>
+<div id="config"></div>
+<p>Times are in milliseconds relative to the earliest trace start, after metadata preparation and communicator setup.
+The overview counts local tensors from staging allocation and remote tensors from receive allocation until device slot release.
+IO spans run from first chunk submission to final completion observation, including retries. Synchronous backends also show worker execution.</p>
+<p>GPU intervals use timing events on the operation stream. Their position on the host clock is estimated from submission and completion bounds.
+NCCL intervals include waits for peers. Control timestamps mark the Gloo send call and receive wait return, or local routing and dispatch.
+MSN denotes message sequence number.</p>
+<p>User intervals cover the iterator yield until iteration resumes or the loader closes, including stream synchronization for borrowed views.
+With copy=True the loader can release its buffer before user consumption. Shaded intervals can overlap. Narrow events have a minimum display width.</p>
+</details>
+<section class="panel">
+<div id="filters">
+<div class="row between pad"><div class="row">
+<h2>Tensors</h2><span id="count"></span>
+<select id="channel" aria-label="Rank and channel"><option value="">All channels</option></select>
+<input id="search" type="search" placeholder="Name or ID" aria-label="Filter by name or ID">
+<select id="owner" aria-label="Filter by source"><option value="">All sources</option></select>
+<select id="sort" aria-label="Sort by"><option value="id">Tensor ID</option><option value="start">Start time</option><option value="duration">Longest first</option><option value="msn">Global MSN</option></select>
+</div><div class="row"><button id="left" title="Pan left">←</button><button id="out" title="Zoom out">−</button><button id="in" title="Zoom in">+</button><button id="right" title="Pan right">→</button><button id="fit">Fit</button><button id="reset">Reset</button></div></div>
+<div id="legend" class="row"></div>
+<div id="scale"><span class="note" id="axisTitle"></span><svg id="axis" aria-label="Time axis in milliseconds"></svg></div>
+</div>
+<div id="rows"></div><div class="pad row between"><small>Click a tensor to inspect its events.</small><div class="row"><button id="prevPage">Previous</button><span id="page"></span><button id="nextPage">Next</button></div></div>
+</section>
+<footer id="session" class="note"></footer>
+</main>
+<dialog id="modal"><div class="row between pad dhead"><h2 id="title"></h2><div class="row"><button id="prev">←</button><button id="next">→</button><button id="close">Close ×</button></div></div><div id="detail" class="pad"></div></dialog>
+<div id="tip"></div>
+<script type="application/json" id="data">__REPORT__</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const data = JSON.parse($('data').textContent);
+const ranks = data.ranks.map((_,i) => i);
+const maxTime = Math.max(.001,...data.ranks.map(r => r.stop));
+const fmt = (v, precision=3) => v == null ? '—' : v.toFixed(precision);
+const escapeHTML = value => String(value).replace(/[&<>"']/g, c => ({
+    '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+})[c]);
+function bytes(n) {
+    if (!n) return '0 B';
+    const i = Math.min(3,Math.floor(Math.log2(n)/10));
+    return fmt(n/1024**i, i ? 2 : 0)+' '+['B','KiB','MiB','GiB'][i];
+}
+function table(headers, rows) {
+    const headings = headers.map(h => '<th>'+escapeHTML(h)+'</th>').join('');
+    const body = rows.map(row => '<tr>'+row.map(x => '<td>'+escapeHTML(x)+'</td>').join('')+'</tr>').join('');
+    return '<div class="scroll"><table><thead><tr>'+headings+'</tr></thead><tbody>'+body+'</tbody></table></div>';
+}
+function metric(label, value) {
+    return '<div class="metric">'+label+'<strong>'+value+'</strong></div>';
+}
+const kinds = {
+    stage:['Staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
+    nccl:['NCCL','#7345b6'],send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
+    ready:['Ready','#455787'],user:['User','#df6226'],device:['Device slot','#99aebe'],
+    tx:['Control TX','#c18700'],rx:['Control RX','#d34376']
+};
+const present = new Set();
+for (const row of data.rows) {
+    row.ranks = [...new Set(row.events.map(e=>e[0]))].sort((a,b)=>a-b);
+    row.msn = row.gpu.find(op=>op.msn!=null)?.msn ?? Infinity;
+    for (const [r,k] of row.events) {
+        present.add(r+'-'+k);
+        if (k==='send'||k==='recv') present.add(r+'-nccl');
+    }
+}
+for (const r of ranks) {
+    $('owner').add(new Option('Source R'+r,r));
+    const group = document.createElement('optgroup');
+    group.label = 'Rank '+r;
+    for (const [kind,[label]] of Object.entries(kinds)) {
+        const key = r+'-'+kind;
+        if (present.has(key)) group.append(new Option('R'+r+' · '+label,key));
+    }
+    $('channel').append(group);
+}
+$('session').textContent = 'Session '+data.session;
+$('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+' · '+data.rows.length+' tensors';
+$('metrics').innerHTML = metric('Unique payload', bytes(data.rows.reduce((n,t)=>n+t.size,0)))+
+    metric('Transfers',data.rows.reduce((n,t)=>n+t.gpu.filter(op=>op.kind==='send').length,0))+
+    metric('Session span',fmt(maxTime,2)+' ms');
+$('config').innerHTML = table(['Rank','Host','Device','Backend','IO depth','Chunk','Staging','Device pool','Copy','Open to close (ms)'],
+    data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
+        bytes(r.device_buffer_size),r.copy,fmt(r.stop-r.start)]));
+if (data.multiHost) {
+    $('info').textContent += ' · Multi-host alignment uses system clocks. Clock skew can affect ordering.';
+}
+const svgLine = (x,y,u,v,c) => '<line x1="'+x+'" y1="'+y+'" x2="'+u+'" y2="'+v+'" stroke="'+c+'"/>';
+const svgText = (x,y,value,anchor='start') => '<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+escapeHTML(value)+'</text>';
+function rect(x,y,w,h,c,tip='',id=null) {
+    const attr = id==null ? '' : ' data-id="'+id+'"';
+    return '<rect x="'+x+'" y="'+y+'" width="'+Math.max(w,1.7)+'" height="'+h+'" fill="'+c+'" rx="1" data-tip="'+escapeHTML(tip)+'"'+attr+'/>';
+}
+function ticks(width,from,to,y,height) {
+    let text='', grid='';
+    const count=Math.max(2,Math.floor(width/120));
+    for(let i=0;i<=count;i++) {
+        const x=i*width/count;
+        text+=svgText(x+(i===0?3:i===count?-3:0),y,fmt(from+i*(to-from)/count,to-from>80?1:3)+(i===count?' ms':''),
+                      i===count?'end':i===0?'start':'middle');
+        grid+=svgLine(x,0,x,height,'#e2eaf0');
+    }
+    return {text,grid};
+}
+function eventName([r,k,a,b,info]) {
+    return 'R'+r+' · '+kinds[k][0]+(typeof info==='string'?' · '+info:'');
+}
+function eventTip(e) {
+    const [,k,a,b]=e;
+    return eventName(e)+'\n'+fmt(a,5)+(a===b?' ms':' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+}
+function channelStats(events) {
+    const changes=[];
+    for (const [,,a,b] of events) if (b>a) changes.push([a,1],[b,-1]);
+    changes.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+    let peak=0,count=0,covered=0,last=0;
+    for(const [t,delta] of changes) {
+        if(count) covered+=t-last;
+        count+=delta;
+        last=t;
+        peak=Math.max(peak,count);
+    }
+    return {covered,peak,changes};
+}
+let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,current=-1;
+let single='',filtered=[],visible=[],overviewTracks=[];
+const pageSize=100;
+function selectRows() {
+    single=$('channel').value;
+    const [rank,key]=single.split('-');
+    const query=$('search').value.toLowerCase().trim(),owner=$('owner').value;
+    filtered=[];
+    for(const row of data.rows) {
+        if(owner!==''&&row.owner!==+owner) continue;
+        if(query&&!row.name.toLowerCase().includes(query)&&String(row.id)!==query) continue;
+        const events=single?row.events.filter(([r,k])=>r===+rank&&(k===key||(key==='nccl'&&['send','recv'].includes(k)))):row.events;
+        if(!events.length) continue;
+        const start=single?events[0][2]:row.stage;
+        const stop=single?events.reduce((t,e)=>Math.max(t,e[3]),start):row.end;
+        const duration=single?events.reduce((s,e)=>s+e[3]-e[2],0):stop-start;
+        filtered.push({row,events,start,stop,duration});
+    }
+    const sort=$('sort').value;
+    filtered.sort((a,b)=>sort==='start'?a.start-b.start:sort==='duration'?b.duration-a.duration:
+                   sort==='msn'?a.row.msn-b.row.msn:a.row.id-b.row.id);
+    visible=filtered.filter(t=>t.events.some(e=>e[3]>=lo&&e[2]<=hi));
+}
+function renderOverview() {
+    const el=$('overview'),w=el.clientWidth-labelWidth, x=t=>labelWidth+t*w/maxTime;
+    const height=single?50:ranks.length*43;
+    el.style.height=(height+28)+'px';
+    let svg='';
+    overviewTracks=[];
+    if(single) {
+        const all=filtered.flatMap(t=>t.events),{covered,peak}=channelStats(all);
+        $('summary').textContent=$('channel').selectedOptions[0].textContent;
+        $('stats').textContent=peak?fmt(covered)+' ms covered · '+fmt(100*covered/maxTime,1)+'% of session · peak '+peak:all.length+' markers';
+        $('hint').textContent='Each bar is an event. Click to inspect a tensor.';
+        svg+=svgText(12,28,filtered.length+' tensors');
+        for(const {row,events} of filtered) for(const e of events) {
+            const [,k,a,b]=e;
+            svg+=rect(x(a),10,x(b)-x(a),30,kinds[k][1],row.name+'\n'+eventTip(e),row.id);
+        }
+    } else {
+        $('summary').textContent='Resident tensors';
+        $('hint').textContent='Per-rank peaks include tensors awaiting release. Local and remote peaks can occur at different times.';
+        const series=ranks.map(()=>[[],[]]);
+        for(const {row} of filtered) for(const event of row.events) {
+            const [r,k,a,b]=event;
+            if(k!=='device') continue;
+            const local=r===row.owner;
+            series[r][local?0:1].push([r,k,local?row.stage:a,b]);
+        }
+        overviewTracks=series.map(pair=>pair.map(channelStats));
+        const peak=Math.max(1,...overviewTracks.flat().map(c=>c.peak));
+        for (const r of ranks) {
+            const y=r*43;
+            const [local,remote]=overviewTracks[r];
+            svg+=svgText(12,y+16,'R'+r+'   Local '+local.peak)+svgText(12,y+32,'Remote '+remote.peak);
+            svg+=svgLine(labelWidth,y+38,labelWidth+w,y+38,'#dde6ed');
+            for(const [j,track] of [local,remote].entries()){
+                let path='M'+labelWidth+' '+(y+38),n=0;
+                for (const [t,delta] of track.changes) {
+                    n+=delta;
+                    path+=' H'+x(t)+' V'+(y+38-n*32/peak);
+                }
+                const c=j?'#7345b6':'#008778';
+                svg+='<path d="'+path+'" fill="'+c+'" fill-opacity=".08" stroke="'+c+'" stroke-width="1.5"/>';
+            }
+        }
+        $('stats').innerHTML='<i class="dot" style="background:#008778"></i>Local　<i class="dot" style="background:#7345b6"></i>Remote';
+    }
+    svg+='<g transform="translate('+labelWidth+' 0)">'+ticks(w,0,maxTime,height+18,1).text+'</g>';
+    svg+='<g pointer-events="none">';
+    if(lo>0) svg+=rect(labelWidth,0,x(lo)-labelWidth,height,'#e1e9eebb');
+    if(hi<maxTime) svg+=rect(x(hi),0,x(maxTime)-x(hi),height,'#e1e9eebb');
+    el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="0" height="'+height+'" fill="#37bbb433" stroke="#007873"/></g>';
+}
+function renderRows() {
+    const size=single?16:25, pages=Math.max(1,Math.ceil(visible.length/pageSize));
+    page=Math.min(page,pages-1);
+    $('page').textContent=(page+1)+' / '+pages;
+    $('prevPage').disabled=!page;
+    $('nextPage').disabled=page+1>=pages;
+    $('axisTitle').textContent=single?'Tensor · ms':'Tensor · rank';
+    $('axis').innerHTML=ticks(width,lo,hi,20,0).text;
+    const x=t=>(t-lo)*width/(hi-lo);
+    let html='';
+    for(const {row,events,duration} of visible.slice(page*pageSize,(page+1)*pageSize)) {
+        const h=single?size:row.ranks.length*size;
+        let g=ticks(width,lo,hi,20,h).grid;
+        const bands={stage:[0,4],device:[22,2],user:[16,5],ready:[16,5],tx:[2,5],rx:[2,5]};
+        for(const e of events) {
+            const [r,k,a,b]=e;
+            if(a>hi||b<lo)continue;
+            const [dy,bh]=single?[2,12]:bands[k]||[7,8];
+            const y=(single?0:row.ranks.indexOf(r)*size)+dy;
+            const begin=Math.max(0,x(a)),finish=Math.min(width,x(b));
+            g+=rect(begin,y,finish-begin,bh,kinds[k][1],eventTip(e));
+        }
+        const right=single?(events.every(e=>e[2]===e[3])?events.length+'×':fmt(duration)):
+            row.ranks.map(r=>'<span style="display:block;line-height:25px">'+(r===row.owner?'● ':'')+'R'+r+'</span>').join('');
+        html+='<div class="item" tabindex="0" role="button" data-id="'+row.id+'"><div class="name" title="'+escapeHTML(row.name)+
+            '"><b><bdi>'+escapeHTML(row.name)+'</bdi></b><span>'+right+'</span></div><svg style="height:'+h+'px">'+g+'</svg></div>';
+    }
+    $('rows').innerHTML=(html||'<p class="pad note">No events in this view.</p>')+'<div id="cursor" hidden></div>';
+}
+function plot() {
+    hide();
+    width=$('axis').clientWidth;
+    labelWidth=$('axis').getBoundingClientRect().left-$('overview').getBoundingClientRect().left;
+    selectRows();
+    $('count').textContent=visible.length+' / '+data.rows.length;
+    $('left').disabled=lo===0;
+    $('right').disabled=hi>=maxTime;
+    $('out').disabled=hi-lo>=maxTime;
+    $('in').disabled=hi-lo<=.001;
+    $('fit').disabled=!filtered.length;
+    const keys=single?[single.split('-')[1]]:Object.keys(kinds).filter(k=>k!=='nccl'&&ranks.some(r=>present.has(r+'-'+k)));
+    if(single&&keys[0]==='nccl')keys.splice(0,1,'send','recv');
+    $('legend').innerHTML=keys.map(k=>'<span><i class="dot" style="background:'+kinds[k][1]+'"></i>'+kinds[k][0]+'</span>').join(' ')+
+        (single?' · compact view · full event durations in ms':' · ● source rank');
+    renderOverview();
+    renderRows();
+}
+function diagram(lanes) {
+    let first=Infinity,last=-Infinity;
+    for(const [,events] of lanes) for(const [,a,b] of events) {
+        first=Math.min(first,a,b);
+        last=Math.max(last,a,b);
+    }
+    const width=Math.max(800,$('detail').clientWidth-40),w=width-190;
+    const scale=t=>178+w*(t-first)/Math.max(last-first,.0001);
+    const {text,grid}=ticks(w,first,last,18,lanes.length*22);
+    let svg='<g transform="translate(178 0)">'+text+'</g><g transform="translate(178 25)">'+grid+'</g>';
+    lanes.forEach(([name,events],i)=>{
+        const y=25+i*22;
+        svg+=svgText(10,y+15,name);
+        for(const [k,a,b] of events) {
+            svg+=rect(scale(Math.min(a,b)),y+4,Math.abs(scale(b)-scale(a)),13,kinds[k][1],
+                name+'\n'+fmt(a,5)+' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+        }
+    });
+    return '<div class="scroll"><svg style="width:'+width+'px;height:'+(lanes.length*22+32)+'px">'+svg+'</svg></div>';
+}
+function inspect(index) {
+    if(index<0||index>=visible.length)return;
+    current=index;
+    const row=visible[index].row;
+    hide();
+    $('prev').disabled=!index;
+    $('next').disabled=index===visible.length-1;
+    $('title').textContent=row.name+' · '+bytes(row.size)+' · source R'+row.owner;
+    if(!$('modal').open)$('modal').showModal();
+    $('modal').scrollTop=0;
+    const lanes=[];
+    for(const r of row.ranks) for(const k of Object.keys(kinds)) {
+        const parts=row.events.filter(e=>e[0]===r&&e[1]===k).map(([,kind,a,b])=>[kind,a,b]);
+        if(parts.length)lanes.push(['R'+r+' · '+kinds[k][0],parts]);
+    }
+    let html='<p class="note">All timestamps in ms · assignment observed at '+fmt(row.assigned,5)+
+        ' · staging offset '+escapeHTML(row.offset)+' B · padded read '+escapeHTML(row.padded)+' B</p>';
+    html+='<h3>Lifecycle</h3>'+diagram(lanes);
+    const section=(title,headers,rows)=>{
+        if(rows.length)html+='<h3>'+title+'</h3>'+table(headers,rows);
+    };
+    section('Control messages',['Message','Path','Routed','Sent','Send returned','Received','Dispatched','Elapsed (μs)'],
+        row.messages.map(m=>[m.kind,'R'+m.src+' → R'+m.dst+(m.src===m.dst?' local':' Gloo'),
+            ...[m.route,m.tx,m.returned,m.rx,m.dispatch].map(v=>fmt(v,5)),fmt((m.rx-m.tx)*1000,2)]));
+    section('GPU operations',['Stream','Size','Offset / peer','Local MSN','Global MSN','Queued','Submit','Return','GPU start','GPU stop','Observed','GPU (μs)'],
+        row.gpu.map(o=>['R'+o.rank+' · '+kinds[o.kind][0],bytes(o.size),o.peer==null?o.offset:'R'+o.peer,
+            o.local??'—',o.msn??'—',...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
+    section('Memory and consumption',['Rank','Device allocated','Ready','User start','Iterator resumed','User end','Device released'],
+        row.ranks.filter(r=>row.events.some(e=>e[0]===r&&e[1]==='device')).map(r=>{
+            const event=k=>row.events.find(e=>e[0]===r&&e[1]===k)||[];
+            const dev=event('device'),user=event('user');
+            return ['R'+r,...[dev[2],event('ready')[2],user[2],user[4],user[3],dev[3]].map(v=>fmt(v,5))];
+        }));
+    if(row.reads.length) {
+        html+='<h3>IO chunks</h3><p class="note">Gray shows submission to completion. Green shows synchronous worker time when available.</p>';
+        html+=diagram(row.reads.map(([,n,a,b,c,d],i)=>['#'+i+' · '+bytes(n),c==null?[['device',a,b]]:[['device',a,b],['io',c,d]]]));
+        html+='<details><summary class="pad">Chunk timestamps</summary>'+table(
+            ['File offset (B)','Bytes','Submitted','Worker start','Worker stop','Completion','Elapsed (μs)'],
+            row.reads.map(([offset,n,a,b,c,d])=>[offset,n,fmt(a,5),fmt(c,5),fmt(d,5),fmt(b,5),fmt(1000*(b-a),2)]))+'</details>';
+    }
+    $('detail').innerHTML=html;
+}
+function range(a,b) {
+    const span=Math.min(maxTime,Math.max(.001,b-a));
+    lo=Math.max(0,Math.min(a,maxTime-span));
+    hi=lo+span;
+    page=0;
+    plot();
+}
+function hide() {
+    $('tip').textContent='';
+    if($('cursor'))$('cursor').hidden=true;
+}
+function hint(e,msg) {
+    const tip=$('tip'),root=$('modal').open?$('modal'):document.body;
+    if(tip.parentNode!==root)root.appendChild(tip);
+    tip.textContent=msg;
+    tip.style.left=Math.max(5,Math.min(innerWidth-tip.offsetWidth-6,e.clientX+12))+'px';
+    tip.style.top=(e.clientY+tip.offsetHeight+23>innerHeight?Math.max(4,e.clientY-tip.offsetHeight-11):e.clientY+12)+'px';
+}
+function openRow(id) {
+    if(id==null)return;
+    if(!visible.some(t=>t.row.id===+id))range(0,maxTime);
+    inspect(visible.findIndex(t=>t.row.id===+id));
+}
+$('rows').onmousemove=e=>{
+    const row=e.target.closest('.item');
+    if(!row)return hide();
+    const x=e.clientX-$('axis').getBoundingClientRect().left;
+    if(x<0)return hide();
+    const cursor=$('cursor');
+    cursor.hidden=false;
+    cursor.style.left=(labelWidth+x)+'px';
+    hint(e,row.querySelector('b').textContent+' · '+fmt(lo+(hi-lo)*x/width,4)+' ms\n'+(e.target.dataset.tip||'Click to inspect'));
+};
+$('rows').onmouseleave=hide;
+$('rows').onclick=e=>openRow(e.target.closest('.item')?.dataset.id);
+$('rows').onkeydown=e=>{
+    if(e.key==='Enter'||e.key===' '){e.preventDefault();e.target.click()}
+};
+$('detail').onmousemove=e=>e.target.dataset.tip?hint(e,e.target.dataset.tip):hide();
+$('detail').onmouseleave=hide;
+$('close').onclick=()=>$('modal').close();
+$('modal').onclose=()=>{hide();current=-1};
+$('prev').onclick=()=>inspect(current-1);
+$('next').onclick=()=>inspect(current+1);
+$('modal').onkeydown=e=>{
+    if(e.key==='ArrowRight')inspect(current+1);
+    if(e.key==='ArrowLeft')inspect(current-1);
+};
+for(const id of ['overview','axis']) {
+    const el=$(id);
+    let start=null,target=null;
+    const pos=e=>Math.max(0,Math.min(width,e.clientX-$('axis').getBoundingClientRect().left));
+    const time=x=>id==='axis'?lo+x/width*(hi-lo):x/width*maxTime;
+    el.onpointerdown=e=>{
+        start=pos(e);
+        target=e.target.dataset.id;
+        el.setPointerCapture(e.pointerId);
+    };
+    el.onpointermove=e=>{
+        const x=pos(e),t=time(x);
+        if(start!=null) {
+            const a=time(Math.min(start,x)),b=time(Math.max(start,x));
+            $('brush').setAttribute('x',labelWidth+width*a/maxTime);
+            $('brush').setAttribute('width',width*(b-a)/maxTime);
+            $('brush').setAttribute('visibility','visible');
+            hint(e,fmt(a)+' → '+fmt(b)+' ms');
+        } else if(id==='overview'&&!single) {
+            const rank=Math.floor((e.clientY-el.getBoundingClientRect().top)/43);
+            if(!overviewTracks[rank])return hide();
+            const values=overviewTracks[rank].map(track=>{
+                let n=0;
+                for(const [stamp,delta] of track.changes){if(stamp>t)break;n+=delta}
+                return n;
+            });
+            hint(e,fmt(t)+' ms · R'+rank+' · Local '+values[0]+' · Remote '+values[1]);
+        } else hint(e,e.target.dataset.tip||fmt(t,4)+' ms');
+    };
+    el.onpointerup=e=>{
+        if(start==null)return;
+        const a=start,b=pos(e);
+        start=null;
+        hide();
+        $('brush').setAttribute('visibility','hidden');
+        if(Math.abs(a-b)>4)range(time(Math.min(a,b)),time(Math.max(a,b)));
+        else openRow(target);
+    };
+    el.onpointercancel=()=>{start=null;hide();renderOverview()};
+    el.onpointerleave=hide;
+    el.ondblclick=()=>range(0,maxTime);
+}
+$('left').onclick=()=>range(lo-(hi-lo)/2,hi-(hi-lo)/2);
+$('right').onclick=()=>range(lo+(hi-lo)/2,hi+(hi-lo)/2);
+$('in').onclick=()=>range(lo+(hi-lo)/4,hi-(hi-lo)/4);
+$('out').onclick=()=>range(lo-(hi-lo)/2,hi+(hi-lo)/2);
+$('reset').onclick=()=>range(0,maxTime);
+$('fit').onclick=()=>{
+    let a=Infinity,b=-Infinity;
+    for(const t of filtered){a=Math.min(a,t.start);b=Math.max(b,t.stop)}
+    const margin=Math.max(.002,(b-a)*.02);
+    range(a-margin,b+margin);
+};
+$('prevPage').onclick=()=>{page--;renderRows()};
+$('nextPage').onclick=()=>{page++;renderRows()};
+for(const id of ['owner','sort','search'])$(id).oninput=()=>{page=0;plot()};
+$('channel').onchange=()=>{
+    $('sort').value=$('channel').value?'start':'id';
+    $('owner').value='';
+    range(0,maxTime);
+};
+document.addEventListener('scroll',hide,true);
+let resize;
+window.addEventListener('resize',()=>{
+    clearTimeout(resize);
+    resize=setTimeout(()=>{plot();if($('modal').open)inspect(current)},120);
+});
+plot();
+</script>
+</body>
+</html>

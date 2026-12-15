@@ -93,7 +93,7 @@ IOSubmitStatus FGDSBackend::start_read_chunk(chunk_id_t id) {
     fgds_fileid_t file;
     file.fd = this->context.file_info[chunk.file_index].fd;
     file.deviceID = this->context.device_idx;
-    this->worker_threads->submit(state.io_request_id, [=, this]() {
+    this->submit_read(state.io_request_id, [=, this]() {
         size_t completed = 0;
         while (completed < size) {
             size_t aligned_retry_offset = ROUND_DOWN(completed, this->context.io_alignment);

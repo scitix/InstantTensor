@@ -4,6 +4,7 @@ Use PyTorch's Gloo API rather than depending on its private C++ object layout.
 No tensor scheduling or memory ownership lives in these transport workers.
 """
 import threading
+import time
 import uuid
 from collections import deque
 
@@ -30,7 +31,9 @@ class Transport:
         if self.rank == 0:
             session.copy_(torch.tensor(list(uuid.uuid4().bytes), dtype=torch.uint8, device=device))
         dist.all_reduce(session, op=dist.ReduceOp.MAX, group=parent)
-        prefix = "instanttensor/" + bytes(session.tolist()).hex()
+        self.session_id = bytes(session.tolist()).hex()
+        self.trace = None
+        prefix = "instanttensor/" + self.session_id
         store = dist.distributed_c10d._get_process_group_store(parent)
         self.control_backend = dist.ProcessGroupGloo(
             dist.PrefixStore(prefix + "/control", store), self.rank, self.world_size)
@@ -68,24 +71,29 @@ class Transport:
     def send(self):
         pending = deque()
 
-        def submit(peer, packet):
+        def submit(peer, packet, message):
             if len(pending) == self.queue_depth:
                 oldest, _ = pending.popleft()
                 oldest.wait()
-            pending.append((self.control_backend.send([packet], peer, 0), packet))
+            if self.trace is not None:
+                started = time.monotonic_ns()
+            work = self.control_backend.send([packet], peer, 0)
+            if self.trace is not None and message is not None:
+                self.trace.sent.append((message, peer, started, time.monotonic_ns()))
+            pending.append((work, packet))
 
         while (item := self.native.take_control()) is not None:
             peer, message = item
             if message[0] == FAILED:
                 self.abort()
-            submit(peer, torch.tensor(message, dtype=torch.int64))
+            submit(peer, torch.tensor(message, dtype=torch.int64), message)
 
         # Walk peers in rank-relative order so every rank receives the same
         # number of shutdowns, including any extra rounds for small groups.
         packet = torch.tensor([SHUTDOWN, 0, self.rank] + [0] * 6, dtype=torch.int64)
         for i in range(self.shutdown_count):
             peer = (self.rank + 1 + i % (self.world_size - 1)) % self.world_size
-            submit(peer, packet)
+            submit(peer, packet, None)
         for work, packet in pending:
             work.wait()
 
@@ -99,10 +107,14 @@ class Transport:
         while pending:
             work, packet = pending.popleft()
             work.wait()
+            if self.trace is not None:
+                received = time.monotonic_ns()
             message = packet.tolist()
             if message[0] == SHUTDOWN:
                 remaining_shutdowns -= 1
             else:
+                if self.trace is not None:
+                    self.trace.received.append((message, received))
                 self.native.receive_control(message)
                 if message[0] == FAILED:
                     self.abort()

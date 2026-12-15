@@ -82,7 +82,7 @@ IOSubmitStatus MmapBackend::start_read_chunk(chunk_id_t id) {
     void *source = (char*)this->file_mappings[chunk.file_index] + state.rank_file_offset;
     void *destination = (char*)this->context.host_staging_buffer + state.window_offset;
     size_t size = state.rank_size;
-    this->worker_threads->submit(state.io_request_id,
+    this->submit_read(state.io_request_id,
         [source, destination, size]() { memcpy(destination, source, size); });
     return IOSubmitStatus::Submitted;
 }

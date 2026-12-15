@@ -26,6 +26,10 @@ def env_debug():
     return os.environ.get("INSTANTTENSOR_DEBUG", "0") == "1"
 
 
+def env_trace_dir():
+    return os.environ.get("INSTANTTENSOR_TRACE_DIR")
+
+
 def debug_log(message, *args):
     if env_debug():
         if args:
@@ -781,6 +785,10 @@ class safe_open:
         self.borrowed_stream = None
         if self.world_size > 1:
             self.transport = Transport(self.process_group, self.device)
+        self.trace = None
+        if directory := env_trace_dir():
+            from instanttensor.trace._recorder import TraceSession
+            self.trace = TraceSession(directory, self.transport)
         communicator = self.transport.communicator if self.transport is not None else 0
         error = None
         try:
@@ -788,7 +796,7 @@ class safe_open:
                 self.filename, self.device_idx, self.rank, self.world_size, communicator,
                 self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
                 self.chunk_size, self.io_depth, self.backend.value,
-                self.tensor_ranges, self.tensor_target_ranks)
+                self.tensor_ranges, self.tensor_target_ranks, self.trace is not None)
         except Exception as exc:
             error = exc
         if self.world_size > 1:
@@ -817,7 +825,7 @@ class safe_open:
         return self
 
     def __del__(self):
-        if getattr(self, 'loader_handle', None) is not None:
+        if getattr(self, 'loader_handle', None) is not None and not self._invalidated:
             self._close()
 
     def __exit__(self, _exc_type, _exc_value, _traceback) -> None:
@@ -833,6 +841,8 @@ class safe_open:
             if self.borrowed_stream is not None and self.borrowed_stream != stream:
                 self.borrowed_stream.synchronize()
             stream.synchronize()
+            if self.trace is not None:
+                self.trace.finish_user()
             load_finished_at = time.perf_counter()
         finally:
             try:
@@ -842,6 +852,8 @@ class safe_open:
                     self.transport.close()
 
         closed_at = time.perf_counter()
+        if self.trace is not None:
+            self.trace.write(self)
         if env_debug():
             total_seconds = closed_at - self.created_at
             prepare_seconds = self.prepare_seconds
@@ -907,11 +919,18 @@ class safe_open:
                 self.borrowed_stream = stream
             tensor = view.view(dtype).view(torch.Size(metadata["shape"]))
             self.yielded_bytes += tensor.numel() * tensor.element_size()
+            if self.trace is not None:
+                self.trace.deliver(tensor_index)
             yield name, tensor
             if self._invalidated:
                 raise RuntimeError("tensors() called after safe_open context exited")
+            if self.trace is not None:
+                resumed = time.monotonic_ns()
             if self.borrowed_stream is not None:
                 stream.synchronize()
+            if self.trace is not None:
+                self.trace.finish_user(resumed)
+            if self.borrowed_stream is not None:
                 self.loader_handle.release(tensor_index)
                 self.borrowed_stream = None
 

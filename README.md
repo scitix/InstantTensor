@@ -256,6 +256,7 @@ argument takes precedence over its corresponding environment variable.
 | `INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE` | Set to `1` to disable post-assignment redistribution across files and file interleaving in the preassigned and shared task lists. | `0` |
 | `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; both pools are constrained by their respective budgets. | `0.5` |
 | `INSTANTTENSOR_CACHE_BUFFER` | Set to `1` to cache pinned host staging buffers across loader opens. Cached memory remains pinned until process cleanup. | `0` |
+| `INSTANTTENSOR_TRACE_DIR` | Write one JSON trace per rank into a new session directory on close. | Unset |
 | `INSTANTTENSOR_DEBUG` | Set to `1` to print backend selection, buffer sizes, timing, and throughput diagnostics. | `0` |
 
 Host-staging backends cap staging memory by the negotiated host budget and
@@ -279,6 +280,27 @@ INSTANTTENSOR_BACKEND=BUFFERED \
 INSTANTTENSOR_IO_DEPTH=32 \
 INSTANTTENSOR_DEBUG=1 python load_model.py
 ```
+
+### Loading timelines
+
+Set `INSTANTTENSOR_TRACE_DIR` on every rank to record a load. After the loader
+closes, set `SESSION_ID` to the name of the generated subdirectory and render
+the session as a standalone HTML file.
+
+```bash
+INSTANTTENSOR_TRACE_DIR=./traces python load_model.py
+python -m instanttensor.trace ./traces/"$SESSION_ID" -o timeline.html
+```
+
+Each open gets its own session ID. For distributed loads, collect all
+`rank_*.json` files in the same directory. Cross-host alignment relies on
+synchronized system clocks. The report shows rank-local IO, GPU copies, NCCL,
+control messages and user consumption. Select a channel for a compact view
+or click a tensor to inspect its individual chunks and transfers.
+
+Tracing adds timing events and retains records until close. Leave it disabled
+for throughput benchmarks. Traces include tensor names, sizes and hostnames,
+but no tensor contents.
 
 ## API reference
 

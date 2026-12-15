@@ -1,4 +1,5 @@
 #include <instant_tensor/loader.hpp>
+#include <instant_tensor/tracing/gpu_recorder.hpp>
 #include <deque>
 #include <set>
 
@@ -72,7 +73,7 @@ public:
 Loader::Loader(const vector<string>& filenames, int device, int rank, int world_size,
     size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_maximum_tensor_size,
     size_t chunk_size, size_t io_depth, int backend,
-    vector<TensorInfo> tensors)
+    vector<TensorInfo> tensors, bool trace_enabled)
     : tensors(std::move(tensors)), rank(rank), world_size(world_size),
       communicator(reinterpret_cast<ncclComm_t>(communicator)), staging_size(staging_size),
       device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size) {
@@ -111,6 +112,10 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
     context.io_depth = io_depth;
     context.staging_size = this->staging_size;
     context.chunks.resize(io_depth);
+    if (trace_enabled) {
+        this->recorder = std::make_unique<tracing::Recorder>(io_depth);
+        context.read_timings = this->recorder->read_timings.data();
+    }
     for (const auto &filename : filenames) context.file_info.push_back({filename, -1, 0});
     try {
         context.io_backend = make_io_backend(context.backend, context);
@@ -245,6 +250,12 @@ std::optional<RoutedControlMessage> Loader::take_control() {
 }
 void Loader::receive_control(ControlMessage message) { this->control_recv_queue.push(message); }
 
+unique_ptr<tracing::Recorder> Loader::take_trace() {
+    if (!this->cleaned || !this->recorder) throw std::logic_error("no closed trace available");
+    this->io_context.read_timings = nullptr;
+    return std::move(this->recorder);
+}
+
 void Loader::close() {
     this->user_close_requested = true;
     if (!this->cleaned) {
@@ -299,6 +310,14 @@ void Loader::run_storage_io() {
     auto finish_read_slot = [&](size_t read_slot) {
         size_t tensor_id = tensor_by_read_slot[read_slot];
         auto &tensor_read = tensor_reads.at(tensor_id);
+        if (this->recorder) {
+            const auto &read_timing = this->recorder->read_timings[read_slot];
+            const auto &chunk = context.chunks[read_slot];
+            this->recorder->io.span("read", tensor_id, read_timing.submitted, tracing::now(),
+                                  chunk.file_offset, chunk.size);
+            if (read_timing.finished)
+                this->recorder->io.span("worker", tensor_id, read_timing.started, read_timing.finished, chunk.file_offset);
+        }
         --tensor_read.pending_chunk_count;
         free_read_slots.push_back(read_slot);
         if (!tensor_read.pending_chunk_count && tensor_read.submitted_read_bytes == tensor_read.padded_read_size) {
@@ -312,6 +331,7 @@ void Loader::run_storage_io() {
             while (this->staging_copy_to_io_buffer_releases.pop(tensor_id)) {
                 auto tensor_read = tensor_reads.at(tensor_id);
                 staging_allocator.release(tensor_read.staging_offset);
+                if (this->recorder) this->recorder->io.mark("stage_free", tensor_id);
                 tensor_reads.erase(tensor_id);
                 made_progress = true;
             }
@@ -321,6 +341,7 @@ void Loader::run_storage_io() {
                 const auto &tensor = this->tensors[tensor_id];
                 size_t padded_read_size = tensor.size ? ROUND_UP(tensor.file_offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
                 if (auto staging_offset = staging_allocator.allocate(padded_read_size)) {
+                    if (this->recorder) this->recorder->io.mark("stage", tensor_id, *staging_offset, padded_read_size);
                     tensor_reads.emplace(tensor_id, TensorReadState{*staging_offset, padded_read_size});
                     this->io_to_loader_accepted_tensors.push(tensor_id);
                     tensor_awaiting_staging_allocation.reset();
@@ -354,6 +375,7 @@ void Loader::run_storage_io() {
                 chunk.io_state.window_offset = tensor_read.staging_offset + tensor_read.submitted_read_bytes;
                 chunk.io_state.io_request_id = static_cast<int>(*read_slot);
                 context.chunks[*read_slot] = chunk;
+                if (this->recorder) this->recorder->read_timings[*read_slot] = {tracing::now()};
                 tensor_by_read_slot[*read_slot] = tensor_id;
                 tensor_read.submitted_read_bytes += physical_read_size;
                 ++tensor_read.pending_chunk_count;
@@ -391,6 +413,9 @@ void Loader::run_storage_io() {
 
 void Loader::run_staging_to_device_copy() {
     GPUStream copy_stream;
+    unique_ptr<tracing::GPURecorder> gpu_recorder;
+    if (this->recorder) gpu_recorder = std::make_unique<tracing::GPURecorder>(
+        this->recorder->copy, copy_stream.stream, this->copy_depth);
     std::array<GPUEvent, Loader::copy_depth> copy_events;
     struct CopySliceCompletion { size_t event_slot; bool is_final_slice; StagingCopyTask copy_task; };
     std::deque<CopySliceCompletion> in_flight_copy_slices;
@@ -401,6 +426,7 @@ void Loader::run_staging_to_device_copy() {
         if (!in_flight_copy_slices.empty() && copy_events[in_flight_copy_slices.front().event_slot].is_complete()) {
             auto copy_slice = in_flight_copy_slices.front();
             in_flight_copy_slices.pop_front();
+            if (gpu_recorder) gpu_recorder->complete(copy_slice.event_slot);
             if (copy_slice.is_final_slice) {
                 this->staging_copy_to_io_buffer_releases.push(copy_slice.copy_task.tensor_id);
                 this->S2D_completion_queue.push(copy_slice.copy_task);
@@ -416,11 +442,14 @@ void Loader::run_staging_to_device_copy() {
             const auto &tensor = this->tensors[active_copy->tensor_id];
             size_t copy_size = std::min(this->copy_slice_size, tensor.size - submitted_copy_bytes);
             void *staging_base = this->uses_host_staging ? this->io_context.host_staging_buffer : this->io_context.aligned_device_staging_buffer;
+            size_t event_slot = next_event_index++ % this->copy_depth;
+            if (gpu_recorder)
+                gpu_recorder->begin(event_slot, active_copy->tensor_id, submitted_copy_bytes, copy_size);
             if (copy_size) CUDA_CHECK(cudaMemcpyAsync(
                 (char*)this->final_device_buffer + active_copy->device_offset + submitted_copy_bytes,
                 (char*)staging_base + active_copy->staging_offset + tensor.file_offset % PAGE_SIZE + submitted_copy_bytes,
                 copy_size, this->uses_host_staging ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, copy_stream.stream));
-            size_t event_slot = next_event_index++ % this->copy_depth;
+            if (gpu_recorder) gpu_recorder->end(event_slot);
             CUDA_CHECK(cudaEventRecord(copy_events[event_slot].event, copy_stream.stream));
             submitted_copy_bytes += copy_size;
             bool is_final_slice = submitted_copy_bytes == tensor.size;
@@ -432,10 +461,14 @@ void Loader::run_staging_to_device_copy() {
     }
     // H2D/D2D has no peer dependency; finish submitted copies before pool teardown.
     for (const auto &copy_slice : in_flight_copy_slices) CUDA_CHECK(cudaEventSynchronize(copy_events[copy_slice.event_slot].event));
+    if (gpu_recorder) gpu_recorder->finish();
 }
 
 void Loader::run_p2p_transfer() {
     GPUStream transfer_stream;
+    unique_ptr<tracing::GPURecorder> gpu_recorder;
+    if (this->recorder && this->world_size > 1) gpu_recorder = std::make_unique<tracing::GPURecorder>(
+        this->recorder->transfer, transfer_stream.stream, this->transfer_depth);
     struct PendingTransfer {
         RankTransferTask task;
         GPUEvent completion;
@@ -448,6 +481,7 @@ void Loader::run_p2p_transfer() {
         while (next_completion_msn < next_submission_msn) {
             auto &oldest = pending_transfers[next_completion_msn % this->transfer_depth];
             if (!oldest.completion.is_complete()) break;
+            if (gpu_recorder) gpu_recorder->complete(next_completion_msn % this->transfer_depth);
             this->transfer_completion_queue.push(oldest.task);
             ++next_completion_msn;
             made_progress = true;
@@ -458,16 +492,21 @@ void Loader::run_p2p_transfer() {
             const auto &transfer_task = slot.task;
             if (transfer_task.local_msn != next_submission_msn) throw std::logic_error("out-of-order NCCL MSN");
             void *tensor_data = (char*)this->final_device_buffer + transfer_task.device_offset;
+            if (gpu_recorder)
+                gpu_recorder->begin(next_submission_msn % this->transfer_depth, transfer_task.tensor_id,
+                                    transfer_task.peer_rank, transfer_task.local_msn);
             if (transfer_task.is_send) NCCL_CHECK(ncclSend(tensor_data, this->tensors[transfer_task.tensor_id].size,
                 ncclInt8, transfer_task.peer_rank, this->communicator, transfer_stream.stream));
             else NCCL_CHECK(ncclRecv(tensor_data, this->tensors[transfer_task.tensor_id].size,
                 ncclInt8, transfer_task.peer_rank, this->communicator, transfer_stream.stream));
+            if (gpu_recorder) gpu_recorder->end(next_submission_msn % this->transfer_depth);
             CUDA_CHECK(cudaEventRecord(slot.completion.event, transfer_stream.stream));
             ++next_submission_msn;
             made_progress = true;
         }
         if (!made_progress) std::this_thread::yield();
     }
+    if (gpu_recorder) gpu_recorder->finish();
 }
 
 void Loader::run_device_manager() {
@@ -498,6 +537,7 @@ void Loader::run_device_manager() {
         // phase's reserved capacity: that would reintroduce a memory wait cycle.
         for (int pool_index : {buffer_phase, 2}) {
             if (auto aligned_pool_offset = device_pool_allocators[pool_index].allocate(this->tensors[tensor_id].size)) {
+                if (this->recorder) this->recorder->device.mark("device", tensor_id, origin_rank, pool_index);
                 device_tensors.emplace(tensor_id, DeviceTensorState{
                     device_pool_offsets[pool_index] + *aligned_pool_offset, pool_index, buffer_phase, origin_rank});
                 return true;
@@ -507,6 +547,7 @@ void Loader::run_device_manager() {
     };
     auto deliver_and_forward_tensor = [&](size_t tensor_id) {
         auto &tensor_state = device_tensors.at(tensor_id);
+        if (this->recorder) this->recorder->device.mark("ready", tensor_id);
         ++delivered_tensor_count;
         if (this->user_close_requested) tensor_state.user_reference_released = true;
         else this->user_ready_tensors.push({tensor_id, (char*)this->final_device_buffer + tensor_state.device_offset, this->tensors[tensor_id].size});
@@ -530,6 +571,7 @@ void Loader::run_device_manager() {
             if (tensor_state.user_reference_released && tensor_state.forwarding_reference_released) {
                 device_pool_allocators[tensor_state.pool_index].release(
                     tensor_state.device_offset - device_pool_offsets[tensor_state.pool_index]);
+                if (this->recorder) this->recorder->device.mark("free", it->first);
                 it = device_tensors.erase(it);
                 made_progress = true;
             } else ++it;
@@ -575,6 +617,9 @@ void Loader::run_device_manager() {
             const auto &grant = transfer_grants_by_msn.begin()->second;
             bool is_send = this->rank == grant.source_rank;
             size_t tensor_id = grant.tensor_id;
+            if (this->recorder) {
+                this->recorder->device.mark(is_send ? "send" : "recv", tensor_id, next_submission_msn, grant.global_msn);
+            }
             this->transfer_submission_queue.push({tensor_id, device_tensors.at(tensor_id).device_offset,
                 static_cast<int>(is_send ? grant.destination_rank : grant.source_rank), is_send, next_submission_msn});
             transfer_grants_by_msn.erase(transfer_grants_by_msn.begin());
@@ -634,7 +679,12 @@ void Loader::run_coordinator() {
     std::deque<ControlMessage> local_control_messages;
     std::set<int> drained_ranks;
     bool reported_rank_drained = false;
+    auto trace_control = [&](const char *event, const ControlMessage &message, int recipient) {
+        if (message.kind == TRANSFER_REQUEST || message.kind == TRANSFER_MSN_REQUEST || message.kind == TRANSFER_MSN_GRANT)
+            this->recorder->coordinator.mark(event, message.tensor_id, message.kind, message.source_rank, recipient);
+    };
     auto route_control_message = [&](int rank, ControlMessage control_message) {
+        if (this->recorder) trace_control("route", control_message, rank);
         if (rank == this->rank) local_control_messages.push_back(control_message);
         else this->control_send_queue.push({rank, control_message});
     };
@@ -655,6 +705,7 @@ void Loader::run_coordinator() {
         while (!local_control_messages.empty()) {
             control_message = local_control_messages.front();
             local_control_messages.pop_front();
+            if (this->recorder) trace_control("dispatch", control_message, this->rank);
             switch (control_message.kind) {
                 case TENSOR_CLAIM_REQUEST:
                     if (this->rank != claim_rank) throw std::logic_error("tensor claim sent to the wrong rank");
@@ -664,6 +715,7 @@ void Loader::run_coordinator() {
                 case TENSOR_CLAIM_RESPONSE:
                     if (control_message.tensor_id < 0) this->storage_claims_exhausted = true;
                     else {
+                        if (this->recorder) this->recorder->coordinator.mark("assigned", control_message.tensor_id);
                         ++this->storage_read_tensor_count;
                         this->loader_to_io_tensor_requests.push(control_message.tensor_id);
                     }

@@ -36,7 +36,7 @@ public:
     Loader(const vector<string>& filenames, int device, int rank, int world_size,
                  size_t communicator, size_t staging_size, size_t device_buffer_size,
                  size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
-                 int backend, vector<TensorInfo> tensors);
+                 int backend, vector<TensorInfo> tensors, bool trace_enabled = false);
     ~Loader();
     UserReadyTensor next();
     void release(size_t tensor_id);
@@ -47,6 +47,7 @@ public:
     void fail(const string& message);
     void check_error();
     size_t storage_reads() const { return this->storage_read_tensor_count.load(); }
+    unique_ptr<tracing::Recorder> take_trace();
     int device() const { return this->io_context.device_idx; }
 
 private:
@@ -54,6 +55,7 @@ private:
     static constexpr size_t copy_slice_size = 16 << 20;
     static constexpr int64_t transfer_depth = 2;
 
+    unique_ptr<tracing::Recorder> recorder;
     IOContext io_context;
     vector<TensorInfo> tensors;
     int rank, world_size;
