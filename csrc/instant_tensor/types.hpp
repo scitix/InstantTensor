@@ -48,6 +48,7 @@ enum Backend {
     CUFILE,
     MMAP,
     FGDS,
+    IOCP_BUFFERED,
     IOCP,
 };
 
@@ -57,9 +58,13 @@ struct BackendStatus {
     string warning;
 };
 
+inline bool is_iocp_backend(Backend backend) {
+    return backend == Backend::IOCP || backend == Backend::IOCP_BUFFERED;
+}
+
 inline bool is_valid_backend(Backend backend) {
 #ifdef _WIN32
-    return backend == Backend::IOCP;
+    return is_iocp_backend(backend);
 #else
     return backend >= Backend::AIO && backend <= Backend::FGDS;
 #endif
@@ -74,7 +79,8 @@ inline string backend_to_string(Backend backend) {
         case Backend::CUFILE: return "CUFILE";
         case Backend::MMAP: return "MMAP";
         case Backend::FGDS: return "FGDS";
-        case Backend::IOCP: return "WIN32";
+        case Backend::IOCP_BUFFERED: return "IOCP_BUFFERED";
+        case Backend::IOCP: return "IOCP";
     }
     return "UNKNOWN";
 }

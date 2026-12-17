@@ -17,6 +17,7 @@ void cleanup_io_backends() {
 std::unique_ptr<IOBackend> make_io_backend(Backend backend, Loader &loader) {
     switch (backend) {
 #ifdef _WIN32
+        case Backend::IOCP_BUFFERED:
         case Backend::IOCP: return make_iocp_backend(loader);
 #else
         case Backend::AIO:

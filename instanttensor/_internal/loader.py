@@ -56,16 +56,17 @@ if hasattr(_C, "cleanup"):
 #   InstantTensor uses MMAP by default for in-memory filesystems. In other cases,
 #   it tries URING first and falls back to AIO to balance performance and broad
 #   compatibility.
+_backend_values = _C.backend_values()
 if sys.platform == "win32":
     class Backend(Enum):
-        WIN32 = _C.backend_values()["WIN32"]
+        IOCP = _backend_values["IOCP"]
+        IOCP_BUFFERED = _backend_values["IOCP_BUFFERED"]
+        WIN32 = IOCP_BUFFERED
 
-    default_buffered_io_backend = [Backend.WIN32]
+    default_buffered_io_backend = [Backend.IOCP_BUFFERED]
 else:
     import torch.distributed as dist
     from .resources import negotiate_resources
-
-    _backend_values = _C.backend_values()
 
     class Backend(Enum):
         AIO = _backend_values["AIO"]
@@ -76,13 +77,13 @@ else:
         MMAP = _backend_values["MMAP"]
         FGDS = _backend_values["FGDS"]
 
-    del _backend_values
     default_backend = [Backend.URING, Backend.AIO]
     default_buffered_io_backend = [Backend.URING_BUFFERED, Backend.MMAP]
     default_in_memory_backend = [Backend.MMAP]
     available_in_memory_backends = [Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED]
     MAX_IO_DEPTH = _C.MAX_IO_DEPTH
     MAX_CHUNK_SIZE = _C.MAX_CHUNK_SIZE
+del _backend_values
 
 
 class BackendPolicy(Enum):
@@ -105,7 +106,7 @@ class OpenConfig:
 
 
 def parse_backend(name: str) -> BackendCandidate:
-    str_to_backend = {backend.name: backend for backend in Backend}
+    str_to_backend = dict(Backend.__members__)
     str_to_backend.update({policy.name: policy for policy in BackendPolicy})
     name = name.strip()
     if name not in str_to_backend:
@@ -386,7 +387,7 @@ def file_in_memory(filename: str) -> bool:
     return _C.file_in_memory(filename)
 
 def get_tensor_size(shape: list[int], dtype: torch.dtype) -> int:
-    ret = torch.tensor([], dtype=dtype).element_size()
+    ret = dtype.itemsize
     for s in shape:
         ret *= s
     return ret
@@ -552,11 +553,12 @@ class safe_open:
             ``Backend``/``BackendPolicy`` value or a list of them. Supported
             backends are ``Backend.AIO``, ``Backend.AIO_BUFFERED``,
             ``Backend.URING``, ``Backend.URING_BUFFERED``, ``Backend.CUFILE``,
-            ``Backend.MMAP``, and ``Backend.FGDS`` on Linux, or ``Backend.WIN32``
-            on Windows. Supported policies are
+            ``Backend.MMAP``, and ``Backend.FGDS`` on Linux, or ``Backend.IOCP``
+            and ``Backend.IOCP_BUFFERED`` (alias ``Backend.WIN32``) on Windows.
+            Supported policies are
             ``BackendPolicy.BUFFERED``, which expands to
             ``[Backend.URING_BUFFERED, Backend.MMAP]`` on Linux or
-            ``[Backend.WIN32]`` on Windows.
+            ``[Backend.IOCP_BUFFERED]`` on Windows.
             If ``None`` (default), uses ``INSTANTTENSOR_BACKEND`` when set; the
             environment variable accepts comma-separated backend/policy names
             such as ``URING,AIO`` or ``BUFFERED``. Otherwise tries
@@ -1076,9 +1078,8 @@ class safe_open:
             dl_tensor = _C.get_dl_tensor(self.loader_handle, tensor_index, tensor_size) # always returns int8 tensor
             tensor_int8 = torch.from_dlpack(dl_tensor)
 
-            required_alignment = torch.empty((), dtype=torch_dtype).element_size()
-            is_aligned = tensor_int8.data_ptr() % required_alignment == 0
-            if copy or not is_aligned:
+            required_alignment = torch_dtype.itemsize
+            if copy or tensor_int8.data_ptr() % required_alignment != 0:
                 if not copy:
                     warnings.warn(
                         f"Tensor {name} address {tensor_int8.data_ptr():#x} is not aligned "

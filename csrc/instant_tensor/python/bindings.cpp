@@ -70,9 +70,9 @@ public:
         int world_size = 1;
 
         if (!is_valid_backend(backend)) throw std::invalid_argument("Unsupported backend");
-        if (backend == Backend::IOCP && process_group != 0)
+        if (is_iocp_backend(backend) && process_group != 0)
             throw std::invalid_argument("The Windows backend does not support distributed loading");
-        if (device_idx < 0 && !(backend == Backend::IOCP && device_idx == -1))
+        if (device_idx < 0 && !(is_iocp_backend(backend) && device_idx == -1))
             throw std::invalid_argument("Invalid device index");
         if (device_idx >= 0 && !cuda_binding::init()) {
             print_and_throw(std::runtime_error(
@@ -102,7 +102,7 @@ public:
         try {
             this->get_result(loader_handle, req_id);
         } catch (...) {
-            if (backend == Backend::IOCP) this->close(loader_handle);
+            if (is_iocp_backend(backend)) this->close(loader_handle);
             throw;
         }
         return loader_handle;
@@ -223,6 +223,7 @@ PYBIND11_MODULE(_C, m) {
               for (auto backend : {
 #ifdef _WIN32
                        instanttensor::Backend::IOCP,
+                       instanttensor::Backend::IOCP_BUFFERED,
 #else
                        instanttensor::Backend::AIO,
                        instanttensor::Backend::AIO_BUFFERED,
@@ -236,6 +237,9 @@ PYBIND11_MODULE(_C, m) {
                   values[pybind11::str(instanttensor::backend_to_string(backend))]
                       = static_cast<int>(backend);
               }
+#ifdef _WIN32
+              values["WIN32"] = static_cast<int>(instanttensor::Backend::IOCP_BUFFERED);
+#endif
               return values;
           },
           "Return backend names and their native integer values");

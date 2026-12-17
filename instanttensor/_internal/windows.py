@@ -23,9 +23,10 @@ class safe_open(BaseLoader):
         for name in ("buffer_size", "concurrency", "max_free_mem_usage"):
             if getattr(config, name) is not None:
                 raise ValueError(f"{name} is not supported by the Windows backend")
-        self.backend = (parse_backend_candidates(config.backend) or [Backend.WIN32])[0]
+        self.backend = (parse_backend_candidates(config.backend) or [Backend.IOCP_BUFFERED])[0]
         self.concurrency = 0
-        self.chunk_size = 8 * 1024 * 1024 if config.chunk_size is None else config.chunk_size
+        default_chunk_size = (16 if self.backend == Backend.IOCP else 8) * 1024 * 1024
+        self.chunk_size = default_chunk_size if config.chunk_size is None else config.chunk_size
         if not isinstance(self.chunk_size, int) or not 0 < self.chunk_size <= _C.MAX_CHUNK_SIZE:
             raise ValueError(f"chunk_size must be between 1 and {_C.MAX_CHUNK_SIZE} bytes")
         self.io_depth = 4 if config.io_depth is None else config.io_depth

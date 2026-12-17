@@ -73,6 +73,40 @@ class WindowsWheelTest(unittest.TestCase):
             with self.subTest(depth=depth), self.assertRaisesRegex(ValueError, "io_depth"):
                 safe_open([], "pt", "cpu", io_depth=depth)
 
+    def test_backend_names_and_buffered_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_shard(Path(tmp, "weights"), {
+                "w": {"dtype": "I32", "shape": [1], "data_offsets": [0, 4]},
+            }, struct.pack("<i", 42))
+            for name in ("IOCP", "IOCP_BUFFERED", "WIN32", "BUFFERED"):
+                with self.subTest(name=name), patch.dict(os.environ, {"INSTANTTENSOR_BACKEND": name}):
+                    with safe_open(path, "pt", "cpu") as loader:
+                        self.assertEqual(loader.backend, Backend.IOCP if name == "IOCP" else Backend.IOCP_BUFFERED)
+                        self.assertEqual(dict(loader.tensors())["w"].item(), 42)
+
+    def test_direct_io_unaligned_filtered_shards_and_ring_wrap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, expected = [], {}
+            for shard in range(2):
+                payload = bytearray()
+                header = {}
+                for i in range(24):
+                    name = f"keep.{shard}.{i}" if i % 3 else f"skip.{shard}.{i}"
+                    size = (1, 4095, 8193)[i % 3]
+                    start = len(payload)
+                    payload.extend(bytes([shard * 24 + i]) * size)
+                    header[name] = {"dtype": "U8", "shape": [size], "data_offsets": [start, len(payload)]}
+                    if i % 3:
+                        expected[name] = payload[start:]
+                paths.append(write_shard(Path(tmp, str(shard)), header, payload))
+            with safe_open(paths, "pt", "cpu", backend=Backend.IOCP, tensor_filter=["keep.*"],
+                           chunk_size=4097, io_depth=2) as loader:
+                self.assertLess(loader.buffer_size, loader.total_tensor_size)
+                result = dict(loader.tensors())
+            self.assertEqual(result.keys(), expected.keys())
+            for name, tensor in result.items():
+                self.assertEqual(bytes(tensor.tolist()), expected[name])
+
     def test_read_error_drains_pending_chunks_before_close(self):
         import msvcrt
 
@@ -81,16 +115,18 @@ class WindowsWheelTest(unittest.TestCase):
             path = write_shard(Path(tmp, "weights"), {
                 "w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]},
             }, payload)
-            loader = safe_open(path, "pt", "cpu", chunk_size=4096, io_depth=4, load_now=False)
-            with open(path, "rb") as locked:
-                locked.seek(os.path.getsize(path) - len(payload) + 4096)
-                msvcrt.locking(locked.fileno(), msvcrt.LK_NBLCK, 4096)
-                with loader:
-                    with self.assertRaises(OSError) as error:
-                        next(loader.tensors())
-                self.assertEqual(error.exception.winerror, 33)  # ERROR_LOCK_VIOLATION
-            with safe_open(path, "pt", "cpu", chunk_size=4096, io_depth=4) as loader:
-                self.assertEqual(bytes(dict(loader.tensors())["w"].tolist()), payload)
+            for backend in (Backend.IOCP_BUFFERED, Backend.IOCP):
+                with self.subTest(backend=backend):
+                    loader = safe_open(path, "pt", "cpu", chunk_size=4096, io_depth=4,
+                                       backend=backend, load_now=False)
+                    with open(path, "rb") as locked:
+                        locked.seek(os.path.getsize(path) - len(payload) + 4096)
+                        msvcrt.locking(locked.fileno(), msvcrt.LK_NBLCK, 4096)
+                        with loader, self.assertRaises(OSError) as error:
+                            next(loader.tensors())
+                        self.assertEqual(error.exception.winerror, 33)  # ERROR_LOCK_VIOLATION
+                    with safe_open(path, "pt", "cpu", chunk_size=4096, io_depth=4, backend=backend) as loader:
+                        self.assertEqual(bytes(dict(loader.tensors())["w"].tolist()), payload)
 
     def test_owning_tensors_survive_ring_reuse_and_close(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -111,7 +147,8 @@ class WindowsWheelTest(unittest.TestCase):
             path = write_shard(Path(tmp, "weights"), {
                 "w": {"dtype": "I32", "shape": [2], "data_offsets": [0, 8]},
             }, struct.pack("<ii", -3, 42))
-            with safe_open(path, "pt", "cpu") as cpu, safe_open(path, "pt", "cuda", chunk_size=3) as gpu:
+            with safe_open(path, "pt", "cpu") as cpu, safe_open(path, "pt", "cuda", chunk_size=3,
+                                                               backend=Backend.IOCP) as gpu:
                 host = dict(cpu.tensors())["w"]
                 device = dict(gpu.tensors())["w"]
             self.assertEqual(host.device.type, "cpu")
@@ -161,8 +198,10 @@ class WindowsWheelTest(unittest.TestCase):
                 file.write(struct.pack("<Q", len(header)) + header)
                 file.seek(8 + len(header) + offset)
                 file.write(b"xyz")
-            with safe_open(str(path), "pt", "cpu", tensor_filter=["tail"], chunk_size=2) as loader:
-                self.assertEqual(bytes(dict(loader.tensors())["tail"].tolist()), b"xyz")
+            for backend in (Backend.IOCP_BUFFERED, Backend.IOCP):
+                with self.subTest(backend=backend), safe_open(str(path), "pt", "cpu", backend=backend,
+                                                            tensor_filter=["tail"], chunk_size=2) as loader:
+                    self.assertEqual(bytes(dict(loader.tensors())["tail"].tolist()), b"xyz")
 
     def test_deferred_open_rechecks_file_size(self):
         with tempfile.TemporaryDirectory() as tmp:

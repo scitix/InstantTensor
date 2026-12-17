@@ -75,11 +75,10 @@ Performance depends on your hardware and workload; benchmark before choosing.
 
 Windows wheels support CPython 3.10–3.14 on x64 and 3.11–3.13 on ARM64.
 On ARM64, first run `python -m pip install "torch>=2.8" --index-url https://download.pytorch.org/whl/cpu`.
-`safe_open(path, "pt", "cpu")` uses buffered, overlapped Win32 reads (`Backend.WIN32`);
+`safe_open(path, "pt", "cpu")` defaults to buffered, overlapped Win32 reads;
 CUDA devices work with CUDA-enabled PyTorch. Both use the shared C++ loader
 for sharding, filtering, prefetching and DLPack tensor exchange. The loader
-reads chunks of up to `chunk_size` bytes (default 8 MiB), with up to
-`io_depth` reads in flight (default 4, range 1–1024). Set `INSTANTTENSOR_IO_DEPTH`
+allows up to `io_depth` reads in flight (default 4, range 1–1024). Set `INSTANTTENSOR_IO_DEPTH`
 to change the default or pass `io_depth=1` to read one chunk at a time.
 Tensors own their storage even with `copy=False`. Distributed loading,
 `buffer_size`, `concurrency`, and `max_free_mem_usage` are not supported on Windows.
@@ -192,7 +191,17 @@ See `tests/test.py` for a full benchmark harness (TP/PP grouping, checksums, etc
 
 ### Backend selection
 
-On Windows, both the default and `BackendPolicy.BUFFERED` select `Backend.WIN32`.
+Windows has two I/O completion port (IOCP) modes:
+
+| Backend | Default `chunk_size` | When to use |
+| --- | --- | --- |
+| `Backend.IOCP_BUFFERED` (default, alias `Backend.WIN32`) | 8 MiB | Repeated loads that can benefit from the Windows file cache. `BackendPolicy.BUFFERED` selects this mode. |
+| `Backend.IOCP` | 16 MiB | One-off loads that should bypass the Windows file cache. Requests are rounded up to the storage sector size. |
+
+For direct reads, pass `backend=Backend.IOCP` or set `INSTANTTENSOR_BACKEND=IOCP`.
+The loader handles unaligned headers and file tails. If a volume does not
+support unbuffered reads or sector queries, select `IOCP_BUFFERED` instead.
+
 The following backend choices apply to Linux.
 
 InstantTensor selects an I/O backend automatically by default. You can provide
