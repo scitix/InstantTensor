@@ -23,7 +23,22 @@ Key source locations:
 - [`Loader::compute_layout` and `Loader::post_read_chunk`](../csrc/instant_tensor/loader.cpp)
 - [`IOBackend`](../csrc/instant_tensor/io/backend.hpp)
 - [`UringBackend::post_read_chunk`](../csrc/instant_tensor/io/uring.cpp)
+- [`IOCPBackend`](../csrc/instant_tensor/io/windows.cpp)
 - [`safe_open.tensors`](../instanttensor/_internal/loader.py)
+
+## Windows I/O
+
+Windows builds use the same pybind11 bindings, `Loader`, `atomic_queue`
+executors and DLPack handoff as Linux. `Backend.WIN32` uses one completion
+port per loader and one `OVERLAPPED` per in-flight slot. Buffered `ReadFile`
+requests need only byte alignment. The I/O worker polls completions, retries
+short reads and drains cancelled requests before releasing their storage.
+
+CPU loads read directly into the tensor ring and wait on `IOExecutor`, without
+initializing CUDA. CUDA loads use the pinned staging windows, `CUDAExecutor`
+and device ring described below. Windows returns an owning copy in both cases,
+even with `copy=False`. The Linux page-alignment and NCCL rules below do not
+apply to Windows.
 
 ## Lifecycle at a Glance
 

@@ -58,7 +58,6 @@ jobs:
           fetch-depth: 0
 
       - name: Custom checkout submodules
-        if: runner.os == 'Linux'
         run: bash ./checkout_submodules.sh
 
       - name: Build wheels

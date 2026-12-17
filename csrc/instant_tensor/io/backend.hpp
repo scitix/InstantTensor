@@ -32,7 +32,7 @@ public:
 
 protected:
     // Advance read progress and report logical completion, retry, or error.
-    IOCompletion process_read_result(chunk_id_t id, ssize_t result);
+    IOCompletion process_read_result(chunk_id_t id, std::ptrdiff_t result);
     Loader &loader;
 };
 
@@ -54,6 +54,7 @@ protected:
 };
 
 std::unique_ptr<IOBackend> make_io_backend(Backend backend, Loader &loader);
+std::unique_ptr<IOBackend> make_iocp_backend(Loader &loader);
 std::unique_ptr<IOBackend> make_aio_backend(Loader &loader);
 std::unique_ptr<IOBackend> make_uring_backend(Loader &loader);
 std::unique_ptr<IOBackend> make_mmap_backend(Loader &loader);

@@ -1,17 +1,16 @@
-import math
-from itertools import compress, pairwise
+from weakref import finalize
 
 import torch
 
 from instanttensor import _C
 from .loader import (
     Backend, parse_backend_candidates, read_safetensors_metadata,
-    safe_open as BaseLoader, safetensors_to_torch_dtype,
+    recommended_buffer_size_for_tensors, required_buffer_size_for_io, safe_open as BaseLoader,
 )
 
 
 class safe_open(BaseLoader):
-    """Load selected tensors through native buffered Win32 reads."""
+    """Load tensors through the shared C++ loader with overlapped Win32 reads."""
 
     @staticmethod
     def _validate_target(device, process_group):
@@ -21,54 +20,42 @@ class safe_open(BaseLoader):
             raise ValueError("The Windows backend does not support distributed loading")
 
     def _determine_io_params(self, config):
-        for name in ("buffer_size", "concurrency", "io_depth", "max_free_mem_usage"):
+        for name in ("buffer_size", "concurrency", "max_free_mem_usage"):
             if getattr(config, name) is not None:
                 raise ValueError(f"{name} is not supported by the Windows backend")
         self.backend = (parse_backend_candidates(config.backend) or [Backend.WIN32])[0]
+        self.concurrency = 0
         self.chunk_size = 8 * 1024 * 1024 if config.chunk_size is None else config.chunk_size
-        if not isinstance(self.chunk_size, int) or not 0 < self.chunk_size <= 0xffffffff:
-            raise ValueError("chunk_size must be between 1 and 4294967295 bytes")
+        if not isinstance(self.chunk_size, int) or not 0 < self.chunk_size <= _C.MAX_CHUNK_SIZE:
+            raise ValueError(f"chunk_size must be between 1 and {_C.MAX_CHUNK_SIZE} bytes")
+        self.io_depth = 4 if config.io_depth is None else config.io_depth
+        if not isinstance(self.io_depth, int) or not 1 <= self.io_depth <= _C.MAX_IO_DEPTH:
+            raise ValueError(f"io_depth must be between 1 and {_C.MAX_IO_DEPTH}")
 
     def _read_metadata(self):
         return [read_safetensors_metadata(path) for path in self.filename]
 
-    def _prepare_open(self, buffer_size, tensor_filter):
-        # Skip the end sentinel between shards; tensor_keep has one entry per tensor.
-        starts = ((i, start) for (i, start), (j, _) in pairwise(self.tensor_offsets) if i == j)
-        self._locations = compress(starts, self.tensor_keep)
+    def _finalize_buffer_size(self, buffer_size):
+        required = required_buffer_size_for_io(self.chunk_size, self.io_depth, self.world_size)
+        recommended = recommended_buffer_size_for_tensors(self.tensor_sizes)
+        self.buffer_size = min(self.total_tensor_size, max(required, recommended))
 
     def _open(self):
         if self._invalidated:
             raise RuntimeError("Cannot reopen a closed safe_open context")
-        self.loader_handle = [_C.open_file(path) for path in self.filename]
+        if self.device.type == "cpu":
+            self.device_idx = -1
+        elif self.device_idx is None:
+            self.device_idx = torch.cuda.current_device()
+            self.device = torch.device("cuda", self.device_idx)
+        super()._open()
+        self._close = finalize(self, _C.close, self.loader_handle)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self._invalidated = True
-        self.loader_handle = None
-
-    def tensors(self):
-        if self._invalidated:
-            raise RuntimeError("tensors() called after safe_open context exited")
-        if self.loader_handle is None:
-            raise RuntimeError("tensors() requires an open safe_open context")
-        if self.iterated:
-            raise RuntimeError("tensors() can only be called once")
-        self.iterated = True
-        for (name, meta), size, (i, offset) in zip(self.ordered_tensor_metadatas, self.tensor_sizes, self._locations):
-            if self._invalidated:
-                raise RuntimeError("tensors() called after safe_open context exited")
-            dtype = safetensors_to_torch_dtype.get(meta["dtype"])
-            if dtype is None:
-                raise ValueError(f"Unsupported safetensors dtype: {meta['dtype']}")
-            shape = meta["shape"]
-            if (meta["data_offsets"][0] < 0 or any(not isinstance(n, int) or n < 0 for n in shape)
-                    or math.prod(shape) * dtype.itemsize != size):
-                raise ValueError(f"Invalid tensor shape or byte range for {name!r}")
-            data = _C.read_at(self.loader_handle[i], offset, size, self.chunk_size)
-            if size:
-                # The writable bytearray is owned by the tensor; no file view or ring is reused.
-                tensor = torch.frombuffer(data, dtype=dtype).view(shape).to(self.device)
-            else:
-                tensor = torch.empty(shape, dtype=dtype, device=self.device)
-            self.yielded_bytes += size
-            yield name, tensor
+        try:
+            if self.device.type == "cuda":
+                torch.cuda.current_stream(self.device).synchronize()
+        finally:
+            self._invalidated = True
+            self.loader_handle = None
+            self._close()

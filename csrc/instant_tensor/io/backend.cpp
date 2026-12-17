@@ -8,12 +8,17 @@ void cleanup_cufile();
 void cleanup_mmap();
 
 void cleanup_io_backends() {
+#ifndef _WIN32
     cleanup_cufile();
     cleanup_mmap();
+#endif
 }
 
 std::unique_ptr<IOBackend> make_io_backend(Backend backend, Loader &loader) {
     switch (backend) {
+#ifdef _WIN32
+        case Backend::IOCP: return make_iocp_backend(loader);
+#else
         case Backend::AIO:
         case Backend::AIO_BUFFERED: return make_aio_backend(loader);
         case Backend::URING:
@@ -21,6 +26,7 @@ std::unique_ptr<IOBackend> make_io_backend(Backend backend, Loader &loader) {
         case Backend::MMAP: return make_mmap_backend(loader);
         case Backend::CUFILE: return make_cufile_backend(loader);
         case Backend::FGDS: return make_fgds_backend(loader);
+#endif
         default: throw std::invalid_argument("Unsupported backend: " + std::to_string(backend));
     }
 }
@@ -59,7 +65,7 @@ void WorkerIOBackend::abort() {
     this->destroy_threads();
 }
 
-IOCompletion IOBackend::process_read_result(chunk_id_t id, ssize_t result) {
+IOCompletion IOBackend::process_read_result(chunk_id_t id, std::ptrdiff_t result) {
     Chunk &chunk = this->loader.chunks[id];
     ChunkIOState &state = chunk.io_state;
     IOCompletion completion{state.io_request_id, {}};
@@ -71,7 +77,7 @@ IOCompletion IOBackend::process_read_result(chunk_id_t id, ssize_t result) {
         std::string name = backend_to_string(this->loader.backend);
         if (result < 0) {
             throw std::runtime_error(name + " read error for chunk id: " +
-                std::to_string(id) + ", error: " + strerror(-result));
+                std::to_string(id) + ", error: " + strerror(static_cast<int>(-result)));
         }
         size_t read_offset = ROUND_DOWN(state.bytes_completed, this->loader.rank_alignment);
         size_t covered = read_offset + static_cast<size_t>(result);

@@ -75,22 +75,28 @@ Performance depends on your hardware and workload; benchmark before choosing.
 
 Windows wheels support CPython 3.10–3.14 on x64 and 3.11–3.13 on ARM64.
 On ARM64, first run `python -m pip install "torch>=2.8" --index-url https://download.pytorch.org/whl/cpu`.
-`safe_open(path, "pt", "cpu")` uses buffered Win32 reads (`Backend.WIN32`);
-CUDA devices work with CUDA-enabled PyTorch. The reader supports sharding,
-filters and `chunk_size`, but not distributed loading or Linux buffer tuning.
-Tensors own their storage even with `copy=False`.
+`safe_open(path, "pt", "cpu")` uses buffered, overlapped Win32 reads (`Backend.WIN32`);
+CUDA devices work with CUDA-enabled PyTorch. Both use the shared C++ loader
+for sharding, filtering, prefetching and DLPack tensor exchange. The loader
+reads chunks of up to `chunk_size` bytes (default 8 MiB), with up to
+`io_depth` reads in flight (default 4, range 1–1024). Set `INSTANTTENSOR_IO_DEPTH`
+to change the default or pass `io_depth=1` to read one chunk at a time.
+Tensors own their storage even with `copy=False`. Distributed loading,
+`buffer_size`, `concurrency`, and `max_free_mem_usage` are not supported on Windows.
 
 ### Method 2: Build from source
   ```bash
   git clone https://github.com/scitix/InstantTensor.git
   cd InstantTensor
-  ./checkout_submodules.sh
+  bash ./checkout_submodules.sh
   pip install .
   # For a debug build, set "DEBUG=1" before "pip"
   ```
 
-On Windows, install the Visual Studio C++ build tools and Windows SDK, skip
-the Linux submodules, and run `python -m pip install .`.
+On Windows, install the Visual Studio C++ build tools and Windows SDK and run
+the commands above in Git Bash. `checkout_submodules.sh` checks out `pybind11`,
+`dlpack`, and `atomic_queue` on both platforms. Only Linux needs `libaio` and
+`liburing`; Windows uses `ReadFile` and I/O completion ports (IOCP) instead.
 
 ## Usage
 
@@ -150,9 +156,9 @@ because alignment padding can cause buffer reuse even when tensor bytes fit.
 
 ### Buffered I/O
 
-For regular disk files, InstantTensor defaults to Direct I/O to prioritize cold
-load performance. This is usually the right choice when a model is loaded once
-for a long-running workload.
+On Linux, InstantTensor defaults to Direct I/O for regular disk files to
+prioritize cold load performance. This is usually the right choice when a
+model is loaded once for a long-running workload.
 
 If the same model is loaded repeatedly within a short period, Buffered I/O can
 be faster because later reads may benefit from the page cache. Enable it with
@@ -160,7 +166,7 @@ the `backend=BackendPolicy.BUFFERED` argument to `safe_open`, or, when
 `backend=None`, by setting the `INSTANTTENSOR_BACKEND=BUFFERED` environment
 variable.
 
-### Zero-copy mode
+### Zero-copy mode (Linux)
 
 Pass `copy=False` to yield views into the internal ring buffer. Tensors whose
 addresses are unaligned for their dtype fall back to a copy with a warning:
@@ -185,6 +191,9 @@ or `buffer_size < total_tensor_size`. Both size attributes are public on the
 See `tests/test.py` for a full benchmark harness (TP/PP grouping, checksums, etc.).
 
 ### Backend selection
+
+On Windows, both the default and `BackendPolicy.BUFFERED` select `Backend.WIN32`.
+The following backend choices apply to Linux.
 
 InstantTensor selects an I/O backend automatically by default. You can provide
 one or more backend candidates with the `backend` argument to `safe_open`, or

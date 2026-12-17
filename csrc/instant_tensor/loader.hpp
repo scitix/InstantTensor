@@ -15,7 +15,7 @@ public:
 
     vector<FileInfo> file_info;
     void *device_buffer = nullptr;       // page-aligned pointer for tensor storage
-    void *device_buffer_raw = nullptr;   // raw cudaMalloc pointer (for cudaFree)
+    void *device_buffer_raw = nullptr;   // original CPU or device ring allocation
     void* host_buffer = nullptr; // rank-local staging windows
     HostBufferCacheEntry host_buffer_entry = {nullptr, 0, nullptr};
     vector<TensorMetadate> tensors;
@@ -49,6 +49,8 @@ public:
     size_t concurrency = 0;
     size_t io_depth = 0;
     Backend backend = Backend::AIO;
+
+    bool is_cpu() const { return backend == Backend::IOCP && device_idx == -1; }
 
     alignas(64)
     atomic<bool> stop = false;

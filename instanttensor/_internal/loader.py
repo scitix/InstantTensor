@@ -58,7 +58,7 @@ if hasattr(_C, "cleanup"):
 #   compatibility.
 if sys.platform == "win32":
     class Backend(Enum):
-        WIN32 = "WIN32"
+        WIN32 = _C.backend_values()["WIN32"]
 
     default_buffered_io_backend = [Backend.WIN32]
 else:
@@ -493,7 +493,8 @@ class safe_open:
             ``safe_open`` multiple times.
         framework: The framework you want tensors in. Currently only ``"pt"``
             (PyTorch) is supported.
-        device: The device on which you want the tensors. Must be a CUDA device.
+        device: The device on which you want the tensors. Must be a CUDA device
+            on Linux. Windows also supports ``"cpu"``.
             Can be specified as an ``int`` (device ID), ``str`` (e.g., ``"cuda:0"``), or
             ``torch.device`` object.
         process_group: Process group from ``torch.distributed`` for distributed
@@ -535,7 +536,8 @@ class safe_open:
             memory and outlive the context. If ``False``, they are zero-copy
             views into an internal ring buffer reused during iteration and
             freed on ``__exit__`` — consume each tensor before the next yield
-            and do not store references past the ``with`` block.
+            and do not store references past the ``with`` block. Windows
+            always yields owning tensors, even with ``copy=False``.
         tensor_filter: Optional list of name patterns selecting tensors before I/O.
             Patterns are matched using the rules specified by ``tensor_name_match_mode``.
             A tensor is selected when any pattern matches. An empty list selects none.
@@ -550,9 +552,11 @@ class safe_open:
             ``Backend``/``BackendPolicy`` value or a list of them. Supported
             backends are ``Backend.AIO``, ``Backend.AIO_BUFFERED``,
             ``Backend.URING``, ``Backend.URING_BUFFERED``, ``Backend.CUFILE``,
-            ``Backend.MMAP``, and ``Backend.FGDS``. Supported policies are
+            ``Backend.MMAP``, and ``Backend.FGDS`` on Linux, or ``Backend.WIN32``
+            on Windows. Supported policies are
             ``BackendPolicy.BUFFERED``, which expands to
-            ``[Backend.URING_BUFFERED, Backend.AIO_BUFFERED, Backend.MMAP]``.
+            ``[Backend.URING_BUFFERED, Backend.MMAP]`` on Linux or
+            ``[Backend.WIN32]`` on Windows.
             If ``None`` (default), uses ``INSTANTTENSOR_BACKEND`` when set; the
             environment variable accepts comma-separated backend/policy names
             such as ``URING,AIO`` or ``BUFFERED``. Otherwise tries
@@ -695,7 +699,7 @@ class safe_open:
     def _prepare_open(self, buffer_size, tensor_filter):
         self._finalize_buffer_size(buffer_size)
 
-        if not self.copy and (tensor_filter is not None or self.buffer_size < self.total_tensor_size):
+        if not self.copy and sys.platform != "win32" and (tensor_filter is not None or self.buffer_size < self.total_tensor_size):
             warnings.warn(
                 f"copy=False with buffer_size ({self.buffer_size} B) and "
                 f"total_tensor_size ({self.total_tensor_size} B): alignment "
@@ -1039,8 +1043,8 @@ class safe_open:
         """Iterate over all tensors in the safetensors file(s).
 
         Yields ``(name, tensor)`` pairs. With ``copy=True`` (default) tensors
-        own their memory; with ``copy=False`` they are zero-copy views into
-        the ring buffer (see ``safe_open``).
+        own their memory; on Linux, ``copy=False`` permits zero-copy views
+        into the ring buffer (see ``safe_open``).
 
         Note:
             Synchronizes the current CUDA stream to ensure data transfer
@@ -1048,26 +1052,34 @@ class safe_open:
         """
         if self._invalidated:
             raise RuntimeError("tensors() called after safe_open context exited")
+        if self.loader_handle is None:
+            raise RuntimeError("tensors() requires an open safe_open context")
         if self.iterated:
             raise RuntimeError("tensors() can only be called once")
         self.iterated = True
+        copy = self.copy or sys.platform == "win32"
         for tensor_index, (name, metadata) in enumerate(self.ordered_tensor_metadatas):
-            stream = torch.cuda.current_stream()
-            stream.synchronize()
+            if self._invalidated:
+                raise RuntimeError("tensors() called after safe_open context exited")
+            if self.device.type == "cuda":
+                torch.cuda.current_stream(self.device).synchronize()
             shape = metadata["shape"]
             safetensors_dtype = metadata["dtype"]
             torch_dtype = safetensors_to_torch_dtype.get(safetensors_dtype, None)
             if torch_dtype is None:
                 raise ValueError(f"Unsupported safetensors dtype: {safetensors_dtype}")
 
-            tensor_size = get_tensor_size(shape, torch_dtype)
+            tensor_size = self.tensor_sizes[tensor_index]
+            if (metadata["data_offsets"][0] < 0 or any(not isinstance(n, int) or n < 0 for n in shape)
+                    or get_tensor_size(shape, torch_dtype) != tensor_size):
+                raise ValueError(f"Invalid tensor shape or byte range for {name!r}")
             dl_tensor = _C.get_dl_tensor(self.loader_handle, tensor_index, tensor_size) # always returns int8 tensor
             tensor_int8 = torch.from_dlpack(dl_tensor)
 
             required_alignment = torch.empty((), dtype=torch_dtype).element_size()
             is_aligned = tensor_int8.data_ptr() % required_alignment == 0
-            if self.copy or not is_aligned:
-                if not self.copy:
+            if copy or not is_aligned:
+                if not copy:
                     warnings.warn(
                         f"Tensor {name} address {tensor_int8.data_ptr():#x} is not aligned "
                         f"to dtype {torch_dtype} size {required_alignment}B; falling back "

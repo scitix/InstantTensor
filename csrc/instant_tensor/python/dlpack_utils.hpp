@@ -109,7 +109,7 @@ static DLDeviceType get_device_type() {
     return cuda_binding::is_rocm ? kDLROCM : kDLCUDA;
 }
 
-// ptr: uint64 (CUDA/HIP device pointer)
+// ptr: uint64 (CPU or CUDA/HIP device pointer)
 // shape: vector<int64_t>
 // dtype: string ("float32" etc.)
 // device_id: int
@@ -117,7 +117,7 @@ static py::object pack_dlpack(uint64_t ptr,
                        const std::vector<int64_t>& shape,
                        const std::string& dtype,
                        int device_id) {
-    static DLDeviceType device_type = get_device_type();
+    DLDeviceType device_type = device_id < 0 ? kDLCPU : get_device_type();
 
     auto* managed = new DLManagedTensor();
     std::memset(managed, 0, sizeof(DLManagedTensor));
@@ -142,8 +142,7 @@ static py::object pack_dlpack(uint64_t ptr,
         ctx->strides = nullptr;
     }
     managed->dl_tensor.data = reinterpret_cast<void*>(ptr);
-    // Use the appropriate device type (kDLCUDA for NVIDIA, kDLROCM for AMD)
-    managed->dl_tensor.device = DLDevice{device_type, device_id};
+    managed->dl_tensor.device = DLDevice{device_type, device_type == kDLCPU ? 0 : device_id};
     managed->dl_tensor.ndim = ctx->ndim;
     managed->dl_tensor.dtype = torch_to_dlpack_dtype(dtype);
     managed->dl_tensor.shape = ctx->shape;

@@ -29,7 +29,7 @@ def small_safetensors(tmp_path):
 def ring_buffer_safetensors(tmp_path):
     """16 x 4 MiB tensors so an 8 MiB buffer forces ring-buffer reuse."""
     if sys.platform == "win32":
-        pytest.skip("the Win32 reader does not reuse a ring buffer")
+        pytest.skip("Windows does not expose buffer_size or borrowed ring views")
     tensors = {
         f"w{i}": torch.full((1024 * 1024,), float(i), dtype=torch.float32)
         for i in range(16)
