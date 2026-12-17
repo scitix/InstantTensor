@@ -4,6 +4,8 @@
 [![Downloads](https://img.shields.io/pypi/dm/instanttensor?logo=pypi&logoColor=white&label=PyPI&color=3775A9)](https://pypi.org/project/instanttensor/) 
 [![License](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
 
+For the latest work on asymmetric loading, see the [feat/asymmetric-loading branch](https://github.com/scitix/InstantTensor/tree/feat/asymmetric-loading).
+
 InstantTensor is an **ultra-fast, distributed Safetensors loader** designed to maximize I/O throughput when moving model weights from Safetensors files to GPU memory.
 
 ### Model loading benchmark on inference engines
