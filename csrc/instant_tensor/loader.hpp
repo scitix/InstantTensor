@@ -15,7 +15,7 @@ public:
 
     vector<FileInfo> file_info;
     void *device_buffer = nullptr;       // page-aligned pointer for tensor storage
-    void *device_buffer_raw = nullptr;   // raw cudaMalloc pointer (for cudaFree)
+    void *device_buffer_raw = nullptr;   // original CPU or device ring allocation
     void* host_buffer = nullptr; // rank-local staging windows
     HostBufferCacheEntry host_buffer_entry = {nullptr, 0, nullptr};
     vector<TensorMetadate> tensors;
@@ -34,7 +34,7 @@ public:
     size_t world_chunk_alignment = 0;
     size_t rank_chunk_size = 0;
     size_t world_chunk_size = 0;
-    size_t rank_alignment = 0;
+    size_t rank_alignment = IO_ALIGNMENT;
     // must >= sizeof(dtype) for any dtype, torch.complex128.itemsize == 16
     const size_t first_tensor_alignment = 16;
     // NOTE: cudaHostRegisterMapped can be automatically determined.
@@ -49,6 +49,8 @@ public:
     size_t concurrency = 0;
     size_t io_depth = 0;
     Backend backend = Backend::AIO;
+
+    bool is_cpu() const { return is_iocp_backend(backend) && device_idx == -1; }
 
     alignas(64)
     atomic<bool> stop = false;

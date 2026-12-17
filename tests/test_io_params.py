@@ -30,6 +30,10 @@ IO_ENV_VARS = [
 ]
 
 
+requires_linux_loader = unittest.skipUnless(sys.platform == "linux", "requires the Linux native I/O backends")
+
+
+@requires_linux_loader
 class DistributedBackendSelectionTest(unittest.TestCase):
     def test_without_group_uses_local_order_without_distributed_calls(self):
         with mock.patch.object(impl._C, "backend_status",
@@ -99,12 +103,8 @@ class DistributedBackendSelectionTest(unittest.TestCase):
                 self.assertEqual(reduce.call_count, 1)
 
 
+@requires_linux_loader
 class IOParamsTest(unittest.TestCase):
-    def test_tensor_filter_requires_string_list(self):
-        for filters in ("weight", [1], lambda name: True):
-            with self.subTest(filters=filters), self.assertRaises(TypeError):
-                safe_open([], "pt", 0, tensor_filter=filters)
-
     def setUp(self):
         self.saved_env = {name: os.environ.pop(name, None) for name in IO_ENV_VARS}
 
@@ -604,6 +604,7 @@ def open_metadata(path, *, integrated=False, fraction=0.1,
                          buffer_size=buffer_size, max_free_mem_usage=fraction, load_now=False)
 
 
+@requires_linux_loader
 class MemoryBudgetTest(unittest.TestCase):
     def setUp(self):
         env = {key: value for key, value in os.environ.items() if not key.startswith("INSTANTTENSOR_")}
@@ -667,6 +668,7 @@ class MemoryBudgetTest(unittest.TestCase):
         self.assertGreater(loader.device_memory_budget, 0)
 
 
+@requires_linux_loader
 class DistributedMemoryBudgetTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "two GPUs required")
     def test_ranks_agree_on_admission_and_rejection(self):

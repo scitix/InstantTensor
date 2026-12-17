@@ -27,10 +27,11 @@ public:
         std::lock_guard<std::mutex> lock(this->mutex);
         this->cached_host_buffers.emplace_back(std::move(entry));
     }
-    HostBufferCacheEntry get(size_t size) {
+    HostBufferCacheEntry get(size_t size, size_t alignment = 1) {
         std::lock_guard<std::mutex> lock(this->mutex);
         for(size_t i = 0; i < this->cached_host_buffers.size(); i++) {
-            if (this->cached_host_buffers[i].size >= size) {
+            if (this->cached_host_buffers[i].size >= size &&
+                reinterpret_cast<uintptr_t>(this->cached_host_buffers[i].ptr) % alignment == 0) {
                 HostBufferCacheEntry entry = std::move(this->cached_host_buffers[i]);
                 this->cached_host_buffers.erase(this->cached_host_buffers.begin() + i);
                 return entry;
@@ -61,53 +62,78 @@ Loader::Loader(unique_ptr<SPSCQueue<RPCRequest>> input_queue, std::shared_ptr<SP
 }
 
 void Loader::init_buffer() {
-    this->rank_alignment = PAGE_SIZE;
     this->world_chunk_alignment = this->rank_alignment * this->world_size;
     if(this->rank_chunk_size % this->rank_alignment != 0) {
         size_t new_chunk_size = ROUND_UP(this->rank_chunk_size, this->rank_alignment);
+        if (new_chunk_size > MAX_CHUNK_SIZE)
+            throw std::invalid_argument("chunk_size exceeds the read limit after sector alignment");
         debug_log("Enlarge rank_chunk_size from %zu to %zu to align to %zu", this->rank_chunk_size, new_chunk_size, this->rank_alignment);
         this->rank_chunk_size = new_chunk_size;
     }
     this->world_chunk_size = this->rank_chunk_size * this->world_size;
 
+    if (is_iocp_backend(this->backend) && !this->is_cpu()) {
+        // Size the pinned queue using the actual sector-aligned reads.
+        size_t windows = DIV_CEIL(this->buffer_size, this->rank_chunk_size);
+        this->io_depth = min(this->io_depth, max(windows, size_t{1}));
+    }
     size_t inflight_device_buffer_size = required_buffer_size_for_io(
         this->rank_chunk_size, this->io_depth, this->world_size);
-    if (this->buffer_size < inflight_device_buffer_size) this->buffer_size = inflight_device_buffer_size;
+    if (!is_iocp_backend(this->backend) && this->buffer_size < inflight_device_buffer_size)
+        this->buffer_size = inflight_device_buffer_size;
 
     // At most first_tensor_alignment bytes are padded both before and after the chunk
     // At most rank_alignment bytes are padded before a chunk if the previous chunk's size < world_chunk_size
     // At most world_chunk_alignment bytes are padded after a chunk if its size < world_chunk_size
     // For three tensors, these paddings exist at most 3 times
     size_t padded_size = 3 * (this->first_tensor_alignment + this->rank_alignment + this->world_chunk_alignment); // can be any value that >= 0
+    size_t alignment = max(PAGE_SIZE, this->rank_alignment);
+    if (this->buffer_size > SIZE_MAX - padded_size - alignment) {
+        throw std::invalid_argument("buffer_size is too large");
+    }
     this->buffer_size += padded_size;
 
-    // Allocate page-aligned device buffer: over-allocate by (PAGE_SIZE-1) and adjust pointer
-    size_t alloc_size = this->buffer_size + PAGE_SIZE - 1;
-    CUDA_CHECK(cudaMalloc(&this->device_buffer_raw, alloc_size));
+    size_t alloc_size = this->buffer_size + alignment - 1;
+    if (this->is_cpu()) {
+        this->device_buffer_raw = std::malloc(alloc_size);
+        if (!this->device_buffer_raw) throw std::bad_alloc();
+    } else {
+        CUDA_CHECK(cudaMalloc(&this->device_buffer_raw, alloc_size));
+    }
     uintptr_t raw_addr = reinterpret_cast<uintptr_t>(this->device_buffer_raw);
-    uintptr_t aligned_addr = ROUND_UP(raw_addr, (uintptr_t)PAGE_SIZE);
+    uintptr_t aligned_addr = ROUND_UP(raw_addr, (uintptr_t)alignment);
     this->device_buffer = reinterpret_cast<void*>(aligned_addr);
     debug_log("device_buffer_raw=%p, aligned device_buffer=%p, buffer_size=%zu",
               this->device_buffer_raw, this->device_buffer, this->buffer_size);
 
     if (this->io_backend->needs_host_buffer()) {
         size_t inflight_host_buffer_size = this->io_depth * this->rank_chunk_size;
-        size_t host_buffer_size = inflight_host_buffer_size;
-        this->host_buffer_entry = host_buffer_cache->get(host_buffer_size);
+        size_t host_buffer_size = ROUND_UP(inflight_host_buffer_size, alignment);
+        this->host_buffer_entry = host_buffer_cache->get(host_buffer_size, alignment);
         if (this->host_buffer_entry.ptr == NULL) {
             // aligned_alloc + cudaHostRegister is faster than cudaHostAlloc
-            this->host_buffer_entry.ptr = aligned_alloc(this->rank_alignment, host_buffer_size);
-            if (this->host_buffer_entry.ptr == NULL) {
+#ifdef _WIN32
+            auto release = [](void *ptr) { _aligned_free(ptr); };
+            void *ptr = _aligned_malloc(host_buffer_size, alignment);
+#else
+            auto release = [](void *ptr) { free(ptr); };
+            void *ptr = aligned_alloc(this->rank_alignment, host_buffer_size);
+#endif
+            if (ptr == NULL) {
                 throw std::runtime_error("Failed to allocate host buffer: " + std::string(strerror(errno)));
             }
 
             // NOTE: cudaHostRegisterReadOnly is not used since the host buffer is writable for the CPU
-            CUDA_CHECK(cudaHostRegister(this->host_buffer_entry.ptr, host_buffer_size, this->cuda_host_register_flags));
-
+            auto status = cudaHostRegister(ptr, host_buffer_size, this->cuda_host_register_flags);
+            if (status != cudaSuccess) {
+                release(ptr);
+                CUDA_CHECK(status);
+            }
+            this->host_buffer_entry.ptr = ptr;
             this->host_buffer_entry.size = host_buffer_size;
-            this->host_buffer_entry.deleter = [](void *ptr) {
+            this->host_buffer_entry.deleter = [release](void *ptr) {
                 CUDA_CHECK(cudaHostUnregister(ptr));
-                free(ptr);
+                release(ptr);
             };
         }
         this->host_buffer = (char*)this->host_buffer_entry.ptr;
@@ -121,7 +147,11 @@ void Loader::destroy_buffer() {
 
     // device_buffer is an aligned offset; release the original allocation.
     if (this->device_buffer_raw) {
-        CUDA_CHECK(cudaFree(this->device_buffer_raw));
+        if (this->is_cpu()) {
+            std::free(this->device_buffer_raw);
+        } else {
+            CUDA_CHECK(cudaFree(this->device_buffer_raw));
+        }
         this->device_buffer_raw = nullptr;
         this->device_buffer = nullptr;
     }
@@ -145,6 +175,7 @@ void Loader::init_threads() {
             [this]() { this->io_backend->abort(); },
             _env_debug() ? &this->io_stats : nullptr);
     }
+    if (this->is_cpu()) return;
     if(!this->cuda_executor) {
         this->cuda_executor = std::make_unique<CUDAExecutor>(
             this->device_idx, _env_debug() ? &this->cuda_stats : nullptr);
@@ -171,6 +202,10 @@ void Loader::destroy_threads() {
         this->io_thread->join();
     }
     this->io_backend->destroy_threads();
+    for (auto event : this->cuda_events) {
+        if (event) CUDA_CHECK(cudaEventDestroy(event));
+    }
+    this->cuda_events.clear();
     if (this->cuda_stream) {
         CUDA_CHECK(cudaStreamDestroy(this->cuda_stream));
     }
@@ -184,10 +219,10 @@ void Loader::destroy_threads() {
  */
 void Loader::compute_layout(const vector<pair<size_t, size_t>>& tensor_offsets,
                             const vector<bool>& tensor_keep) {// list[(file_index, tensor_offset)]
+    if (tensor_offsets.empty()) return;
     // NOTE: One chunk is a group of contiguous tensors, may have left and right non-tensor paddings.
     //       It may correspond to at most three types of storage: file, host buffer, device buffer.
-    //       The size and offset of the file storage and the host buffer of a chunk is aligned to rank_alignment (== PAGE_SIZE)
-    //       since libaio with O_DIRECT requres page-aligned I/O. (cuFile does not require this)
+    //       Direct reads use page or sector alignment; buffered IOCP can read exact byte ranges.
     //       The size of the device buffer of a chunk is aligned to world_chunk_alignment for ncclAllGather, and the offset is set to let tensors aligned (see below).
     // NOTE: We set the device buffer offset of the first chunk of a file properly
     //       to let the device buffer offset of the first tensor be aligned to first_tensor_alignment.
@@ -251,6 +286,14 @@ void Loader::compute_layout(const vector<pair<size_t, size_t>>& tensor_offsets,
             in_buffer_tensor_id++;
         }
     };
+    auto align_chunk = [&](size_t offset) {
+        // Unbuffered CPU reads land directly in the ring. Align the read, not the tensor
+        // inside it; Windows clones the byte view before reinterpreting its dtype.
+        if (this->is_cpu() && this->backend == Backend::IOCP)
+            return ROUND_UP(offset, this->rank_alignment);
+        return ROUND_UP(offset, this->first_tensor_alignment) +
+               this->first_tensor_alignment - current_chunk_size % this->first_tensor_alignment;
+    };
     auto reset_chunk_buffer_offset = [&](size_t new_left_most_tensor_id) {
         if(current_chunk_size >= this->rank_alignment) {
             print_and_throw(std::runtime_error("Internal error: Unchunked page detected when resetting chunk buffer offset."));
@@ -260,7 +303,7 @@ void Loader::compute_layout(const vector<pair<size_t, size_t>>& tensor_offsets,
             this->tensors[in_buffer_tensor_id].prefetch_chunk_id = latest_chunk_id;
             in_buffer_tensor_id++;
         }
-        chunk_device_buffer_offset = this->first_tensor_alignment - current_chunk_size % this->first_tensor_alignment; // make the first tensor address aligned to first_tensor_alignment
+        chunk_device_buffer_offset = align_chunk(0);
         left_most_tensor_id = new_left_most_tensor_id;
     };
     auto reset_chunk_file = [&](size_t file_index, size_t file_offset) {
@@ -270,7 +313,7 @@ void Loader::compute_layout(const vector<pair<size_t, size_t>>& tensor_offsets,
         chunk_file_index = file_index;
         chunk_file_offset = ROUND_DOWN(file_offset, this->rank_alignment);
         current_chunk_size = file_offset % this->rank_alignment;
-        chunk_device_buffer_offset = ROUND_UP(chunk_device_buffer_offset, this->first_tensor_alignment) + this->first_tensor_alignment - current_chunk_size % this->first_tensor_alignment; // make the first tensor address aligned to first_tensor_alignment
+        chunk_device_buffer_offset = align_chunk(chunk_device_buffer_offset);
     };
 
     reset_chunk_file(tensor_offsets[0].first, tensor_offsets[0].second);
@@ -371,7 +414,7 @@ void Loader::open(OpenArgs args) {
     if(this->rank_chunk_size == 0) {
         print_and_throw(std::invalid_argument("chunk_size must be greater than zero"));
     }
-    if(ROUND_UP(this->rank_chunk_size, PAGE_SIZE) > MAX_CHUNK_SIZE) {
+    if(this->rank_chunk_size > MAX_CHUNK_SIZE || ROUND_UP(this->rank_chunk_size, IO_ALIGNMENT) > MAX_CHUNK_SIZE) {
         print_and_throw(std::invalid_argument(
             "chunk_size must be no greater than " + std::to_string(MAX_CHUNK_SIZE) +
             " bytes after page alignment"));
@@ -390,12 +433,30 @@ void Loader::open(OpenArgs args) {
     }
 
     auto t0 = std::chrono::high_resolution_clock::now();
-    cudaSetDevice(this->device_idx);
+    if (!this->is_cpu()) CUDA_CHECK(cudaSetDevice(this->device_idx));
     auto t1 = std::chrono::high_resolution_clock::now();
 
     // this->init_comm();
     auto t2 = std::chrono::high_resolution_clock::now();
     this->io_backend->open_files(); // Context and files must be ready before buffers and threads.
+    if (is_iocp_backend(this->backend)) {
+        size_t file_count = 0, previous = 0;
+        for (auto [index, offset] : args.tensor_offsets) {
+            if (index == file_count) {
+                ++file_count;
+                previous = 0;
+            }
+            if (index >= this->file_info.size() || index + 1 != file_count ||
+                offset < previous || offset > static_cast<size_t>(this->file_info[index].size)) {
+                throw std::invalid_argument("Tensor range is outside the file or out of order");
+            }
+            previous = offset;
+        }
+        if (file_count != this->file_info.size()) {
+            throw std::invalid_argument("Missing tensor offsets for a file");
+        }
+        this->rank_chunk_size = min(this->rank_chunk_size, max(this->buffer_size, size_t{1}));
+    }
     auto t3 = std::chrono::high_resolution_clock::now();
     this->init_buffer();
     auto t4 = std::chrono::high_resolution_clock::now();
@@ -467,7 +528,7 @@ void Loader::post_read_chunk() {
     void *rank_dst = (char*)this->device_buffer + chunk.device_buffer_offset + rank_offset;
     void *all_dst = (char*)this->device_buffer + chunk.device_buffer_offset;
 
-    cudaEvent_t event = this->cuda_events[window_idx];// NOTE: cudaEvent_t is a pointer type
+    cudaEvent_t event = this->is_cpu() ? nullptr : this->cuda_events[window_idx];
 
     chunk_id_t wait_chunk_id = max(
         chunk_id - (chunk_id_t)MAX_IO_DEPTH,
@@ -492,6 +553,7 @@ void Loader::post_read_chunk() {
     ChunkIOParams params{chunk_id, chunk, f, window_idx, rank_dst, all_dst, event};
 
     IORequest io_request = this->io_backend->post_read_chunk(params);
+    if (this->is_cpu()) return;  // IOCP reads directly into the CPU tensor ring.
 
     bool loaded_to_device = io_request.loaded_to_device;
     auto launch = [this, loaded_to_device, rank_dst, window_offset, rank_size,
@@ -523,7 +585,10 @@ void Loader::poll_read_chunk() {
     while(next_chunck_id <= this->chunk_reading.load(std::memory_order_relaxed)) {
         ChunkIOState &state = this->chunks[next_chunck_id].io_state;
         std::any ignored;
-        if(!state.cuda_executor->try_reap(state.cuda_request_id, ignored)) {
+        bool ready = state.cuda_executor
+            ? state.cuda_executor->try_reap(state.cuda_request_id, ignored)
+            : this->io_thread->try_reap(state.io_request_id, ignored);
+        if (!ready) {
             break;
         }
         next_chunck_id++;
@@ -538,7 +603,11 @@ void Loader::wait_read_chunk(chunk_id_t chunk_id) {
     }
     while(next_chunck_id <= chunk_id) {
         ChunkIOState &state = this->chunks[next_chunck_id].io_state;
-        state.cuda_executor->reap(state.cuda_request_id);
+        if (state.cuda_executor) {
+            state.cuda_executor->reap(state.cuda_request_id);
+        } else {
+            this->io_thread->reap(state.io_request_id);
+        }
         next_chunck_id++;
     }
     this->chunk_read.store(next_chunck_id - 1, std::memory_order_relaxed);
@@ -601,6 +670,9 @@ void* Loader::get_tensor_ptr(GetTensorArgs args) {
     this->current_tensor_index = index;
 
     TensorMetadate& tensor = this->tensors[this->current_tensor_index];
+    if (args.size != tensor.size) {
+        throw std::invalid_argument("Tensor size does not match its file range");
+    }
     chunk_id_t last_chunk_id = tensor.last_chunk_id;
 
     this->wait_step(last_chunk_id);

@@ -1,13 +1,46 @@
 #pragma once
 
+#ifdef _WIN32
+#include <cstring>
+#include <windows.h>
+#include <tlhelp32.h>
+#else
 #include <dlfcn.h>
 #include <fstream>
+#endif
 #include <string>
 #include <stdexcept>
+#include <system_error>
 
 namespace instanttensor {
 namespace dl_binding_utils {
 
+#ifdef _WIN32
+// Reuse PyTorch's loaded runtime (e.g. cudart64_12.dll), never load a second copy.
+inline void* find_loaded_so(const char* prefix) {
+    std::wstring name(prefix, prefix + std::strlen(prefix));
+    if (name == L"cudart") name += L"64_";
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE)
+        throw std::system_error(GetLastError(), std::system_category(), "CreateToolhelp32Snapshot");
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    HMODULE module = nullptr;
+    for (BOOL ok = Module32FirstW(snapshot, &entry); ok; ok = Module32NextW(snapshot, &entry)) {
+        if (_wcsnicmp(entry.szModule, name.c_str(), name.size()) == 0) {
+            module = entry.hModule;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return module;
+}
+
+template <typename T>
+inline T resolve(void* handle, const std::string& name) {
+    return reinterpret_cast<T>(GetProcAddress(static_cast<HMODULE>(handle), name.c_str()));
+}
+#else
 /** Find an already-loaded .so in the current process whose path contains \p prefix.
  *  Scans /proc/self/maps and returns a dlopen handle with RTLD_NOLOAD (reuse only).
  *  Returns nullptr if none found.
@@ -35,6 +68,7 @@ inline T resolve(void* handle, const std::string& name) {
     dlerror();
     return reinterpret_cast<T>(dlsym(handle, name.c_str()));
 }
+#endif
 
 template <typename T>
 inline T resolve(void* handle, std::initializer_list<std::string> names) {
@@ -46,16 +80,24 @@ inline T resolve(void* handle, std::initializer_list<std::string> names) {
 
 template <typename T>
 inline T resolve_global(const std::string& name) {
+#ifdef _WIN32
+    return resolve<T>(GetModuleHandleW(nullptr), name);
+#else
     return resolve<T>(RTLD_DEFAULT, name);
+#endif
 }
 
 template <typename T>
 inline T resolve_required(void* handle, const std::string& name) {
     T sym = resolve<T>(handle, name);
     if (!sym) {
+#ifdef _WIN32
+        throw std::system_error(GetLastError(), std::system_category(), "failed to resolve " + name);
+#else
         const char* error = dlerror();
         throw std::runtime_error("failed to resolve " + name + ": " +
                                  (error ? error : "null symbol address"));
+#endif
     }
     return sym;
 }

@@ -118,6 +118,9 @@ class TensorFilterTest(unittest.TestCase):
 
     def test_public_api_validates_before_reading_metadata(self):
         with mock.patch.object(safe_open, "_read_metadata") as read:
+            for filters in ("weight", [1], lambda name: True):
+                with self.subTest(filters=filters), self.assertRaises(TypeError):
+                    safe_open([], "pt", 0, tensor_filter=filters)
             with self.assertRaisesRegex(ValueError, "tensor_name_match_mode"):
                 safe_open([], "pt", "cuda:0", tensor_name_match_mode="auto")
             with self.assertRaisesRegex(ValueError, "Invalid regex"):

@@ -14,7 +14,7 @@ namespace instanttensor {
 using namespace cuda_binding;
 using namespace nccl_binding;
 
-using chunk_id_t = ssize_t;
+using chunk_id_t = std::ptrdiff_t;
 
 using SingleThreadTaskExecutor = SingleWorkerFunctionExecutor<MAX_IO_DEPTH, MAX_IO_DEPTH>;
 using ThreadPoolTaskExecutor = MultiWorkerFunctionExecutor<MAX_IO_DEPTH, MAX_IO_DEPTH>;
@@ -48,6 +48,8 @@ enum Backend {
     CUFILE,
     MMAP,
     FGDS,
+    IOCP_BUFFERED,
+    IOCP,
 };
 
 struct BackendStatus {
@@ -56,8 +58,16 @@ struct BackendStatus {
     string warning;
 };
 
+inline bool is_iocp_backend(Backend backend) {
+    return backend == Backend::IOCP || backend == Backend::IOCP_BUFFERED;
+}
+
 inline bool is_valid_backend(Backend backend) {
+#ifdef _WIN32
+    return is_iocp_backend(backend);
+#else
     return backend >= Backend::AIO && backend <= Backend::FGDS;
+#endif
 }
 
 inline string backend_to_string(Backend backend) {
@@ -69,6 +79,8 @@ inline string backend_to_string(Backend backend) {
         case Backend::CUFILE: return "CUFILE";
         case Backend::MMAP: return "MMAP";
         case Backend::FGDS: return "FGDS";
+        case Backend::IOCP_BUFFERED: return "IOCP_BUFFERED";
+        case Backend::IOCP: return "IOCP";
     }
     return "UNKNOWN";
 }
@@ -106,7 +118,8 @@ struct CloseArgs {
 
 struct GetTensorArgs {
     size_t tensor_index;
-    GetTensorArgs(size_t tensor_index) : tensor_index(tensor_index) {}
+    size_t size;
+    GetTensorArgs(size_t tensor_index, size_t size) : tensor_index(tensor_index), size(size) {}
 };
 
 struct FreeTensorArgs {
@@ -172,7 +185,7 @@ struct HostBufferCacheEntry {
 struct FileInfo {
     string filename;
     int fd;
-    off_t size;
+    int64_t size;
 };
 
 // Transient submission parameters; persistent IO parameters live in chunk.io_state.

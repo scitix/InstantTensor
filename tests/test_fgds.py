@@ -17,6 +17,7 @@ The benchmark counterpart lives in ``tests/benchmark_backends.py``.
 """
 
 import os
+import sys
 
 import pytest
 
@@ -28,7 +29,7 @@ except ImportError:
     torch = None
     cuda_available = False
 
-pytestmark = pytest.mark.skipif(not cuda_available, reason="CUDA required")
+pytestmark = pytest.mark.skipif(sys.platform != "linux" or not cuda_available, reason="FGDS requires Linux and CUDA")
 
 if cuda_available:
     from safetensors.torch import save_file

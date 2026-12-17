@@ -22,8 +22,6 @@ include_dirs = [
     f"{root_path}/csrc/third_party/atomic_queue/include",
     f"{root_path}/csrc/third_party/dlpack/include",
     f"{root_path}/csrc/third_party/pybind11/include",
-    libaio_src,  # for <libaio.h>
-    f"{liburing_src}/include",  # for <liburing.h>
 ]
 
 class BuildExt(build_ext):
@@ -81,6 +79,22 @@ class BuildExt(build_ext):
 
 
 def get_ext_modules():
+    sources = [
+        "csrc/instant_tensor/python/bindings.cpp",
+        "csrc/instant_tensor/loader.cpp",
+        "csrc/instant_tensor/io/backend.cpp",
+    ]
+    if os.name == "nt":
+        return [
+            Extension(
+                name=f"{package_name}._C",
+                sources=sources + ["csrc/instant_tensor/io/windows.cpp"],
+                include_dirs=include_dirs,
+                define_macros=[("NOMINMAX", "1"), ("WIN32_LEAN_AND_MEAN", "1")],
+                extra_compile_args=["/std:c++17", "/EHsc", "/utf-8"],
+            )
+        ]
+
     debug = os.environ.get("DEBUG", "0") == "1"
     cxx_flags = ["-std=c++17", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]
     cxx_flags += ["-O0", "-g"] if debug else []
@@ -88,17 +102,14 @@ def get_ext_modules():
     return [
         Extension(
             name=f"{package_name}._C",
-            sources=[
-                "csrc/instant_tensor/python/bindings.cpp",
-                "csrc/instant_tensor/loader.cpp",
-                "csrc/instant_tensor/io/backend.cpp",
+            sources=sources + [
                 "csrc/instant_tensor/io/cufile.cpp",
                 "csrc/instant_tensor/io/fgds.cpp",
                 "csrc/instant_tensor/io/aio.cpp",
                 "csrc/instant_tensor/io/mmap.cpp",
                 "csrc/instant_tensor/io/uring.cpp",
             ],
-            include_dirs=include_dirs,
+            include_dirs=include_dirs + [libaio_src, f"{liburing_src}/include"],
             libraries=["dl"],
             extra_objects=[libaio_static, liburing_static],
             depends=[libaio_static_version_script],
@@ -112,5 +123,5 @@ def get_ext_modules():
 
 setup(
     ext_modules=get_ext_modules(),
-    cmdclass={"build_ext": BuildExt},
+    cmdclass={} if os.name == "nt" else {"build_ext": BuildExt},
 )

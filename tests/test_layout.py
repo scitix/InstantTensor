@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 
+@unittest.skipUnless(sys.platform == "linux", "requires the Linux ring buffer and I/O backends")
 class LayoutTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("g++"), "g++ required")
     def test_native_layout_invariants(self):

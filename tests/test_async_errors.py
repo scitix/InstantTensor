@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 
@@ -9,6 +10,7 @@ from instanttensor import Backend, safe_open
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+@unittest.skipUnless(sys.platform == "linux", "requires Linux AIO and io_uring")
 class AsyncErrorPropagationTest(unittest.TestCase):
     def make_file(self, path):
         metadata = {

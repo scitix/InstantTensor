@@ -1,21 +1,28 @@
 #include <instant_tensor/loader.hpp>
+#ifdef _WIN32
+#include <filesystem>
+#else
 #include <linux/magic.h>
 #include <sys/vfs.h>
+#endif
 #include <instant_tensor/python/dlpack_utils.hpp>
 
 namespace instanttensor {
 
 bool file_in_memory(const string& filename) {
+#ifndef _WIN32
     struct statfs buf;
     if (statfs(filename.c_str(), &buf)==0) {
         return buf.f_type == TMPFS_MAGIC || buf.f_type == RAMFS_MAGIC;
     }
+#endif
     return false;
 }
 
 
 struct RPCHandle {
     int latest_req_id;
+    int device_idx;
     SPSCQueue<RPCRequest>* input_queue;
     std::shared_ptr<SPSCQueue<RPCResponse>> output_queue;
 };
@@ -24,10 +31,9 @@ class LoaderManager {
 public:
     unordered_map<int, RPCHandle> loader_handle_to_queue;
     int loader_id_iter = 0;
-    int device_idx = 0;
 
     int call(int remote_handle, int opcode, std::any args) {
-        auto& handle = this->loader_handle_to_queue[remote_handle];
+        auto& handle = this->loader_handle_to_queue.at(remote_handle);
         ++handle.latest_req_id;
         int req_id = handle.latest_req_id;
         handle.input_queue->push(RPCRequest{req_id, opcode, std::move(args)});
@@ -36,7 +42,7 @@ public:
 
     std::any get_result(int remote_handle, int req_id) {
         // NOTE: assume the requests are returned in order, otherwise we need to use a map to store the requests and responses
-        auto& handle = this->loader_handle_to_queue[remote_handle];
+        auto& handle = this->loader_handle_to_queue.at(remote_handle);
         RPCResponse response;
         handle.output_queue->pop(response);
         while (response.id != req_id) {
@@ -59,21 +65,16 @@ public:
             const vector<pair<size_t, size_t>>& tensor_offsets,
             const vector<bool>& tensor_keep)
     {
-        this->device_idx = device_idx;
-
-        int loader_handle = loader_id_iter++;
-        // Keep the response queue alive until CLOSE's caller has consumed its reply.
-        SPSCQueue<RPCRequest> *input_queue = new SPSCQueue<RPCRequest>();
-        auto output_queue = std::make_shared<SPSCQueue<RPCResponse>>();
-        this->loader_handle_to_queue[loader_handle] = RPCHandle{0, input_queue, output_queue};
-        std::thread loader_thread(run_loader, std::unique_ptr<SPSCQueue<RPCRequest>>(input_queue), output_queue);
-        loader_thread.detach();
-
         ncclComm_t nccl_group_communicator = nullptr;
         int rank = 0;
         int world_size = 1;
 
-        if(!cuda_binding::init()) {
+        if (!is_valid_backend(backend)) throw std::invalid_argument("Unsupported backend");
+        if (is_iocp_backend(backend) && process_group != 0)
+            throw std::invalid_argument("The Windows backend does not support distributed loading");
+        if (device_idx < 0 && !(is_iocp_backend(backend) && device_idx == -1))
+            throw std::invalid_argument("Invalid device index");
+        if (device_idx >= 0 && !cuda_binding::init()) {
             print_and_throw(std::runtime_error(
                 "cuda_binding: CUDA not found in process. "
                 "Ensure torch (or another CUDA user) has been imported and CUDA is loaded."));
@@ -89,8 +90,21 @@ public:
             NCCL_CHECK(ncclCommCount(nccl_group_communicator, &world_size));
         }
 
-        int req_id = this->call(loader_handle, OPEN, std::make_any<OpenArgs>(filenames, device_idx, nccl_group_communicator, rank, world_size, buffer_size, chunk_size, concurrency, io_depth, backend, tensor_offsets, tensor_keep));
-        this->get_result(loader_handle, req_id);
+        auto args = std::make_any<OpenArgs>(filenames, device_idx, nccl_group_communicator, rank, world_size,
+            buffer_size, chunk_size, concurrency, io_depth, backend, tensor_offsets, tensor_keep);
+        int loader_handle = loader_id_iter++;
+        auto input_queue = std::make_unique<SPSCQueue<RPCRequest>>();
+        auto output_queue = std::make_shared<SPSCQueue<RPCResponse>>();
+        this->loader_handle_to_queue[loader_handle] = RPCHandle{0, device_idx, input_queue.get(), output_queue};
+        std::thread loader_thread(run_loader, std::move(input_queue), output_queue);
+        loader_thread.detach();
+        int req_id = this->call(loader_handle, OPEN, std::move(args));
+        try {
+            this->get_result(loader_handle, req_id);
+        } catch (...) {
+            if (is_iocp_backend(backend)) this->close(loader_handle);
+            throw;
+        }
         return loader_handle;
     }
 
@@ -102,12 +116,12 @@ public:
     }
 
     py::object get_dl_tensor(int loader_handle, int tensor_index, size_t size) {
-        int req_id = this->call(loader_handle, GET_TENSOR_PTR, std::make_any<GetTensorArgs>(tensor_index));
+        int req_id = this->call(loader_handle, GET_TENSOR_PTR, std::make_any<GetTensorArgs>(tensor_index, size));
         std::any data_ptr_any = this->get_result(loader_handle, req_id);
         void *data_ptr = std::any_cast<void*>(data_ptr_any);
         vector<int64_t> shape = {(int64_t)size};
         string dtype = "int8";
-        auto ret = pack_dlpack((uint64_t)data_ptr, shape, dtype, this->device_idx);
+        auto ret = pack_dlpack((uint64_t)data_ptr, shape, dtype, loader_handle_to_queue.at(loader_handle).device_idx);
 
         return ret;
     }
@@ -153,6 +167,7 @@ BackendStatus backend_status(int backend) {
     if(!is_valid_backend(backend_enum)) {
         return {false, "The requested backend is not recognized.", ""};
     }
+#ifndef _WIN32
     if(backend_enum == Backend::CUFILE) {
         bool available = cufile_available();
         return {
@@ -173,9 +188,8 @@ BackendStatus backend_status(int backend) {
     else if(backend_enum == Backend::URING || backend_enum == Backend::URING_BUFFERED) {
         return uring_status();
     }
-    else {
-        return {true, "", ""};
-    }
+#endif
+    return {true, "", ""};
 }
 
 bool backend_available(int backend) {
@@ -190,9 +204,27 @@ PYBIND11_MODULE(_C, m) {
     m.attr("MAX_IO_DEPTH") = pybind11::int_(instanttensor::MAX_IO_DEPTH);
     m.attr("MAX_CHUNK_SIZE") = pybind11::int_(instanttensor::MAX_CHUNK_SIZE);
 
+#ifdef _WIN32
+    pybind11::register_local_exception_translator([](std::exception_ptr error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::filesystem::filesystem_error &e) {
+            auto path = pybind11::str(e.path1().u8string());
+            PyErr_SetExcFromWindowsErrWithFilenameObject(PyExc_OSError, e.code().value(), path.ptr());
+        } catch (const std::system_error &e) {
+            if (e.code().category() != std::system_category()) throw;
+            PyErr_SetFromWindowsErr(e.code().value());
+        }
+    });
+#endif
+
     m.def("backend_values", []() {
               pybind11::dict values;
               for (auto backend : {
+#ifdef _WIN32
+                       instanttensor::Backend::IOCP,
+                       instanttensor::Backend::IOCP_BUFFERED,
+#else
                        instanttensor::Backend::AIO,
                        instanttensor::Backend::AIO_BUFFERED,
                        instanttensor::Backend::URING,
@@ -200,10 +232,14 @@ PYBIND11_MODULE(_C, m) {
                        instanttensor::Backend::CUFILE,
                        instanttensor::Backend::MMAP,
                        instanttensor::Backend::FGDS,
+#endif
                    }) {
                   values[pybind11::str(instanttensor::backend_to_string(backend))]
                       = static_cast<int>(backend);
               }
+#ifdef _WIN32
+              values["WIN32"] = static_cast<int>(instanttensor::Backend::IOCP_BUFFERED);
+#endif
               return values;
           },
           "Return backend names and their native integer values");
