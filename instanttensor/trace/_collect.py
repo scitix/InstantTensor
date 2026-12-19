@@ -4,7 +4,13 @@ from pathlib import Path
 
 
 # Wire values of ControlKind in loader.hpp.
-TRANSFER_MESSAGES = {3: 'TRANSFER_REQUEST', 4: 'TRANSFER_MSN_REQUEST', 5: 'TRANSFER_MSN_GRANT'}
+CLAIM_REQUEST, CLAIM_RESPONSE, TRANSFER_REQUEST, MSN_REQUEST, MSN_GRANT = 1, 2, 3, 4, 5
+MESSAGE_NAMES = {
+    CLAIM_REQUEST: 'TENSOR_CLAIM_REQUEST', CLAIM_RESPONSE: 'TENSOR_CLAIM_RESPONSE',
+    TRANSFER_REQUEST: 'TRANSFER_REQUEST', MSN_REQUEST: 'TRANSFER_MSN_REQUEST', MSN_GRANT: 'TRANSFER_MSN_GRANT',
+}
+MANAGER_SENDER = {CLAIM_RESPONSE: 'pool', MSN_GRANT: 'msn'}
+MANAGER_RECEIVER = {CLAIM_REQUEST: 'pool', MSN_REQUEST: 'msn'}
 
 
 def read_session(directory):
@@ -40,14 +46,34 @@ def collect(directory):
             rows[index] = dict(id=index, name=name, size=size, events=[], reads=[], gpu=[], messages=[])
         return rows[index]
 
-    def message(index, kind, source, receiver):
-        # Each rank forwards a particular tensor at most once. Both grants
-        # for a hop have the same source, but different control recipients.
+    # A rank has only one outstanding claim. Requests carry a placeholder ID,
+    # so match each observation stream to successful assignments in rank order.
+    # The last request (pool exhausted) has no corresponding tensor.
+    assignments = [[index for kind, index, *_ in r['coordinator'] if kind == 'assigned'] for r in ranks]
+    claim_order = {step: [iter(ids) for ids in assignments] for step in ('route', 'dispatch', 'tx', 'rx')}
+
+    def observe(rank, step, kind, index, source, receiver, timestamp, returned=None):
+        if kind == CLAIM_REQUEST:
+            index = next(claim_order[step][source], -1)
+        if kind not in MESSAGE_NAMES or index < 0:
+            return
+        # The transfer source identifies a hop, even for grants from the MSN
+        # manager. The two grants for a hop have different control recipients.
         key = index, kind, source, receiver
         if key not in messages:
-            messages[key] = dict(kind=TRANSFER_MESSAGES[kind], dst=receiver)
-            tensor(index)['messages'].append(messages[key])
-        return messages[key]
+            msg = dict(kind=MESSAGE_NAMES[kind], dst=receiver)
+            if kind not in (CLAIM_REQUEST, CLAIM_RESPONSE):
+                msg['transfer_src'] = source
+            messages[key] = msg
+            tensor(index)['messages'].append(msg)
+        msg = messages[key]
+        msg[step] = timestamp
+        if step in ('route', 'tx'):
+            msg['src'] = rank
+            msg['sender'] = MANAGER_SENDER.get(kind, rank)
+            msg['receiver'] = MANAGER_RECEIVER.get(kind, receiver)
+        if returned is not None:
+            msg['returned'] = returned
 
     configs = []
     for record, offset in zip(ranks, offsets):
@@ -61,18 +87,12 @@ def collect(directory):
         for kind, index, timestamp, _, x, y, peer in record['coordinator']:
             if kind == 'assigned':
                 tensor(index).update(owner=rank, assigned=ms(timestamp))
-            elif kind == 'route':
-                message(index, x, y, peer).update(src=rank, route=ms(timestamp))
-            elif kind == 'dispatch':
-                message(index, x, y, peer)['dispatch'] = ms(timestamp)
+            elif kind in ('route', 'dispatch'):
+                observe(rank, kind, x, index, y, peer, ms(timestamp))
         for packet, peer, start, end in record['sent']:
-            kind, index, source = packet[:3]
-            if kind in TRANSFER_MESSAGES:
-                message(index, kind, source, peer).update(tx=ms(start), returned=ms(end))
+            observe(rank, 'tx', *packet[:3], peer, ms(start), ms(end))
         for packet, received in record['received']:
-            kind, index, source = packet[:3]
-            if kind in TRANSFER_MESSAGES:
-                message(index, kind, source, rank)['rx'] = ms(received)
+            observe(rank, 'rx', *packet[:3], rank, ms(received))
 
         workers = {}
         for kind, index, start, end, x, y, _ in record['io']:
@@ -130,8 +150,8 @@ def collect(directory):
         for msg in row['messages']:
             if msg['src'] == msg['dst']:
                 msg.update(tx=msg['route'], rx=msg['dispatch'])
-            row['events'].append([msg['src'], 'tx', msg['tx'], msg['tx'], msg['kind']])
-            row['events'].append([msg['dst'], 'rx', msg['rx'], msg['rx'], msg['kind']])
+            row['events'].append([msg['sender'], 'tx', msg['tx'], msg['tx'], msg['kind']])
+            row['events'].append([msg['receiver'], 'rx', msg['rx'], msg['rx'], msg['kind']])
         row['messages'].sort(key=lambda m: m['tx'])
         row['events'].sort(key=lambda e: e[2])
         row['gpu'].sort(key=lambda op: op['submit'])

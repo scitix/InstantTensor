@@ -295,8 +295,15 @@ python -m instanttensor.trace ./traces/"$SESSION_ID" -o timeline.html
 Each open gets its own session ID. For distributed loads, collect all
 `rank_*.json` files in the same directory. Cross-host alignment relies on
 synchronized system clocks. The report shows rank-local IO, GPU copies, NCCL,
-control messages and user consumption. Select a channel for a compact view
-or click a tensor to inspect its individual chunks and transfers.
+control messages and user consumption. The task pool manager and MSN manager
+have separate lanes for tensor claims and sequence number allocation. Each
+control lane shows TX above RX.
+
+Filter by rank and operation independently. Select **All ranks** and an
+operation to compare ranks on a shared time axis. Hover over **Staging** or
+**Device slot** to see live tensor counts, payload bytes and allocated bytes
+including padding. Click a tensor to inspect chunks, transfers and the
+physical ranks behind each message.
 
 Tracing adds timing events and retains records until close. Leave it disabled
 for throughput benchmarks. Traces include tensor names, sizes and hostnames,

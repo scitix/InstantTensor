@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 
 import pytest
@@ -55,15 +56,57 @@ def test_join_gloo_and_local_control(tmp_path):
     for r in (a, b):
         (tmp_path / f"rank_{r['rank']}.json").write_text(json.dumps(r))
     remote, local = collect(tmp_path)['rows'][0]['messages']
+    # Both requests belong to the same hop even though their control senders differ.
+    assert remote['transfer_src'] == local['transfer_src'] == 0
+    assert (remote['sender'], remote['receiver']) == (0, 1)
     assert remote['src'] == 0 and remote['dst'] == 1
     assert remote['route'] < remote['tx'] < remote['rx'] < remote['dispatch']
+    assert (local['sender'], local['receiver']) == (1, 'msn')
     assert local['src'] == local['dst'] == 1
     assert local['route'] == local['tx'] < local['rx'] == local['dispatch']
+
+
+def test_control_roles_and_claim_order(tmp_path):
+    pool, worker, msn = records = [empty_record(i, 3) for i in range(3)]
+    for record in records:
+        record['tensors'] = [['a', 16], ['b', 16]]
+
+    # Older traces only recorded remote claims in the Gloo logs. Requests all
+    # have a placeholder ID of zero, including the final unsuccessful claim.
+    for i, index in enumerate((1, 0, -1)):
+        start = 200 + 100 * i
+        request = [1, 0, 1, 0, 0, 0, 0, 0, 0]
+        response = [2, index, 0, 1, 0, 0, 0, 0, 0]
+        worker['sent'].append([request, 0, start, start + 10])
+        pool['received'].append([request, start + 20])
+        pool['sent'].append([response, 1, start + 30, start + 40])
+        worker['received'].append([response, start + 50])
+        if index >= 0:
+            worker['coordinator'].append(['assigned', index, start + 60, 0, 0, 0, 0])
+
+    grant = [5, 1, 1, 2, 0, 0, 0, 0, 0]
+    msn['coordinator'] = [['route', 1, 500, 0, 5, 1, 1]]
+    msn['sent'] = [[grant, 1, 510, 520]]
+    worker['received'].append([grant, 530])
+    worker['coordinator'].append(['dispatch', 1, 540, 0, 5, 1, 1])
+    for record in records:
+        (tmp_path / f"rank_{record['rank']}.json").write_text(json.dumps(record))
+
+    second, first = collect(tmp_path)['rows']
+    request, response, grant = first['messages']
+    assert len(second['messages']) == 2
+    assert request['tx'] == 0.0001 and second['messages'][0]['tx'] == 0.0002
+    assert (request['sender'], request['receiver']) == (1, 'pool')
+    assert (response['sender'], response['receiver']) == ('pool', 1)
+    assert (grant['sender'], grant['receiver'], grant['src']) == ('msn', 1, 2)
+    assert [(e[0], e[1]) for e in first['events']] == [
+        (1, 'tx'), ('pool', 'rx'), ('pool', 'tx'), (1, 'rx'), ('msn', 'tx'), (1, 'rx')]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
     from safetensors.torch import save_file
+    from instanttensor._C import TENSOR_ALIGNMENT
 
     path = str(tmp_path / 'data.safetensors')
     root = tmp_path / 'traces'
@@ -88,13 +131,19 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
                     break
         directory = root / loader.trace.session
         report = collect(directory)
+        assert report['ranks'][0]['page_size'] == os.sysconf('SC_PAGE_SIZE')
+        assert report['ranks'][0]['tensor_alignment'] == TENSOR_ALIGNMENT
         row, = report['rows']
         assert row['name'] == name and row['size'] == values.nbytes
         assert len(row['reads']) == 5
         assert all(submit <= start <= finish <= done for _, _, submit, done, start, finish in row['reads'])
         assert row['gpu'][0]['kind'] == 'h2d'
         assert row['gpu'][0]['stop'] >= row['gpu'][0]['start']
-        assert {e[1] for e in row['events']} == {'stage', 'io', 'h2d', 'ready', 'device', 'user'}
+        assert {e[1] for e in row['events']} == {'stage', 'io', 'h2d', 'ready', 'device', 'user', 'tx', 'rx'}
+        request, response = row['messages']
+        assert (request['sender'], request['receiver']) == (0, 'pool')
+        assert (response['sender'], response['receiver']) == ('pool', 0)
+        assert request['tx'] <= request['rx'] <= response['tx'] <= response['rx'] <= row['assigned']
         usage, = [e for e in row['events'] if e[1] == 'user']
         assert usage[2] <= usage[3] and (usage[4] is None) == early
     assert len(list(root.glob('*/rank_0.json'))) == 2
