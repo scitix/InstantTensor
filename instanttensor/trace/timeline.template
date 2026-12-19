@@ -32,7 +32,21 @@ button,select { cursor:pointer }
 button:hover,#rank,#channel { color:#096e70; background:#edf8f7; border-color:#aed9d7 }
 button:disabled { opacity:.45; cursor:default }
 input { width:165px }
-#rank,#channel { font-weight:600; field-sizing:content }
+#rank,#channel { font-weight:600; max-width:205px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#rank::after,#channel::after { content:" ▾" }
+.picker { position:fixed; inset:auto; margin:0; width:min(292px,96vw); max-height:90vh; padding:0 8px 8px;
+    background:white; color:inherit; border:1px solid #cbd9e3; border-radius:9px; box-shadow:0 8px 26px #102c3e2b }
+.picker .actions { position:sticky; top:0; padding:8px 0; background:white; border-bottom:1px solid var(--line); gap:4px }
+.picker strong { margin:0 auto 0 6px; font-size:13px }
+.picker button { font-size:12px; min-height:26px; padding:3px 7px }
+.choice { display:flex; align-items:center; border-radius:5px; padding-right:4px; font-size:13px }
+.choice:hover,.choice:focus-within { background:#edf8f7 }
+.choice label { cursor:pointer; flex:1; padding:8px 6px; display:flex; align-items:center; gap:8px }
+.choice input { margin:0; width:15px; height:15px; min-height:0; accent-color:#007b74 }
+.choice button { color:#096e70; border-color:transparent; background:transparent }
+.choice button:hover { border-color:#aed9d7 }
+.choice.child { padding-left:16px }
+#overviewScroll { max-height:max(350px,52vh); overflow-y:auto; scrollbar-width:thin }
 #filters { position:sticky; top:0; background:white; z-index:1; border-radius:10px 10px 0 0; box-shadow:0 1px 0 var(--line) }
 #filters .row { gap:7px }
 #legend { font-size:12px; color:#40596b }
@@ -47,7 +61,9 @@ input { width:165px }
 #count { background:#ecf5f6; color:#086e71; border-radius:6px; padding:4px 8px; font-size:12px }
 svg { display:block; width:100%; min-width:0; overflow:hidden }
 svg text { font:11px system-ui; fill:#50697d }
-#overview,#axis { touch-action:none; cursor:crosshair }
+#overview { touch-action:pan-y; cursor:crosshair }
+#overviewTicks { height:28px }
+#axis { touch-action:none; cursor:crosshair }
 #scale,.item { display:grid; grid-template-columns:var(--column) minmax(0,1fr); align-items:center }
 #scale { position:relative; background:#f4f8fa; padding:0; border-top:1px solid var(--line) }
 #scale span { padding-left:14px }
@@ -117,7 +133,8 @@ footer { margin:18px 0 36px; overflow-wrap:anywhere }
 <main>
 <section class="panel">
 <div class="row between pad"><h2 id="summary"></h2><span id="stats" class="note"></span></div>
-<svg id="overview" aria-label="Whole session. Drag to zoom."></svg>
+<div id="overviewScroll"><svg id="overview" aria-label="Whole session. Drag to zoom."></svg></div>
+<svg id="overviewTicks" aria-label="Session time in milliseconds"></svg>
 <div class="row between pad note"><span id="hint"></span><span>Drag across the overview or time axis to zoom. Double-click to reset.</span></div>
 </section>
 <details class="panel pad note"><summary>Configuration and timing details</summary>
@@ -137,8 +154,10 @@ With copy=True the loader can release its buffer before user consumption. Shaded
 <div id="filters">
 <div class="row between pad"><div class="row">
 <h2>Tensors</h2><span id="count"></span>
-<select id="rank" aria-label="Rank or manager"><option value="">All ranks</option></select>
-<select id="channel" aria-label="Stage or operation"><option value="">All operations</option></select>
+<button id="rank" popovertarget="rankChoices" aria-label="Filter ranks and managers"></button>
+<div id="rankChoices" class="picker" popover aria-label="Ranks and managers"></div>
+<button id="channel" popovertarget="channelChoices" aria-label="Filter operations"></button>
+<div id="channelChoices" class="picker" popover aria-label="Operations"></div>
 <input id="search" type="search" placeholder="Name or ID" aria-label="Filter by name or ID">
 <select id="owner" aria-label="Filter by source"><option value="">All sources</option></select>
 <select id="sort" aria-label="Sort by"><option value="start">Start time</option><option value="id">Tensor ID</option><option value="duration">Longest first</option><option value="msn">Global MSN</option></select>
@@ -188,7 +207,7 @@ function metric(label, value) {
 }
 const kinds = {
     stage:['Staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
-    nccl:['NCCL','#7345b6'],send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
+    send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
     ready:['Ready','#455787'],user:['User consumption','#df6226'],device:['Device slot','#99aebe'],
     tx:['Control TX','#c18700'],rx:['Control RX','#d34376']
 };
@@ -207,7 +226,6 @@ const channelNames = new Map([['control','Control']]);
 for (const [kind,[label]] of Object.entries(kinds)) {
     if (channelKind(kind)!=='control') channelNames.set(kind,label);
 }
-const matchesChannel = (kind,key) => key==='nccl'?kind==='send'||kind==='recv':channelKind(kind)===key;
 const present = new Set();
 for (const row of data.rows) {
     const active = new Set(row.events.map(e=>e[0]));
@@ -215,19 +233,77 @@ for (const row of data.rows) {
     row.msn = row.gpu.find(op=>op.msn!=null)?.msn ?? Infinity;
     for (const [r,k] of row.events) {
         present.add(r+'-'+channelKind(k));
-        if (k==='send'||k==='recv') present.add(r+'-nccl');
     }
 }
-for (const r of ranks) {
-    $('rank').add(new Option('Rank '+r,r));
-    $('owner').add(new Option('Source R'+r,r));
+for (const r of ranks) $('owner').add(new Option('Source R'+r,r));
+
+// Filters hold independent sets. NCCL is a shortcut for its two directions,
+// so selecting a group and a direction can never duplicate an event.
+function picker(id,title,options) {
+    const button=$(id),panel=$(id+'Choices');
+    const keys=[...options.keys()],selected=new Set(keys),checks=[];
+    panel.innerHTML='<div class="actions row"><strong>'+title+'</strong><button>All</button><button>Clear</button><button>Done</button></div>';
+    const [all,clear,done]=panel.querySelectorAll('button');
+    const update=()=>{
+        for(const [input,values] of checks) {
+            input.checked=values.every(v=>selected.has(v));
+            input.indeterminate=!input.checked&&values.some(v=>selected.has(v));
+        }
+        const names=keys.filter(k=>selected.has(k)).map(k=>options.get(k));
+        const noun=title.toLowerCase();
+        const summary=names.length<=2?names.join(', '):names.length+' '+noun;
+        button.textContent=!names.length?'No '+noun:names.length===keys.length?'All '+noun:summary;
+        button.title=names.join(', ')||button.textContent;
+        button.setAttribute('aria-label',title+' · '+button.textContent);
+    };
+    const change=(values,checked,replace=false)=>{
+        if(replace)selected.clear();
+        for(const value of values) {
+            if(checked)selected.add(value);
+            else selected.delete(value);
+        }
+        update();
+        page=0;
+        $('overviewScroll').scrollTop=0;
+        plot();
+    };
+    all.onclick=()=>change(keys,true);
+    clear.onclick=()=>change(keys,false);
+    done.onclick=()=>panel.hidePopover();
+    function choice(label,values,child=false) {
+        const row=document.createElement('div');
+        row.className=child?'choice child':'choice';
+        row.innerHTML='<label><input type="checkbox">'+escapeHTML(label)+'</label><button>Only</button>';
+        const input=row.querySelector('input'),only=row.querySelector('button');
+        input.value=values.join(',');
+        input.onchange=()=>change(values,input.checked);
+        only.setAttribute('aria-label','Only '+label);
+        only.onclick=()=>change(values,true,true);
+        checks.push([input,values]);
+        panel.append(row);
+    }
+    const nccl=keys.filter(k=>k==='send'||k==='recv');
+    for(const [key,label] of options) {
+        if(nccl.length===2&&key==='send')choice('NCCL',nccl);
+        choice(label,[key],nccl.length===2&&nccl.includes(key));
+    }
+    panel.onbeforetoggle=e=>{
+        if(e.newState!=='open')return;
+        const box=button.getBoundingClientRect();
+        const below=innerHeight-box.bottom>=Math.min(450,box.top);
+        panel.style.left=Math.max(4,Math.min(box.left,innerWidth-300))+'px';
+        panel.style.top=below?box.bottom+4+'px':'auto';
+        panel.style.bottom=below?'auto':innerHeight-box.top+4+'px';
+        panel.style.maxHeight=(below?innerHeight-box.bottom:box.top)-10+'px';
+    };
+    update();
+    return selected;
 }
-for (const id of Object.keys(managers)) {
-    if (present.has(id+'-control')) $('rank').add(new Option(laneName(id),id));
-}
-for (const [kind,label] of channelNames) {
-    if (laneOrder.some(r=>present.has(r+'-'+kind))) $('channel').add(new Option(label,kind));
-}
+const roleOptions=new Map(ranks.map(r=>[r,'Rank '+r]));
+for(const id of Object.keys(managers))if(present.has(id+'-control'))roleOptions.set(id,laneName(id));
+const operationOptions=new Map([...channelNames].filter(([k])=>laneOrder.some(r=>present.has(r+'-'+k))));
+const selectedRanks=picker('rank','Ranks',roleOptions);
+const selectedOps=picker('channel','Operations',operationOptions);
 $('session').textContent = 'Session '+data.session;
 $('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+' · '+data.rows.length+' tensors';
 $('metrics').innerHTML = metric('Unique payload', bytes(data.rows.reduce((n,t)=>n+t.size,0)))+
@@ -316,24 +392,23 @@ function stepPlot(track,key,x,bottom,peak,color) {
     return '<path d="'+path+'" fill="'+color+'" fill-opacity=".08" stroke="'+color+'" stroke-width="1.5"/>';
 }
 let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,current=-1;
-let selectedRank,operation,filtered=[],visible=[],overviewTracks=[],overviewRowHeight;
-const isMemoryView=()=>operation==='stage'||operation==='device';
+let filtered=[],visible=[],overviewTracks=[];
+const isMemory=op=>op==='stage'||op==='device';
+const allOps=()=>selectedOps.size===operationOptions.size;
 const pageSize=100;
 function selectRows() {
-    selectedRank=laneOrder.find(r=>String(r)===$('rank').value);
-    operation=$('channel').value||(managers[selectedRank]?'control':'');
+    const unfiltered=allOps()&&selectedRanks.size===roleOptions.size;
     const query=$('search').value.toLowerCase().trim(),owner=$('owner').value;
     filtered=[];
     for(const row of data.rows) {
         if(owner!==''&&row.owner!==+owner) continue;
         if(query&&!row.name.toLowerCase().includes(query)&&String(row.id)!==query) continue;
-        const events=selectedRank==null&&!operation?row.events:row.events.filter(([r,k])=>
-            (selectedRank==null||r===selectedRank)&&(!operation||matchesChannel(k,operation)));
+        const events=unfiltered?row.events:row.events.filter(([r,k])=>selectedRanks.has(r)&&selectedOps.has(channelKind(k)));
         if(!events.length)continue;
-        const lanes=events===row.events?row.lanes:row.lanes.filter(r=>events.some(e=>e[0]===r));
+        const lanes=unfiltered?row.lanes:row.lanes.filter(r=>events.some(e=>e[0]===r));
         const start=events[0][2];
-        const stop=events===row.events?row.end:events.reduce((t,e)=>Math.max(t,e[3]),start);
-        const duration=operation&&selectedRank!=null?events.reduce((s,e)=>s+e[3]-e[2],0):stop-start;
+        const stop=unfiltered?row.end:events.reduce((t,e)=>Math.max(t,e[3]),start);
+        const duration=selectedOps.size===1&&selectedRanks.size===1?events.reduce((s,e)=>s+e[3]-e[2],0):stop-start;
         filtered.push({row,events,lanes,start,stop,duration});
     }
     const sort=$('sort').value;
@@ -341,92 +416,120 @@ function selectRows() {
                    sort==='msn'?a.row.msn-b.row.msn:a.row.id-b.row.id);
     visible=filtered.filter(t=>t.events.some(e=>e[3]>=lo&&e[2]<=hi));
 }
-function operationTracks() {
-    const lanes=selectedRank!=null?[selectedRank]:operation==='control'?
-        laneOrder.filter(r=>present.has(r+'-control')):ranks;
-    const byLane=new Map(lanes.map(r=>[r,[]]));
-    for(const {row,events} of filtered)for(const e of events)byLane.get(e[0]).push([row,e]);
-    return lanes.map(rank=>{
+function buildOverviewTracks() {
+    const tracks=[];
+    const physical=ranks.filter(r=>selectedRanks.has(r));
+    if(!selectedOps.size||!selectedRanks.size)return tracks;
+    if(allOps()&&physical.length) {
+        const series=new Map(physical.map(r=>[r,[[],[]]]));
+        for(const {row,events} of filtered)for(const [r,k,a,b] of events) {
+            if(k!=='device')continue;
+            const local=r===row.owner;
+            series.get(r)[local?0:1].push([local?row.stage:a,b]);
+        }
+        for(const [rank,pair] of series) {
+            const [local,remote]=pair.map(channelStats);
+            tracks.push({rank,local,remote});
+        }
+    }
+    // Keep each operation's ranks adjacent, including ranks with no events.
+    const byOp=new Map();
+    for(const op of operationOptions.keys()) {
+        if(!selectedOps.has(op))continue;
+        const lanes=new Map();
+        for(const rank of laneOrder) {
+            if(!selectedRanks.has(rank)||(managers[rank]&&op!=='control'))continue;
+            const items=[];
+            tracks.push({rank,op,items});
+            lanes.set(rank,items);
+        }
+        byOp.set(op,lanes);
+    }
+    for(const {row,events} of filtered)for(const e of events)
+        byOp.get(channelKind(e[1])).get(e[0]).push([row,e]);
+    for(const track of tracks) {
+        if(!track.op)continue;
+        const {rank,op,items}=track;
         const config=data.ranks[rank];
-        const alignment=operation==='stage'?config?.page_size:config?.tensor_alignment;
-        const items=byLane.get(rank);
+        const alignment=op==='stage'?config?.page_size:config?.tensor_alignment;
         const intervals=items.map(([row,[,,a,b]])=>{
-            if(!isMemoryView())return [a,b];
+            if(!isMemory(op))return [a,b];
             // BufferAllocator reserves at least one alignment unit.
-            const requested=operation==='stage'?row.padded:row.size;
+            const requested=op==='stage'?row.padded:row.size;
             const reserved=alignment?Math.max(1,Math.ceil(requested/alignment))*alignment:0;
             return [a,b,row.size,reserved];
         });
-        return {rank,items,hasAllocation:!!alignment,...channelStats(intervals)};
-    });
-}
-function residentTracks() {
-    const lanes=selectedRank==null?ranks:[selectedRank];
-    const series=new Map(lanes.map(r=>[r,[[],[]]]));
-    for(const {row,events} of filtered)for(const [r,k,a,b] of events) {
-        if(k!=='device')continue;
-        const local=r===row.owner;
-        series.get(r)[local?0:1].push([local?row.stage:a,b]);
+        Object.assign(track,channelStats(intervals),{hasAllocation:!!alignment});
     }
-    return lanes.map(rank=>{
-        const [local,remote]=series.get(rank).map(channelStats);
-        return {rank,local,remote};
-    });
+    return tracks;
 }
 function overviewLabel() {
-    const title=operation?channelNames.get(operation):'Resident tensors';
-    $('summary').textContent=selectedRank==null?title:laneName(selectedRank)+' · '+title;
-    if(!operation) {
-        $('hint').textContent='Peaks include tensors awaiting release. Local and remote peaks can occur at different times.';
-        $('stats').innerHTML='<i class="dot" style="background:#008778"></i>Local　<i class="dot" style="background:#7345b6"></i>Remote';
+    const first=overviewTracks[0];
+    if(!first) {
+        $('summary').textContent='No lanes selected';
+        $('stats').textContent='';
+        $('hint').textContent=selectedOps.size&&selectedRanks.size?'Managers only handle control messages.':'Choose at least one rank and one operation.';
         return;
     }
-    const memory=isMemoryView();
-    if(managers[selectedRank]&&operation!=='control') {
-        $('stats').textContent='No matching events';
-        $('hint').textContent='Managers only handle control messages. Select Control or choose a rank.';
-        return;
-    }
-    $('hint').textContent=memory?'Hover for live tensor counts and byte totals. '+(overviewTracks.every(t=>t.hasAllocation)?
+    const oneOp=overviewTracks.every(t=>t.op===first.op);
+    const title=oneOp?channelNames.get(first.op):allOps()?'All operations':'Selected operations';
+    $('summary').textContent=(selectedRanks.size===1?laneName(first.rank)+' · ':'')+title;
+    const memory=overviewTracks.filter(t=>isMemory(t.op));
+    $('hint').textContent=memory.length?'Hover for live tensor counts and byte totals. '+(memory.every(t=>t.hasAllocation)?
         'Allocated bytes include padding.':'Older traces without alignment data show payload bytes.'):
         'Each bar is an event. Click to inspect a tensor.';
-    const track=overviewTracks[0];
-    if(overviewTracks.length>1)$('stats').textContent=memory?'Shared scales across ranks':'Coverage per lane';
-    else if(!track.peak)$('stats').textContent=track.items.length+' markers';
-    else $('stats').textContent=fmt(track.covered)+' ms covered · '+fmt(100*track.covered/maxTime,1)+'% of session · peak '+track.peak;
+    if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length?'Shared scales per operation':'Coverage per lane');
+    else if(!first.peak)$('stats').textContent=first.items.length?first.items.length+' markers':'No events';
+    else $('stats').textContent=fmt(first.covered)+' ms covered · '+fmt(100*first.covered/maxTime,1)+'% of session · peak '+first.peak;
 }
 function renderOverview() {
-    const el=$('overview'),w=el.clientWidth-labelWidth, x=t=>labelWidth+t*w/maxTime;
-    overviewTracks=operation?operationTracks():residentTracks();
+    const el=$('overview');
+    overviewTracks=buildOverviewTracks();
     overviewLabel();
-    const memory=isMemoryView();
-    overviewRowHeight=memory?104:operation?48:43;
-    const height=overviewTracks.length*overviewRowHeight;
-    el.style.height=(height+28)+'px';
-    const countScale=Math.max(1,...overviewTracks.map(t=>operation?t.peak:Math.max(t.local.peak,t.remote.peak)));
-    const byteScale=memory?Math.max(1,...overviewTracks.map(t=>t.hasAllocation?t.peakAllocated:t.peakPayload)):0;
+    const showResidents=overviewTracks.length&&!overviewTracks[0].op;
+    let height=showResidents?28:0;
+    const scales=new Map();
+    for(const track of overviewTracks) {
+        const {op}=track;
+        track.top=height;
+        height+=isMemory(op)?104:op?48:43;
+        track.bottom=height;
+        if(!scales.has(op))scales.set(op,{count:1,bytes:1});
+        const scale=scales.get(op);
+        scale.count=Math.max(scale.count,op?track.peak:Math.max(track.local.peak,track.remote.peak));
+        if(isMemory(op))scale.bytes=Math.max(scale.bytes,track.hasAllocation?track.peakAllocated:track.peakPayload);
+    }
+    height=Math.max(height,43);
+    el.style.height=height+'px';
+    const w=el.clientWidth-labelWidth,x=t=>labelWidth+t*w/maxTime;
     let svg='';
-    for(const [i,track] of overviewTracks.entries()) {
-        const y=i*overviewRowHeight;
+    if(showResidents) {
+        svg+=svgText(12,18,'Resident tensors')+
+            rect(labelWidth+4,10,8,8,'#008778')+svgText(labelWidth+17,18,'Local')+
+            rect(labelWidth+66,10,8,8,'#7345b6')+svgText(labelWidth+79,18,'Remote');
+    }
+    for(const track of overviewTracks) {
+        const {op,top:y}=track,scale=scales.get(op);
         const label=laneName(track.rank,labelWidth<225);
-        if(i)svg+=svgLine(0,y,labelWidth+w,y,'#dde6ed');
-        if(!operation) {
+        if(y)svg+=svgLine(0,y,labelWidth+w,y,'#dde6ed');
+        if(!op) {
             const {local,remote}=track;
             svg+=svgText(12,y+16,label+'   Local '+local.peak)+svgText(12,y+32,'Remote '+remote.peak);
             svg+=svgLine(labelWidth,y+38,labelWidth+w,y+38,'#dde6ed');
-            svg+=stepPlot(local,'count',x,y+38,countScale,'#008778')+stepPlot(remote,'count',x,y+38,countScale,'#7345b6');
+            svg+=stepPlot(local,'count',x,y+38,scale.count,'#008778')+stepPlot(remote,'count',x,y+38,scale.count,'#7345b6');
             continue;
         }
+        const memory=isMemory(op);
         if(memory) {
             const peakBytes=track.hasAllocation?track.peakAllocated:track.peakPayload;
-            svg+=svgText(12,y+16,label+' · Tensors')+svgText(12,y+32,'Peak '+track.peak);
+            svg+=svgText(12,y+16,label+' · '+channelNames.get(op))+svgText(12,y+32,'Peak '+track.peak+' tensors');
             svg+=svgText(12,y+56,track.hasAllocation?'Allocated bytes':'Payload bytes')+svgText(12,y+72,'Peak '+bytes(peakBytes));
             svg+=svgLine(labelWidth,y+37,labelWidth+w,y+37,'#dde6ed')+svgLine(labelWidth,y+77,labelWidth+w,y+77,'#dde6ed');
-            svg+=stepPlot(track,'count',x,y+37,countScale,'#008778');
-            svg+=stepPlot(track,track.hasAllocation?'allocated':'payload',x,y+77,byteScale,'#2074cf');
+            svg+=stepPlot(track,'count',x,y+37,scale.count,'#008778');
+            svg+=stepPlot(track,track.hasAllocation?'allocated':'payload',x,y+77,scale.bytes,'#2074cf');
         }
-        const coverage=track.peak?fmt(100*track.covered/maxTime,1)+'% covered':track.items.length+' markers';
-        if(!memory)svg+=svgText(12,y+18,label);
+        const coverage=!track.items.length?'No events':track.peak?fmt(100*track.covered/maxTime,1)+'% covered':track.items.length+' markers';
+        if(!memory)svg+=svgText(12,y+18,managers[track.rank]?label:label+' · '+channelNames.get(op));
         svg+=svgText(12,y+(memory?96:34),coverage);
         for(const [row,e] of track.items) {
             const [,k,a,b]=e;
@@ -434,8 +537,9 @@ function renderOverview() {
             svg+=rect(x(a),y+(memory?83:9)+dy,x(b)-x(a),h,kinds[k][1],row.name+'\n'+eventTip(e),row.id);
         }
     }
-    if(memory)svg+='<line id="usageCursor" y1="0" y2="'+height+'" stroke="#173f60" visibility="hidden" pointer-events="none"/>';
-    svg+='<g transform="translate('+labelWidth+' 0)">'+ticks(w,0,maxTime,height+18,1).text+'</g>';
+    if(scales.has('stage')||scales.has('device'))
+        svg+='<line id="usageCursor" y1="0" y2="'+height+'" stroke="#173f60" visibility="hidden" pointer-events="none"/>';
+    $('overviewTicks').innerHTML='<g transform="translate('+labelWidth+' 0)">'+ticks(w,0,maxTime,18,1).text+'</g>';
     svg+='<g pointer-events="none">';
     if(lo>0||hi<maxTime) {
         if(lo>0) svg+=rect(labelWidth,0,x(lo)-labelWidth,height,'#bdcbd99c');
@@ -466,8 +570,9 @@ function messageLinks(messages,x,top,height) {
     return links;
 }
 function renderRows() {
-    const compact=operation&&selectedRank!=null;
-    const size=operation?16:25, pages=Math.max(1,Math.ceil(visible.length/pageSize));
+    const oneOp=selectedOps.size===1;
+    const compact=oneOp&&selectedRanks.size===1;
+    const size=oneOp?16:25, pages=Math.max(1,Math.ceil(visible.length/pageSize));
     page=Math.min(page,pages-1);
     $('page').max=pages;
     $('page').value=page+1;
@@ -484,18 +589,20 @@ function renderRows() {
         const h=lanes.length*size;
         let g=ticks(width,lo,hi,20,h).grid;
         const bands={stage:[0,2],device:[22,2],user:[16,5],ready:[16,5]};
-        const controlTop=r=>!operation&&managers[r]?8:2;
+        const controlTop=r=>!oneOp&&managers[r]?8:2;
         for(const e of events) {
             const [r,k,a,b]=e;
             if(a>hi||b<lo)continue;
-            const [top,height]=operation?[2,12]:channelKind(k)==='control'?[controlTop(r),8]:bands[k]||[10,6];
+            const [top,height]=oneOp?[2,12]:channelKind(k)==='control'?[controlTop(r),8]:bands[k]||[10,6];
             const [dy,bh]=eventBand(k,height);
             const y=lanes.indexOf(r)*size+top+dy;
             const begin=Math.max(0,x(a)),finish=Math.min(width,x(b));
             g+=rect(begin,y,finish-begin,bh,kinds[k][1],eventTip(e));
         }
-        if(selectedRank==null&&(!operation||operation==='control'))
-            g+=messageLinks(row.messages,x,r=>lanes.indexOf(r)*size+controlTop(r),operation?12:8);
+        if(selectedOps.has('control')&&lanes.length>1) {
+            const links=row.messages.filter(m=>selectedRanks.has(m.sender)&&selectedRanks.has(m.receiver));
+            g+=messageLinks(links,x,r=>lanes.indexOf(r)*size+controlTop(r),oneOp?12:8);
+        }
         const right=compact?(events.every(e=>e[2]===e[3])?events.length+'×':fmt(duration)):
             lanes.map(r=>'<span class="lane" title="'+laneName(r)+'">'+(r===row.owner?'● ':'')+
                 laneName(r,labelWidth<225)+'</span>').join('');
@@ -523,10 +630,10 @@ function plot() {
     $('out').disabled=hi-lo>=maxTime;
     $('in').disabled=hi-lo<=.001;
     $('fit').disabled=!filtered.length;
-    const keys=Object.keys(kinds).filter(k=>k!=='nccl'&&(!operation||matchesChannel(k,operation))&&
-        laneOrder.some(r=>(selectedRank==null||r===selectedRank)&&present.has(r+'-'+channelKind(k))));
+    const keys=Object.keys(kinds).filter(k=>selectedOps.has(channelKind(k))&&
+        laneOrder.some(r=>selectedRanks.has(r)&&present.has(r+'-'+channelKind(k))));
     $('legend').innerHTML=keys.map(k=>'<span><i class="dot" style="background:'+kinds[k][1]+'"></i>'+kinds[k][0]+'</span>').join(' ')+
-        (operation&&selectedRank!=null?' · compact view · full event durations in ms':' · ● source rank')+
+        (!keys.length?'':selectedOps.size===1&&selectedRanks.size===1?' · compact view · full event durations in ms':' · ● source rank')+
         (keys.includes('tx')?' · TX above RX':'');
     layout();
 }
@@ -719,8 +826,9 @@ $('splitter').onkeydown=e=>{
 for(const id of ['overview','axis']) {
     const el=$(id);
     let start=null,target=null;
-    const pos=e=>Math.max(0,Math.min(width,e.clientX-$('axis').getBoundingClientRect().left));
-    const time=x=>id==='axis'?lo+x/width*(hi-lo):x/width*maxTime;
+    const span=()=>id==='axis'?width:el.clientWidth-labelWidth;
+    const pos=e=>Math.max(0,Math.min(span(),e.clientX-$('axis').getBoundingClientRect().left));
+    const time=x=>id==='axis'?lo+x/width*(hi-lo):x/span()*maxTime;
     el.onpointerdown=e=>{
         start=pos(e);
         target=e.target.dataset.id;
@@ -730,18 +838,22 @@ for(const id of ['overview','axis']) {
         const x=pos(e),t=time(x);
         if(start!=null) {
             const a=time(Math.min(start,x)),b=time(Math.max(start,x));
-            $('brush').setAttribute('x',labelWidth+width*a/maxTime);
-            $('brush').setAttribute('width',width*(b-a)/maxTime);
+            const scale=($('overview').clientWidth-labelWidth)/maxTime;
+            $('brush').setAttribute('x',labelWidth+scale*a);
+            $('brush').setAttribute('width',scale*(b-a));
             $('brush').setAttribute('visibility','visible');
             hint(e,fmt(a)+' → '+fmt(b)+' ms');
-        } else if(id==='overview'&&(isMemoryView()||!operation)) {
-            const track=overviewTracks[Math.floor((e.clientY-el.getBoundingClientRect().top)/overviewRowHeight)];
+        } else if(id==='overview') {
+            const y=e.clientY-el.getBoundingClientRect().top;
+            const track=overviewTracks.find(track=>y>=track.top&&y<track.bottom);
             if(!track)return hide();
             const stamp=fmt(t,5)+' ms · '+laneName(track.rank);
-            if(!operation) {
+            if(!isMemory(track.op))$('usageCursor')?.setAttribute('visibility','hidden');
+            if(!track.op) {
                 hint(e,stamp+' · Local '+usageAt(track.local,t).count+' · Remote '+usageAt(track.remote,t).count);
                 return;
             }
+            if(!isMemory(track.op))return hint(e,e.target.dataset.tip||stamp+' · '+channelNames.get(track.op));
             const {count,payload,allocated}=usageAt(track,t);
             const cursor=$('usageCursor');
             cursor.setAttribute('x1',labelWidth+x);
@@ -749,7 +861,7 @@ for(const id of ['overview','axis']) {
             cursor.setAttribute('visibility','visible');
             const total=n=>n.toLocaleString('en-US')+' B'+(n>=1024?' ('+bytes(n)+')':'');
             const name=e.target.dataset.id!=null?'\n'+e.target.dataset.tip:'';
-            hint(e,stamp+' · '+count+(count===1?' tensor':' tensors')+
+            hint(e,stamp+' · '+channelNames.get(track.op)+' · '+count+(count===1?' tensor':' tensors')+
                 '\nPayload · '+total(payload)+(track.hasAllocation?'\nAllocated · '+total(allocated):'')+name);
         } else hint(e,e.target.dataset.tip||fmt(t,4)+' ms');
     };
@@ -795,7 +907,7 @@ $('page').onkeydown=e=>{
     if(e.key==='Enter')e.target.blur();
     if(e.key==='Escape'){e.target.value=page+1;e.target.blur()}
 };
-for(const id of ['rank','channel','owner','sort','search'])$(id).oninput=()=>{page=0;plot()};
+for(const id of ['owner','sort','search'])$(id).oninput=()=>{page=0;plot()};
 document.addEventListener('scroll',hide,true);
 let resize;
 window.addEventListener('resize',()=>{

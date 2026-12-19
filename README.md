@@ -299,8 +299,9 @@ control messages and user consumption. The task pool manager and MSN manager
 have separate lanes for tensor claims and sequence number allocation. Each
 control lane shows TX above RX.
 
-Filter by rank and operation independently. Select **All ranks** and an
-operation to compare ranks on a shared time axis. Hover over **Staging** or
+Select any combination of ranks and operations to compare them on a shared
+time axis. Use **Only** to isolate one item, then check others to add them.
+The **NCCL** checkbox toggles both send and receive. Hover over **Staging** or
 **Device slot** to see live tensor counts, payload bytes and allocated bytes
 including padding. Click a tensor to inspect chunks, transfers and the
 physical ranks behind each message.
