@@ -35,7 +35,14 @@ input { width:165px }
 #channel { font-weight:600 }
 #filters { position:sticky; top:0; background:white; z-index:1; border-radius:10px 10px 0 0; box-shadow:0 1px 0 var(--line) }
 #filters .row { gap:7px }
-#legend { padding:0 16px 9px; font-size:12px; color:#40596b }
+#legend { font-size:12px; color:#40596b }
+#legendRow { padding:0 16px 9px }
+#page { width:5.5em; text-align:center }
+#pagination { font-size:12px; color:#40596b }
+#pagination button,#page { min-height:27px; padding:3px 6px }
+#window { font-size:12px; color:#086e71; background:#e7f5f4; border-radius:5px; padding:5px 8px }
+#selection,#brush { fill:#00857c0d; stroke:#006e69; stroke-width:2 }
+#brush { fill:#099b9133 }
 .dot { display:inline-block; width:9px; height:9px; margin-right:4px; border-radius:2px }
 #count { background:#ecf5f6; color:#086e71; border-radius:6px; padding:4px 8px; font-size:12px }
 svg { display:block; width:100%; min-width:0; overflow:hidden }
@@ -101,7 +108,7 @@ IO spans run from first chunk submission to final completion observation, includ
 <p>GPU intervals use timing events on the operation stream. Their position on the host clock is estimated from submission and completion bounds.
 NCCL intervals include waits for peers. Control timestamps mark the Gloo send call and receive wait return, or local routing and dispatch.
 MSN denotes message sequence number.</p>
-<p>User intervals cover the iterator yield until iteration resumes or the loader closes, including stream synchronization for borrowed views.
+<p>User consumption runs from the iterator yield until iteration resumes or the loader closes, including stream synchronization for borrowed views.
 With copy=True the loader can release its buffer before user consumption. Shaded intervals can overlap. Narrow events have a minimum display width.</p>
 </details>
 <section class="panel">
@@ -111,12 +118,19 @@ With copy=True the loader can release its buffer before user consumption. Shaded
 <select id="channel" aria-label="Rank and channel"><option value="">All channels</option></select>
 <input id="search" type="search" placeholder="Name or ID" aria-label="Filter by name or ID">
 <select id="owner" aria-label="Filter by source"><option value="">All sources</option></select>
-<select id="sort" aria-label="Sort by"><option value="id">Tensor ID</option><option value="start">Start time</option><option value="duration">Longest first</option><option value="msn">Global MSN</option></select>
-</div><div class="row"><button id="left" title="Pan left">←</button><button id="out" title="Zoom out">−</button><button id="in" title="Zoom in">+</button><button id="right" title="Pan right">→</button><button id="fit">Fit</button><button id="reset">Reset</button></div></div>
+<select id="sort" aria-label="Sort by"><option value="start">Start time</option><option value="id">Tensor ID</option><option value="duration">Longest first</option><option value="msn">Global MSN</option></select>
+</div><div class="row"><output id="window" aria-label="Visible time range"></output>
+<button id="left" title="Pan left">←</button><button id="out" title="Zoom out">−</button><button id="in" title="Zoom in from the start of the visible range">+</button><button id="right" title="Pan right">→</button><button id="fit">Fit</button><button id="reset">Reset</button></div></div>
+<div id="legendRow" class="row between">
 <div id="legend" class="row"></div>
+<div id="pagination" class="row">
+<button id="prevPage">Previous</button>
+<label>Page <input id="page" type="number" min="1" step="1" inputmode="numeric" title="Enter a page number and press Enter"></label>
+<span id="pages"></span><button id="nextPage">Next</button>
+</div></div>
 <div id="scale"><span class="note" id="axisTitle"></span><svg id="axis" aria-label="Time axis in milliseconds"></svg></div>
 </div>
-<div id="rows"></div><div class="pad row between"><small>Click a tensor to inspect its events.</small><div class="row"><button id="prevPage">Previous</button><span id="page"></span><button id="nextPage">Next</button></div></div>
+<div id="rows"></div><div class="pad"><small>Click a tensor to inspect its events.</small></div>
 </section>
 <footer id="session" class="note"></footer>
 </main>
@@ -149,7 +163,7 @@ function metric(label, value) {
 const kinds = {
     stage:['Staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
     nccl:['NCCL','#7345b6'],send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
-    ready:['Ready','#455787'],user:['User','#df6226'],device:['Device slot','#99aebe'],
+    ready:['Ready','#455787'],user:['User consumption','#df6226'],device:['Device slot','#99aebe'],
     tx:['Control TX','#c18700'],rx:['Control RX','#d34376']
 };
 const present = new Set();
@@ -204,7 +218,13 @@ function eventName([r,k,a,b,info]) {
 }
 function eventTip(e) {
     const [,k,a,b]=e;
-    return eventName(e)+'\n'+fmt(a,5)+(a===b?' ms':' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+    const interval=fmt(a,5)+(a===b?' ms':' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+    if(k==='user') {
+        const resumed=e[4];
+        return eventName(e)+'\n'+interval+'\nYielded to caller · '+
+            (resumed==null?'closed before iterator resumed':'iterator resumed at '+fmt(resumed,5)+' ms');
+    }
+    return eventName(e)+'\n'+interval;
 }
 function channelStats(events) {
     const changes=[];
@@ -289,14 +309,23 @@ function renderOverview() {
     }
     svg+='<g transform="translate('+labelWidth+' 0)">'+ticks(w,0,maxTime,height+18,1).text+'</g>';
     svg+='<g pointer-events="none">';
-    if(lo>0) svg+=rect(labelWidth,0,x(lo)-labelWidth,height,'#e1e9eebb');
-    if(hi<maxTime) svg+=rect(x(hi),0,x(maxTime)-x(hi),height,'#e1e9eebb');
-    el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="0" height="'+height+'" fill="#37bbb433" stroke="#007873"/></g>';
+    if(lo>0||hi<maxTime) {
+        if(lo>0) svg+=rect(labelWidth,0,x(lo)-labelWidth,height,'#bdcbd99c');
+        if(hi<maxTime) svg+=rect(x(hi),0,x(maxTime)-x(hi),height,'#bdcbd99c');
+        svg+='<rect id="selection" x="'+x(lo)+'" y="1" width="'+(x(hi)-x(lo))+'" height="'+(height-2)+'"/>';
+        for(const edge of [x(lo),x(hi)]) {
+            svg+=rect(edge-2,height/2-8,4,16,'#006e69');
+        }
+    }
+    el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="1" height="'+(height-2)+'"/></g>';
 }
 function renderRows() {
     const size=single?16:25, pages=Math.max(1,Math.ceil(visible.length/pageSize));
     page=Math.min(page,pages-1);
-    $('page').textContent=(page+1)+' / '+pages;
+    $('page').max=pages;
+    $('page').value=page+1;
+    $('page').disabled=pages===1;
+    $('pages').textContent='of '+pages;
     $('prevPage').disabled=!page;
     $('nextPage').disabled=page+1>=pages;
     $('axisTitle').textContent=single?'Tensor · ms':'Tensor · rank';
@@ -328,6 +357,7 @@ function plot() {
     labelWidth=$('axis').getBoundingClientRect().left-$('overview').getBoundingClientRect().left;
     selectRows();
     $('count').textContent=visible.length+' / '+data.rows.length;
+    $('window').textContent=fmt(lo)+' – '+fmt(hi)+' ms · Δ '+fmt(hi-lo)+' ms';
     $('left').disabled=lo===0;
     $('right').disabled=hi>=maxTime;
     $('out').disabled=hi-lo>=maxTime;
@@ -353,9 +383,9 @@ function diagram(lanes) {
     lanes.forEach(([name,events],i)=>{
         const y=25+i*22;
         svg+=svgText(10,y+15,name);
-        for(const [k,a,b] of events) {
+        for(const [k,a,b,tip] of events) {
             svg+=rect(scale(Math.min(a,b)),y+4,Math.abs(scale(b)-scale(a)),13,kinds[k][1],
-                name+'\n'+fmt(a,5)+' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+                tip ?? name+'\n'+fmt(a,5)+' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
         }
     });
     return '<div class="scroll"><svg style="width:'+width+'px;height:'+(lanes.length*22+32)+'px">'+svg+'</svg></div>';
@@ -372,7 +402,7 @@ function inspect(index) {
     $('modal').scrollTop=0;
     const lanes=[];
     for(const r of row.ranks) for(const k of Object.keys(kinds)) {
-        const parts=row.events.filter(e=>e[0]===r&&e[1]===k).map(([,kind,a,b])=>[kind,a,b]);
+        const parts=row.events.filter(e=>e[0]===r&&e[1]===k).map(e=>[k,e[2],e[3],eventTip(e)]);
         if(parts.length)lanes.push(['R'+r+' · '+kinds[k][0],parts]);
     }
     let html='<p class="note">All timestamps in ms · assignment observed at '+fmt(row.assigned,5)+
@@ -384,10 +414,10 @@ function inspect(index) {
     section('Control messages',['Message','Path','Routed','Sent','Send returned','Received','Dispatched','Elapsed (μs)'],
         row.messages.map(m=>[m.kind,'R'+m.src+' → R'+m.dst+(m.src===m.dst?' local':' Gloo'),
             ...[m.route,m.tx,m.returned,m.rx,m.dispatch].map(v=>fmt(v,5)),fmt((m.rx-m.tx)*1000,2)]));
-    section('GPU operations',['Stream','Size','Offset / peer','Local MSN','Global MSN','Queued','Submit','Return','GPU start','GPU stop','Observed','GPU (μs)'],
+    section('GPU operations',['Stream','Size','Offset / peer','Local MSN','Global MSN','Queued','CPU submit','CPU return','GPU start','GPU stop','CPU observed completion','GPU (μs)'],
         row.gpu.map(o=>['R'+o.rank+' · '+kinds[o.kind][0],bytes(o.size),o.peer==null?o.offset:'R'+o.peer,
             o.local??'—',o.msn??'—',...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
-    section('Memory and consumption',['Rank','Device allocated','Ready','User start','Iterator resumed','User end','Device released'],
+    section('Memory and consumption',['Rank','Device allocated','Ready','Yielded to caller','Iterator resumed','Consumption end','Device released'],
         row.ranks.filter(r=>row.events.some(e=>e[0]===r&&e[1]==='device')).map(r=>{
             const event=k=>row.events.find(e=>e[0]===r&&e[1]===k)||[];
             const dev=event('device'),user=event('user');
@@ -494,8 +524,8 @@ for(const id of ['overview','axis']) {
 }
 $('left').onclick=()=>range(lo-(hi-lo)/2,hi-(hi-lo)/2);
 $('right').onclick=()=>range(lo+(hi-lo)/2,hi+(hi-lo)/2);
-$('in').onclick=()=>range(lo+(hi-lo)/4,hi-(hi-lo)/4);
-$('out').onclick=()=>range(lo-(hi-lo)/2,hi+(hi-lo)/2);
+$('in').onclick=()=>range(lo,lo+(hi-lo)/2);
+$('out').onclick=()=>range(lo,hi+(hi-lo));
 $('reset').onclick=()=>range(0,maxTime);
 $('fit').onclick=()=>{
     let a=Infinity,b=-Infinity;
@@ -503,11 +533,26 @@ $('fit').onclick=()=>{
     const margin=Math.max(.002,(b-a)*.02);
     range(a-margin,b+margin);
 };
-$('prevPage').onclick=()=>{page--;renderRows()};
-$('nextPage').onclick=()=>{page++;renderRows()};
+function goToPage(number) {
+    page=Math.max(0,Math.min(number-1,Number($('page').max)-1));
+    hide();
+    renderRows();
+    if($('filters').parentElement.getBoundingClientRect().top<0)
+        $('filters').parentElement.scrollIntoView({block:'start'});
+}
+$('prevPage').onclick=()=>goToPage(page);
+$('nextPage').onclick=()=>goToPage(page+2);
+$('page').onchange=()=>{
+    const requested=$('page').valueAsNumber;
+    if(Number.isInteger(requested))goToPage(requested);
+    else $('page').value=page+1;
+};
+$('page').onkeydown=e=>{
+    if(e.key==='Enter')e.target.blur();
+    if(e.key==='Escape'){e.target.value=page+1;e.target.blur()}
+};
 for(const id of ['owner','sort','search'])$(id).oninput=()=>{page=0;plot()};
 $('channel').onchange=()=>{
-    $('sort').value=$('channel').value?'start':'id';
     $('owner').value='';
     range(0,maxTime);
 };
