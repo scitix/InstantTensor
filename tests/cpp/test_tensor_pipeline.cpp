@@ -45,6 +45,26 @@ std::unique_ptr<IOBackend> make_io_backend(Backend, IOContext &context) {
     return std::make_unique<TestBackend>(context);
 }
 void cleanup_io_backends() {}
+
+// Drive the coordinator queues without opening TCP connections.
+class MockControlTransport {
+    Loader &loader;
+public:
+    explicit MockControlTransport(Loader &loader) : loader(loader) {}
+
+    RoutedControlMessage pop_outgoing() {
+        RoutedControlMessage message;
+        while (!this->loader.control_send_queue.pop(message)) {
+            this->loader.check_error();
+            std::this_thread::yield();
+        }
+        return message;
+    }
+
+    void push_incoming(ControlMessage message) {
+        this->loader.control_recv_queue.push(message);
+    }
+};
 }
 #include "../../csrc/instant_tensor/loader.cpp"
 
@@ -86,27 +106,28 @@ static void test_pipelined_receives() {
     // Rank 1 claims from rank 0 but requests transfer MSNs from rank 2.
     Loader receiver({"unused"}, 0,1,3,1,4096,4096,16,4096,2,Backend::MMAP,
                     std::vector<TensorInfo>(tensor_count, {0,0,16,{0,1}}));
-    auto claim = receiver.take_control().value();
+    MockControlTransport transport(receiver);
+    auto claim = transport.pop_outgoing();
     assert(claim.peer_rank == 0 && claim.message.kind == TENSOR_CLAIM_REQUEST);
     assert(claim.message.source_rank == 1 && claim.message.destination_rank == 0);
-    receiver.receive_control({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+    transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
     for (int64_t id = 0; id < tensor_count; ++id)
-        receiver.receive_control({TRANSFER_REQUEST, id, 0, 1});
+        transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
     for (int64_t id = 0; id < tensor_count; ++id) {
-        auto request = receiver.take_control().value();
+        auto request = transport.pop_outgoing();
         assert(request.peer_rank == 2 && request.message.kind == TRANSFER_MSN_REQUEST);
         assert(request.message.tensor_id == id);
     }
     // A missing MSN must hold back every later grant.
     for (int64_t id = tensor_count - 1; id >= 0; --id)
-        receiver.receive_control({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+        transport.push_incoming({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
     for (size_t id = 0; id < tensor_count; ++id) {
         auto tensor = receiver.next();
         assert(tensor.tensor_id == id && *static_cast<unsigned char*>(tensor.data) == id + 1);
         receiver.release(id);
     }
-    assert(receiver.take_control()->message.kind == RANK_DONE);
-    receiver.receive_control({FINISHED});
+    assert(transport.pop_outgoing().message.kind == RANK_DONE);
+    transport.push_incoming({FINISHED});
     receiver.close();
 }
 
@@ -190,26 +211,27 @@ static void test_one_sided_forwarding() {
 
     Loader middle({"unused"}, 0, 1, 3, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
                   std::vector<TensorInfo>(count, {0,0,16,{0,1,2}}), false, TransferBackend::NCCL_ONE_SIDED);
+    MockControlTransport transport(middle);
     // The coordinator can queue its first claim before the window is registered.
-    assert(middle.take_control()->message.kind == TENSOR_CLAIM_REQUEST);
+    assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
     middle.register_transfer_window();
-    middle.receive_control({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+    transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
     for (int64_t id = 0; id < count; ++id)
-        middle.receive_control({TRANSFER_REQUEST, id, 0, 1});
+        transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
     for (int64_t id = 0; id < count; ++id) {
-        auto ready = middle.take_control().value();
+        auto ready = transport.pop_outgoing();
         assert(ready.peer_rank == 0 && ready.message.kind == TRANSFER_READY);
         assert(ready.message.tensor_id == id && ready.message.peer_sequence == 0);
         memset(static_cast<char*>(pool) + ready.message.destination_offset, id + 1, 16);
     }
     assert(waits == 0);
     for (int64_t id = count - 1; id >= 0; --id)
-        middle.receive_control({TRANSFER_WRITTEN, id, 0, 1, 0, 0, 0, 0, 0, id});
+        transport.push_incoming({TRANSFER_WRITTEN, id, 0, 1, 0, 0, 0, 0, 0, id});
     for (int64_t id = 0; id < count; ++id) {
         auto tensor = middle.next();
         assert(waits_complete > id && tensor.tensor_id == static_cast<size_t>(id));
         middle.release(id);
-        auto request = middle.take_control().value();
+        auto request = transport.pop_outgoing();
         assert(request.peer_rank == 2 && request.message.kind == TRANSFER_REQUEST && request.message.tensor_id == id);
     }
     assert(puts == 0);
@@ -217,16 +239,16 @@ static void test_one_sided_forwarding() {
     for (int64_t id = count - 1; id >= 0; --id) {
         ControlMessage ready{TRANSFER_READY, id, 1, 2};
         ready.destination_offset = 256 + 16 * id;
-        middle.receive_control(ready);
+        transport.push_incoming(ready);
     }
     for (int64_t sequence = 0; sequence < count; ++sequence) {
-        auto written = middle.take_control().value();
+        auto written = transport.pop_outgoing();
         assert(written.peer_rank == 2 && written.message.kind == TRANSFER_WRITTEN);
         assert(written.message.tensor_id == count - 1 - sequence);
         assert(written.message.peer_sequence == sequence && puts_complete > sequence);
     }
-    assert(middle.take_control()->message.kind == RANK_DONE);
-    middle.receive_control({FINISHED});
+    assert(transport.pop_outgoing().message.kind == RANK_DONE);
+    transport.push_incoming({FINISHED});
     middle.close();
 }
 

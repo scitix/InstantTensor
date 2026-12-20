@@ -38,9 +38,6 @@ public:
     void close();
     vector<int> run_tcp(int listener, int64_t magic, const vector<TCPEndpoint> &endpoints,
                         const std::function<void()> &abort);
-    // Native pipeline tests can drive the coordinator without a network.
-    std::optional<RoutedControlMessage> take_control();
-    void receive_control(ControlMessage message);
     void fail(const string& message);
     void check_error();
     size_t storage_reads() const { return this->storage_read_tensor_count.load(); }
@@ -48,6 +45,8 @@ public:
     int device() const { return this->io_context.device_idx; }
 
 private:
+    friend class MockControlTransport;
+
     static constexpr size_t copy_depth = 2;
     static constexpr size_t copy_slice_size = 16 << 20;
     static constexpr int64_t transfer_depth = 2;

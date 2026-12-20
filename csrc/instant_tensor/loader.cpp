@@ -284,19 +284,6 @@ vector<int> Loader::run_tcp(int listener, int64_t magic, const vector<TCPEndpoin
     return transport.run(this->control_send_queue, this->control_recv_queue, abort, this->tensor_claim_rank());
 }
 
-std::optional<RoutedControlMessage> Loader::take_control() {
-    RoutedControlMessage message;
-    while (!this->control_send_queue.pop(message)) {
-        if (this->distributed_loading_finished.load()) {
-            if (this->control_send_queue.pop(message)) return message;
-            return std::nullopt;
-        }
-        std::this_thread::yield();
-    }
-    return message;
-}
-void Loader::receive_control(ControlMessage message) { this->control_recv_queue.push(message); }
-
 unique_ptr<tracing::Recorder> Loader::take_trace() {
     if (!this->cleaned || !this->recorder) throw std::logic_error("no closed trace available");
     this->io_context.read_timings = nullptr;
