@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 
-# Wire values of ControlKind in loader.hpp.
+# Wire values of ControlKind in pipeline/control.hpp.
 CLAIM_REQUEST, CLAIM_RESPONSE, TRANSFER_REQUEST, MSN_REQUEST, MSN_GRANT = 1, 2, 3, 4, 5
 TRANSFER_READY, TRANSFER_WRITTEN = 10, 11
 MESSAGE_NAMES = {

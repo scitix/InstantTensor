@@ -2,6 +2,7 @@
 
 #include <instant_tensor/io/context.hpp>
 #include <instant_tensor/pipeline/channel.hpp>
+#include <instant_tensor/pipeline/tcp_transport.hpp>
 #include <instant_tensor/pipeline/scheduling.hpp>
 #include <array>
 #include <mutex>
@@ -9,24 +10,6 @@
 namespace instanttensor {
 
 enum class TransferBackend { NCCL_TWO_SIDED = 1, NCCL_ONE_SIDED };
-
-// Ranks are communicator-local, never global IDs. The Python bridge serializes
-// these named fields as nine int64 values; pipeline code never indexes a record.
-enum ControlKind {
-    TENSOR_CLAIM_REQUEST = 1, TENSOR_CLAIM_RESPONSE,
-    TRANSFER_REQUEST, TRANSFER_MSN_REQUEST, TRANSFER_MSN_GRANT,
-    RANK_DONE, FINISHED, FAILED, SHUTDOWN, TRANSFER_READY, TRANSFER_WRITTEN
-};
-struct ControlMessage {
-    int64_t kind, tensor_id, source_rank, destination_rank, origin_rank, buffer_phase;
-    int64_t source_msn, destination_msn, global_msn;
-    // READY and WRITTEN reuse the unused MSN slots on the wire.
-    int64_t peer_sequence = 0, destination_offset = 0;
-    bool uses_peer_fields() const {
-        return this->kind == TRANSFER_READY || this->kind == TRANSFER_WRITTEN;
-    }
-};
-struct RoutedControlMessage { int peer_rank; ControlMessage message; };
 
 struct UserReadyTensor { size_t tensor_id; void *data; size_t size; };
 // Staging is host memory for ordinary IO, device memory for cuFile/FGDS.
@@ -53,7 +36,9 @@ public:
     UserReadyTensor next();
     void release(size_t tensor_id);
     void close();
-    // Python Gloo workers bridge these two queues; all scheduling remains native.
+    vector<int> run_tcp(int listener, int64_t magic, const vector<TCPEndpoint> &endpoints,
+                        const std::function<void()> &abort);
+    // Native pipeline tests can drive the coordinator without a network.
     std::optional<RoutedControlMessage> take_control();
     void receive_control(ControlMessage message);
     void fail(const string& message);
@@ -90,7 +75,7 @@ private:
     std::atomic<size_t> storage_read_tensor_count{0};
     std::mutex pipeline_error_mutex;
     std::exception_ptr pipeline_error;
-    Channel<RoutedControlMessage> control_send_queue;
+    ControlOutbox control_send_queue;
     Channel<RoutedControlMessage> scheduler_to_loader;
     Channel<ControlMessage> control_recv_queue;
     Channel<ControlMessage> loader_to_device_manager_control;
@@ -109,6 +94,7 @@ private:
 
     int tensor_claim_rank() const { return 0; }
     int msn_allocator_rank() const { return this->world_size - 1; }
+    void finish_control();
     void run_coordinator();
     void run_storage_io();
     void run_device_manager();

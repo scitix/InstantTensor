@@ -1,129 +1,197 @@
-"""Python-owned communication contexts and the native control-queue bridge.
-
-Use PyTorch's Gloo API rather than depending on its private C++ object layout.
-No tensor scheduling or memory ownership lives in these transport workers.
-"""
+"""Exchange TCP listeners on the parent group. C++ connects on first send."""
+from ipaddress import ip_address, ip_interface, IPv4Address, IPv6Address
+import os
+import socket
+import struct
 import threading
-import time
 import uuid
-from collections import deque
 
+import psutil
 import torch
 import torch.distributed as dist
 
+from .cgroup import gather_records, get_host_boot_id
 
-FAILED = 8
-SHUTDOWN = 9
+
+def env_socket_ifname():
+    return os.environ.get('NCCL_SOCKET_IFNAME', '')
+
+
+def env_socket_family():
+    return os.environ.get('NCCL_SOCKET_FAMILY')
+
+
+def interface_priority(name):
+    if name.startswith('ib'):
+        return 0
+    for priority, prefix in enumerate(('docker', 'lo', 'virbr'), start=2):
+        if name.startswith(prefix):
+            return priority
+    return 1
+
+
+def network_interfaces():
+    stats = psutil.net_if_stats()
+    return [
+        (name, addr.address, addr.netmask)
+        for name, addresses in psutil.net_if_addrs().items()
+        if name in stats and stats[name].isup
+        for addr in addresses
+        if addr.family in (socket.AF_INET, socket.AF_INET6)
+    ]
+
+
+def local_addresses():
+    """List candidate bind addresses in NCCL socket interface priority order."""
+    family = env_socket_family()
+    version = {'AF_INET': 4, 'AF_INET6': 6}.get(family)
+    pattern = env_socket_ifname()
+    exclude = pattern.startswith('^')
+    names = pattern.removeprefix('^')
+    exact = names.startswith('=')
+    names = tuple(names.removeprefix('=').split(','))
+    interfaces = network_interfaces()
+    if not pattern:
+        interfaces.sort(key=lambda item: interface_priority(item[0]))
+    addresses = []
+    for name, text, netmask in interfaces:
+        if pattern:
+            matched = name in names if exact else name.startswith(names)
+            if matched == exclude:
+                continue
+        address = ip_address(text)
+        if version and address.version != version:
+            continue
+        # A link-local IPv6 scope ID on one host has no meaning on another.
+        if address.is_link_local and (address.version == 6 or not pattern):
+            continue
+        prefix = bin(int(ip_address(netmask))).count('1') if netmask else address.max_prefixlen
+        addresses.append(ip_interface((address, prefix)))
+    return addresses
+
+
+def select_subnet(hosts, candidates):
+    # Dict insertion order preserves rank 0's interface preference.
+    for network in candidates[0]:
+        if not all(network in options for options in candidates):
+            continue
+        # Different hosts may advertise the same loopback or bridge address.
+        owners = {}
+        for host, options in zip(hosts, candidates):
+            ip = options[network]
+            if owners.setdefault(ip, host) != host:
+                break
+        else:
+            return network
+    raise RuntimeError("No common TCP subnet across ranks. Check NCCL_SOCKET_IFNAME and NCCL_SOCKET_FAMILY")
+
+
+def exchange_addresses(group, device, rank):
+    # Exchange one candidate IP per subnet before opening any sockets.
+    candidates = {}
+    try:
+        for address in local_addresses():
+            candidates.setdefault(address.network, address.ip)
+        magic = int.from_bytes(os.urandom(8), 'big', signed=True) if rank == 0 else 0
+        host = uuid.UUID(get_host_boot_id()).bytes
+        record = [magic, *struct.unpack('!qq', host), len(candidates)]
+        for network, ip in candidates.items():
+            record.extend((network.version, *struct.unpack('!qq', ip.packed.rjust(16, b'\0')), network.prefixlen))
+    except (OSError, RuntimeError, ValueError):
+        record = [0, 0, 0, 0]  # All ranks must still enter the collective.
+
+    rows = gather_records(record, group, device)
+    hosts, addresses = [], []
+    for peer, (_, host_hi, host_lo, count, *values) in enumerate(rows):
+        if not count:
+            raise RuntimeError(f"No usable TCP address on rank {peer}. Check NCCL_SOCKET_IFNAME and NCCL_SOCKET_FAMILY")
+        hosts.append((host_hi, host_lo))
+        options = {}
+        for offset in range(0, count * 4, 4):
+            version, high, low, prefix = values[offset:offset + 4]
+            packed = struct.pack('!qq', high, low)
+            ip = IPv4Address(packed[-4:]) if version == 4 else IPv6Address(packed)
+            options[ip_interface((ip, prefix)).network] = ip
+        addresses.append(options)
+    network = select_subnet(hosts, addresses)
+    return rows[0][0], [options[network] for options in addresses]
+
+
+def bootstrap(group, device, rank, world_size):
+    magic, addresses = exchange_addresses(group, device, rank)
+    local_ip = addresses[rank]
+    listener = None
+    error = None
+    try:
+        try:
+            family = socket.AF_INET6 if local_ip.version == 6 else socket.AF_INET
+            listener = socket.socket(family, socket.SOCK_STREAM)
+            listener.bind((str(local_ip), 0))
+            listener.listen(world_size)
+            listener.setblocking(False)
+            port = listener.getsockname()[1]
+        except OSError as exc:
+            # Port zero signals failure to all peers in the port exchange.
+            error = exc
+            port = 0
+
+        ports = torch.empty(world_size, dtype=torch.int32, device=device)
+        local_port = torch.tensor([port], dtype=torch.int32, device=device)
+        dist.all_gather_into_tensor(ports, local_port, group=group)
+        ports = ports.tolist()
+        if 0 in ports:
+            peer = ports.index(0)
+            raise RuntimeError(f"TCP listen failed on rank {peer} ({addresses[peer]})") from error
+        return magic, listener, [(str(ip), port) for ip, port in zip(addresses, ports)]
+    except BaseException:
+        if listener is not None:
+            listener.close()
+        raise
 
 
 class Transport:
     def __init__(self, parent, device):
-        self.parent = parent
         self.rank = dist.get_rank(parent)
         self.world_size = dist.get_world_size(parent)
-        self.device = device
-        self.queue_depth = 4
-        # Close every peer's stream and match all preposted receives, even in small groups.
-        self.shutdown_count = max(self.world_size - 1, self.queue_depth)
-        # Give the new Gloo context a fresh rendezvous namespace on every open.
-        # Prefixing the parent's store also supports non-global subgroups.
-        session = torch.zeros(16, dtype=torch.uint8, device=device)
-        if self.rank == 0:
-            session.copy_(torch.tensor(list(uuid.uuid4().bytes), dtype=torch.uint8, device=device))
-        dist.all_reduce(session, op=dist.ReduceOp.MAX, group=parent)
-        self.session_id = bytes(session.tolist()).hex()
-        self.trace = None
-        prefix = "instanttensor/" + self.session_id
-        store = dist.distributed_c10d._get_process_group_store(parent)
-        self.control_backend = dist.ProcessGroupGloo(
-            dist.PrefixStore(prefix + "/control", store), self.rank, self.world_size)
-        # The session collective initializes the parent's communicator on this
-        # device. Borrow it exclusively until the native pipeline has drained.
-        self.backend = parent._get_backend(device)
-        torch.cuda.current_stream(device).synchronize()
-        self.communicator = self.backend._comm_ptr()
-        self.threads = []
-        self.native = None
-        self.abort_lock = threading.Lock()
+        self.magic, self.listener, self.endpoints = bootstrap(parent, device, self.rank, self.world_size)
+        self.session_id = struct.pack('!q', self.magic).hex()
+        self.connected_peers = []
+        self.thread = None
         self.aborted = False
+        self.error = None
+        try:
+            # The address collective initialized the parent's communicator.
+            self.backend = parent._get_backend(device)
+            torch.cuda.current_stream(device).synchronize()
+            self.communicator = self.backend._comm_ptr()
+        except BaseException:
+            self.close()
+            raise
 
     def abort(self):
-        with self.abort_lock:
-            if not self.aborted:
-                self.aborted = True
-                # Stop outstanding native transfers. This also invalidates the
-                # caller's group; it must not be reused after a runtime failure.
-                self.backend.abort()
+        # Only the TCP thread aborts the borrowed group, on runtime failure.
+        if not self.aborted:
+            self.aborted = True
+            self.backend.abort()
 
     def start(self, native):
-        self.native = native
-        for function in (self.send, self.receive):
-            def guarded(function=function):
-                try:
-                    function()
-                except BaseException as error:
-                    native.fail(f"Gloo control transport failed: {error}")
-                    self.abort()
-            thread = threading.Thread(target=guarded, daemon=True)
-            thread.start()
-            self.threads.append(thread)
-
-    def send(self):
-        pending = deque()
-
-        def submit(peer, packet, message):
-            if len(pending) == self.queue_depth:
-                oldest, _ = pending.popleft()
-                oldest.wait()
-            if self.trace is not None:
-                started = time.monotonic_ns()
-            work = self.control_backend.send([packet], peer, 0)
-            if self.trace is not None and message is not None:
-                self.trace.sent.append((message, peer, started, time.monotonic_ns()))
-            pending.append((work, packet))
-
-        while (item := self.native.take_control()) is not None:
-            peer, message = item
-            if message[0] == FAILED:
+        def run():
+            try:
+                self.connected_peers = native.run_tcp(
+                    self.listener.fileno(), self.magic, self.endpoints, self.abort)
+            except BaseException as error:
+                self.error = f"TCP control transport failed: {error}"
+                native.fail(self.error)
                 self.abort()
-            submit(peer, torch.tensor(message, dtype=torch.int64), message)
+            finally:
+                self.listener.close()
 
-        # Walk peers in rank-relative order so every rank receives the same
-        # number of shutdowns, including any extra rounds for small groups.
-        packet = torch.tensor([SHUTDOWN, 0, self.rank] + [0] * 6, dtype=torch.int64)
-        for i in range(self.shutdown_count):
-            peer = (self.rank + 1 + i % (self.world_size - 1)) % self.world_size
-            submit(peer, packet, None)
-        for work, packet in pending:
-            work.wait()
-
-    def receive(self):
-        pending = deque()
-        for _ in range(self.queue_depth):
-            packet = torch.empty(9, dtype=torch.int64)
-            pending.append((self.control_backend.recv_anysource([packet], 0), packet))
-
-        remaining_shutdowns = self.shutdown_count
-        while pending:
-            work, packet = pending.popleft()
-            work.wait()
-            if self.trace is not None:
-                received = time.monotonic_ns()
-            message = packet.tolist()
-            if message[0] == SHUTDOWN:
-                remaining_shutdowns -= 1
-            else:
-                if self.trace is not None:
-                    self.trace.received.append((message, received))
-                self.native.receive_control(message)
-                if message[0] == FAILED:
-                    self.abort()
-            # Each remaining shutdown guarantees one more matching send.
-            if len(pending) < remaining_shutdowns:
-                pending.append((self.control_backend.recv_anysource([packet], 0), packet))
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
 
     def close(self):
-        for thread in self.threads:
-            thread.join()
-        # The caller retains ownership of the borrowed NCCL backend.
-        self.control_backend.shutdown()
+        if self.thread:
+            self.thread.join()
+        self.listener.close()
+        if self.error:
+            raise RuntimeError(self.error)

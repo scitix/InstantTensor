@@ -77,7 +77,8 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
     : tensors(std::move(tensors)), rank(rank), world_size(world_size),
       communicator(reinterpret_cast<ncclComm_t>(communicator)), transfer_backend(transfer_backend),
       staging_size(staging_size),
-      device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size) {
+      device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size),
+      control_send_queue(world_size > 1) {
     if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
     if (this->world_size > 1 && (!this->communicator || !nccl_binding::init()))
         throw std::invalid_argument("distributed loading requires a NCCL communicator");
@@ -128,7 +129,7 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         this->open_files();
         this->init_buffer();
         // Local IO and copies can overlap window registration. Peer transfers
-        // require control messages from Gloo, which Python starts afterward.
+        // require the TCP transport, which Python starts afterward.
         this->init_threads();
     } catch (...) {
         this->worker_stop_requested = true;
@@ -242,11 +243,7 @@ std::thread Loader::start_worker_thread(void (Loader::*body)(), bool uses_cuda) 
             (this->*body)();
         } catch (...) {
             this->record_error(std::current_exception());
-            if (body == &Loader::run_coordinator) {
-                for (int rank = 0; rank < this->world_size; ++rank)
-                    if (rank != this->rank) this->control_send_queue.push({rank, {FAILED, 0, this->rank, 0, 0, 0, 0, 0, 0}});
-                this->distributed_loading_finished = true;
-            }
+            if (body == &Loader::run_coordinator) this->finish_control();
         }
     });
 }
@@ -274,6 +271,19 @@ UserReadyTensor Loader::next() {
     }
 }
 void Loader::release(size_t tensor_id) { this->user_released_tensors.push(tensor_id); }
+void Loader::finish_control() {
+    if (this->world_size > 1)
+        this->control_send_queue.push({-1, {this->pipeline_failed ? FAILED : SHUTDOWN, 0, this->rank}});
+    this->distributed_loading_finished = true;
+}
+
+vector<int> Loader::run_tcp(int listener, int64_t magic, const vector<TCPEndpoint> &endpoints,
+                            const std::function<void()> &abort) {
+    if (endpoints.size() != size_t(this->world_size)) throw std::invalid_argument("Invalid TCP peer count");
+    TCPTransport transport(this->rank, listener, magic, endpoints, this->recorder ? &this->recorder->control : nullptr);
+    return transport.run(this->control_send_queue, this->control_recv_queue, abort, this->tensor_claim_rank());
+}
+
 std::optional<RoutedControlMessage> Loader::take_control() {
     RoutedControlMessage message;
     while (!this->control_send_queue.pop(message)) {
@@ -901,7 +911,7 @@ void Loader::run_coordinator() {
                             route_control_message(rank, {FINISHED, 0, 0, 0, 0, 0, 0, 0, 0});
                     break;
                 case FINISHED:
-                    this->distributed_loading_finished = true;
+                    this->finish_control();
                     return;
                 case FAILED:
                     this->fail("Distributed tensor loading failed on rank " + std::to_string(control_message.source_rank));
@@ -917,10 +927,7 @@ void Loader::run_coordinator() {
         }
         if (!made_progress) std::this_thread::yield();
     }
-    if (this->pipeline_failed)
-        for (int rank = 0; rank < this->world_size; ++rank)
-            if (rank != this->rank) this->control_send_queue.push({rank, {FAILED, 0, this->rank, 0, 0, 0, 0, 0, 0}});
-    this->distributed_loading_finished = true;
+    this->finish_control();
 }
 
 } // namespace instanttensor

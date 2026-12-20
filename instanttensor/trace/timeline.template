@@ -144,7 +144,7 @@ With all operations selected, the overview counts local tensors from staging all
 Staging and Device slot count only live allocations in the selected pool. Payload sums tensor sizes. Allocated includes alignment padding and the minimum allocation for empty tensors.
 IO spans run from first chunk submission to final completion observation, including retries. Synchronous backends also show worker execution.</p>
 <p>GPU intervals use timing events on the operation stream. Their position on the host clock is estimated from submission and completion bounds.
-NCCL intervals include waits for peers. Control timestamps mark the Gloo send call and receive wait return, or local routing and dispatch.
+NCCL intervals include waits for peers. Control timestamps mark the send interval and complete record reception, or local routing and dispatch.
 The task pool manager assigns tensors on rank 0. Two-sided transfers use the last rank as the MSN manager.
 One-sided transfers use a FIFO sequence per directed peer pair. WRITTEN follows put completion and enables the matching wait.
 Each control lane shows outgoing messages above incoming messages. Arrows connect the two endpoints, including local exchanges.</p>
@@ -730,7 +730,7 @@ function inspect(index) {
         if(rows.length)html+='<h3>'+title+'</h3>'+table(headers,rows);
     };
     section('Control messages',['Message','Path','Transport','Routed','Sent','Send returned','Received','Dispatched','Elapsed (μs)'],
-        row.messages.map(m=>[m.kind,messagePath(m),m.src===m.dst?'R'+m.src+' local':'R'+m.src+' → R'+m.dst+' Gloo',
+        row.messages.map(m=>[m.kind,messagePath(m),m.src===m.dst?'R'+m.src+' local':'R'+m.src+' → R'+m.dst+' remote',
             ...[m.route,m.tx,m.returned,m.rx,m.dispatch].map(v=>fmt(v,5)),fmt((m.rx-m.tx)*1000,2)]));
     const sequenceHeaders=oneSided?['Peer sequence']:['Local MSN','Global MSN'];
     section('GPU operations',['Stream','Size','Offset / peer',...sequenceHeaders,'Queued','CPU submit','CPU return','GPU start','GPU stop','CPU observed completion','GPU (μs)'],

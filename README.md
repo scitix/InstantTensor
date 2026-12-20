@@ -89,6 +89,10 @@ Loading exclusively borrows that group's NCCL communicator until the context
 closes. Do not run other communication on the group during loading. Normal close
 preserves the group. A runtime abort makes it unusable.
 
+Control messages use TCP connections opened on demand, one per active
+direction. Workers must share a subnet and allow connections on ephemeral
+ports. Use `NCCL_SOCKET_IFNAME` to restrict the candidate interfaces.
+
 Transfers default to `TransferBackend.NCCL_TWO_SIDED` (send/receive).
 To use one-sided writes, import `TransferBackend` from `instanttensor` and pass
 `transfer_backend=TransferBackend.NCCL_ONE_SIDED` on every rank. This mode

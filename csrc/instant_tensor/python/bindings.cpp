@@ -1,4 +1,5 @@
 #include <instant_tensor/loader.hpp>
+#include <pybind11/functional.h>
 #include <tuple>
 #include <linux/magic.h>
 #include <sys/vfs.h>
@@ -116,33 +117,21 @@ PYBIND11_MODULE(_C, m) {
             };
             export_gpu("copy", recorder->copy);
             export_gpu("transfer", recorder->transfer);
+            // Export JSON arrays directly to avoid a Python object per control packet.
+            std::string sent, received;
+            {
+                py::gil_scoped_release release;
+                sent = recorder->control.sent_json();
+                received = recorder->control.received_json();
+            }
+            result["sent"] = std::move(sent);
+            result["received"] = std::move(received);
             return result;
         })
         .def("check_error", &Loader::check_error)
         .def("fail", &Loader::fail)
         .def_property_readonly("storage_reads", &Loader::storage_reads)
-        .def("receive_control", [](Loader &loader, const std::array<int64_t, 9>& record) {
-            const auto &[kind, tensor_id, source_rank, destination_rank, origin_rank,
-                         buffer_phase, source_msn, destination_msn, global_msn] = record;
-            instanttensor::ControlMessage control{kind, tensor_id, source_rank, destination_rank, origin_rank,
-                                                  buffer_phase, source_msn, destination_msn, global_msn};
-            if (control.uses_peer_fields()) {
-                control.peer_sequence = record[6];
-                control.destination_offset = record[7];
-            }
-            loader.receive_control(control);
-        })
-        .def("take_control", [](Loader &loader) -> py::object {
-            std::optional<instanttensor::RoutedControlMessage> message;
-            { py::gil_scoped_release release; message = loader.take_control(); }
-            if (!message) return py::none();
-            const auto &control = message->message;
-            return py::make_tuple(message->peer_rank, std::array<int64_t, 9>{
-                control.kind, control.tensor_id, control.source_rank, control.destination_rank,
-                control.origin_rank, control.buffer_phase,
-                control.uses_peer_fields() ? control.peer_sequence : control.source_msn,
-                control.uses_peer_fields() ? control.destination_offset : control.destination_msn, control.global_msn});
-        });
+        .def("run_tcp", &Loader::run_tcp, py::call_guard<py::gil_scoped_release>());
 
     m.def("transfer_backend_values", []() {
         using instanttensor::TransferBackend;

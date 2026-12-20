@@ -1,5 +1,6 @@
 #pragma once
 
+#include <instant_tensor/tracing/control_trace.hpp>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -49,6 +50,7 @@ struct Recorder {
     explicit Recorder(size_t io_depth) : read_timings(io_depth) {}
     std::vector<ReadTiming> read_timings;
     Log io, device, coordinator;
+    ControlTrace control;
     std::deque<GPUOperation> copy, transfer;
 };
 

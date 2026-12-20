@@ -14,14 +14,10 @@ class TraceSession:
     def __init__(self, directory, transport):
         self.directory = Path(directory).absolute()
         self.session = transport.session_id if transport else uuid.uuid4().hex
-        self.sent = []
-        self.received = []
         self.users = []
         self.pending_user = None
         self.start = time.monotonic_ns()
         self.wall = time.time_ns()
-        if transport:
-            transport.trace = self
 
     def deliver(self, index):
         self.pending_user = (index, time.monotonic_ns())
@@ -53,7 +49,7 @@ class TraceSession:
                 },
                 'tensors': [[name, size] for (name, _), (_, _, size) in
                             zip(loader.ordered_tensor_metadatas, loader.tensor_ranges)],
-                'users': self.users, 'sent': self.sent, 'received': self.received,
+                'users': self.users,
                 **loader.loader_handle.take_trace(),
             }
             directory.mkdir(parents=True, exist_ok=True)
@@ -65,12 +61,14 @@ class TraceSession:
                     if i:
                         out.write(',')
                     out.write(json.dumps(key) + ':')
-                    out.write(json.dumps(value, separators=(',', ':')))
+                    # The native recorder has already encoded the control arrays.
+                    if key in ('sent', 'received'):
+                        out.write(value)
+                    else:
+                        out.write(json.dumps(value, separators=(',', ':')))
                 out.write('}')
             os.replace(temporary, target)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             warnings.warn(f"Could not save InstantTensor trace for rank {loader.rank}: {exc}", RuntimeWarning)
         finally:
-            self.sent.clear()
-            self.received.clear()
             self.users.clear()

@@ -1,4 +1,5 @@
 """Real NCCL forwarding, subgroup ranks, repeat-open, drain and failure tests."""
+from collections import Counter
 import os
 from pathlib import Path
 import subprocess
@@ -10,16 +11,27 @@ import torch
 
 
 @pytest.mark.parametrize("one_sided", [False, True], ids=["two-sided", "one-sided"])
-def test_asymmetric_distributed_loading(one_sided):
+def test_asymmetric_distributed_loading(one_sided, tmp_path):
     if torch.cuda.device_count() < 3:
         pytest.skip('three GPUs required for a ring wrap and noncontiguous subgroup')
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone',
         '--nproc_per_node=3', __file__, '--worker', *(['--one-sided'] if one_sided else [])], cwd=root,
-        env=dict(os.environ, PYTHONPATH=str(root)), capture_output=True, text=True, timeout=120)
+        env=dict(os.environ, PYTHONPATH=str(root), INSTANTTENSOR_TRACE_DIR=str(tmp_path)),
+        capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     if one_sided and "SKIP: host RMA unavailable" in result.stdout:
         pytest.skip("NCCL host RMA unavailable on this communicator")
+
+    from instanttensor.trace._collect import read_session
+    sessions = list(tmp_path.iterdir())
+    assert sessions
+    for session in sessions:
+        ranks = read_session(session)
+        sent = Counter((peer, tuple(packet)) for r in ranks for packet, peer, start, end in r['sent'])
+        received = Counter((r['rank'], tuple(packet)) for r in ranks for packet, timestamp in r['received'])
+        assert sent and sent == received
+        assert all(len(packet) == 9 for _, packet in sent)
 
 
 def worker():
@@ -91,6 +103,7 @@ def worker():
                         Path(path).write_bytes(b'')
                     dist.barrier(group)
                 with patch.object(Transport, 'start', start_with_wrap_source), loader:
+                    assert len(loader.transport.endpoints) == world
                     assert loader.transport.backend is group._get_backend(loader.device)
                     assert loader.transport.communicator == loader.transport.backend._comm_ptr()
                     if scenario == 'failure':
@@ -130,6 +143,9 @@ def worker():
                     assert marker.item() == world
                     save_file(data, path)
             else:
+                if scenario in ('all-empty', 'exclusive'):
+                    expected_peers = set(range(1, world)) if local_rank == 0 else {0}
+                    assert set(loader.transport.connected_peers) == expected_peers
                 count = torch.tensor(loader.loader_handle.storage_reads, device=rank)
                 dist.all_reduce(count, group=group)
                 selected = [None] * world

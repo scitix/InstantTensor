@@ -44,7 +44,7 @@ def test_render_escapes_tensor_names():
     assert r'\u003c/script>' in html
 
 
-def test_join_gloo_and_local_control(tmp_path):
+def test_join_remote_and_local_control(tmp_path):
     a, b = (empty_record(i, 2) for i in range(2))
     a['tensors'] = b['tensors'] = [['weight', 16]]
     a['coordinator'] = [['assigned', 0, 101, 0, 0, 0, 0], ['route', 0, 200, 0, 3, 0, 1]]
@@ -158,6 +158,8 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
                 if early:
                     break
         directory = root / loader.trace.session
+        record = json.loads((directory / 'rank_0.json').read_text())
+        assert record['sent'] == record['received'] == []
         report = collect(directory)
         assert report['ranks'][0]['page_size'] == os.sysconf('SC_PAGE_SIZE')
         assert report['ranks'][0]['tensor_alignment'] == TENSOR_ALIGNMENT

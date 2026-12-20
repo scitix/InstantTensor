@@ -803,13 +803,6 @@ class safe_open:
     def _open(self):
         open_started_at = time.perf_counter()
         self.borrowed_stream = None
-        if self.world_size > 1:
-            self.transport = Transport(self.process_group, self.device)
-        self.trace = None
-        if directory := env_trace_dir():
-            from instanttensor.trace._recorder import TraceSession
-            self.trace = TraceSession(directory, self.transport)
-        communicator = self.transport.communicator if self.transport is not None else 0
 
         def check_initialization(error):
             if self.world_size == 1:
@@ -825,6 +818,13 @@ class safe_open:
         try:
             error = None
             try:
+                if self.world_size > 1:
+                    self.transport = Transport(self.process_group, self.device)
+                self.trace = None
+                if directory := env_trace_dir():
+                    from instanttensor.trace._recorder import TraceSession
+                    self.trace = TraceSession(directory, self.transport)
+                communicator = self.transport.communicator if self.transport is not None else 0
                 self.loader_handle = _C.Loader(
                     self.filename, self.device_idx, self.rank, self.world_size, communicator,
                     self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
@@ -850,6 +850,7 @@ class safe_open:
                     self.transport.close()
             raise
         if self.transport is not None:
+            debug_log("TCP control listener: %s", self.transport.endpoints[self.rank])
             self.transport.start(self.loader_handle)
         self.open_seconds = time.perf_counter() - open_started_at
 
