@@ -68,7 +68,7 @@ PYBIND11_MODULE(_C, m) {
                         size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
                         int backend,
                         const vector<std::tuple<size_t, size_t, size_t>>& tensor_ranges,
-                        vector<vector<int>> tensor_target_ranks, bool trace_enabled) {
+                        vector<vector<int>> tensor_target_ranks, bool trace_enabled, int transfer_backend) {
             if (tensor_ranges.size() != tensor_target_ranks.size())
                 throw std::invalid_argument("tensor ranges and target ranks must have the same length");
             vector<instanttensor::TensorInfo> tensors;
@@ -80,7 +80,8 @@ PYBIND11_MODULE(_C, m) {
             }
             return std::make_unique<Loader>(filenames, device, rank, world_size, communicator,
                 staging_size, device_buffer_size, aligned_maximum_tensor_size,
-                chunk_size, io_depth, backend, std::move(tensors), trace_enabled);
+                chunk_size, io_depth, backend, std::move(tensors), trace_enabled,
+                static_cast<instanttensor::TransferBackend>(transfer_backend));
         }), py::call_guard<py::gil_scoped_release>())
         .def("next", [](Loader &loader) {
             instanttensor::UserReadyTensor result;
@@ -89,6 +90,8 @@ PYBIND11_MODULE(_C, m) {
                 instanttensor::pack_dlpack(reinterpret_cast<uint64_t>(result.data),
                     {static_cast<int64_t>(result.size)}, "int8", loader.device()));
         })
+        .def("register_transfer_window", &Loader::register_transfer_window, py::call_guard<py::gil_scoped_release>())
+        .def("cancel_open", &Loader::cancel_open, py::call_guard<py::gil_scoped_release>())
         .def("release", &Loader::release)
         .def("close", &Loader::close, py::call_guard<py::gil_scoped_release>())
         .def("take_trace", [](Loader &loader) {
@@ -121,8 +124,13 @@ PYBIND11_MODULE(_C, m) {
         .def("receive_control", [](Loader &loader, const std::array<int64_t, 9>& record) {
             const auto &[kind, tensor_id, source_rank, destination_rank, origin_rank,
                          buffer_phase, source_msn, destination_msn, global_msn] = record;
-            loader.receive_control({kind, tensor_id, source_rank, destination_rank, origin_rank,
-                                    buffer_phase, source_msn, destination_msn, global_msn});
+            instanttensor::ControlMessage control{kind, tensor_id, source_rank, destination_rank, origin_rank,
+                                                  buffer_phase, source_msn, destination_msn, global_msn};
+            if (control.uses_peer_fields()) {
+                control.peer_sequence = record[6];
+                control.destination_offset = record[7];
+            }
+            loader.receive_control(control);
         })
         .def("take_control", [](Loader &loader) -> py::object {
             std::optional<instanttensor::RoutedControlMessage> message;
@@ -131,9 +139,18 @@ PYBIND11_MODULE(_C, m) {
             const auto &control = message->message;
             return py::make_tuple(message->peer_rank, std::array<int64_t, 9>{
                 control.kind, control.tensor_id, control.source_rank, control.destination_rank,
-                control.origin_rank, control.buffer_phase, control.source_msn,
-                control.destination_msn, control.global_msn});
+                control.origin_rank, control.buffer_phase,
+                control.uses_peer_fields() ? control.peer_sequence : control.source_msn,
+                control.uses_peer_fields() ? control.destination_offset : control.destination_msn, control.global_msn});
         });
+
+    m.def("transfer_backend_values", []() {
+        using instanttensor::TransferBackend;
+        py::dict values;
+        values["NCCL_TWO_SIDED"] = static_cast<int>(TransferBackend::NCCL_TWO_SIDED);
+        values["NCCL_ONE_SIDED"] = static_cast<int>(TransferBackend::NCCL_ONE_SIDED);
+        return values;
+    });
 
     m.def("backend_values", []() {
               pybind11::dict values;

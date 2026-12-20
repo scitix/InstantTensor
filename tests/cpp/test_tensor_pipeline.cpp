@@ -110,6 +110,126 @@ static void test_pipelined_receives() {
     receiver.close();
 }
 
+// Rank 1 receives from rank 0 and forwards to rank 2. Reverse both control
+// streams and hold each pair of GPU events until both slots are in flight.
+static void test_one_sided_forwarding() {
+    constexpr int64_t count = 8;
+    static void *pool = nullptr;
+    static cudaStream_t put_stream = nullptr, wait_stream = nullptr;
+    static std::atomic<int64_t> puts{0}, waits{0}, puts_complete{0}, waits_complete{0};
+    struct Event { bool put; int64_t sequence; };
+    ncclMemAlloc_fn = [](void **ptr, size_t bytes) {
+        *ptr = pool = malloc(bytes);
+        return ncclSuccess;
+    };
+    ncclMemFree_fn = [](void *ptr) {
+        assert(!pool);
+        free(ptr);
+        return ncclSuccess;
+    };
+    ncclCommWindowRegister_fn = [](ncclComm_t, void *ptr, size_t bytes, ncclWindow_t *window, int flags) {
+        assert(ptr == pool && bytes == 4096 && flags == NCCL_WIN_COLL_SYMMETRIC);
+        *window = ptr;
+        return ncclSuccess;
+    };
+    ncclCommWindowDeregister_fn = [](ncclComm_t, ncclWindow_t window) {
+        assert(puts_complete == count && waits_complete == count && window == pool);
+        pool = nullptr;
+        return ncclSuccess;
+    };
+    ncclPutSignal_fn = [](const void *src, size_t size, ncclDataType_t, int peer, ncclWindow_t window,
+                           size_t offset, int signal, int ctx, unsigned flags, ncclComm_t, cudaStream_t stream) {
+        assert(peer == 2 && window == pool && size == 16 && !signal && !ctx && !flags);
+        const int64_t id = count - 1 - puts;
+        assert(offset == 256 + 16 * id && static_cast<char*>(pool) + offset != src);
+        assert(*static_cast<const char*>(src) == id + 1);
+        assert(stream != wait_stream && (!put_stream || put_stream == stream));
+        put_stream = stream;
+        ++puts;
+        assert(puts - puts_complete <= 2);
+        return ncclSuccess;
+    };
+    static cudaStream_t setup_stream = nullptr;
+    ncclSignal_fn = [](int peer, int signal, int ctx, unsigned flags, ncclComm_t, cudaStream_t stream) {
+        assert(peer == 1 && !signal && !ctx && !flags);
+        setup_stream = stream;
+        return ncclSuccess;
+    };
+    ncclWaitSignal_fn = [](int n, ncclWaitSignalDesc_t *desc, ncclComm_t, cudaStream_t stream) {
+        assert(n == 1 && desc->opCnt == 1 && !desc->sigIdx && !desc->ctx);
+        if (desc->peer == 1) {
+            assert(stream == setup_stream);
+            return ncclSuccess;
+        }
+        assert(desc->peer == 0);
+        assert(stream != put_stream && (!wait_stream || wait_stream == stream));
+        wait_stream = stream;
+        ++waits;
+        assert(waits - waits_complete <= 2);
+        return ncclSuccess;
+    };
+    cudaStreamCreateWithFlags_fn = [](cudaStream_t *stream, unsigned) { *stream = new int; return cudaSuccess; };
+    cudaStreamDestroy_fn = [](cudaStream_t stream) { delete static_cast<int*>(stream); return cudaSuccess; };
+    cudaEventCreateWithFlags_fn = [](cudaEvent_t *e, unsigned) { *e = new Event{}; return cudaSuccess; };
+    cudaEventDestroy_fn = [](cudaEvent_t e) { delete static_cast<Event*>(e); return cudaSuccess; };
+    cudaEventRecord_fn = [](cudaEvent_t e, cudaStream_t stream) {
+        auto &event = *static_cast<Event*>(e);
+        assert(!event.sequence);
+        event = {stream == put_stream, stream == put_stream ? puts.load() : waits.load()};
+        return cudaSuccess;
+    };
+    cudaEventQuery_fn = [](cudaEvent_t e) {
+        auto &event = *static_cast<Event*>(e);
+        const auto submitted = event.put ? puts.load() : waits.load();
+        if (event.sequence % 2 && submitted == event.sequence) return cudaErrorNotReady;
+        auto &completed = event.put ? puts_complete : waits_complete;
+        assert(++completed == event.sequence);
+        event.sequence = 0;
+        return cudaSuccess;
+    };
+
+    Loader middle({"unused"}, 0, 1, 3, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
+                  std::vector<TensorInfo>(count, {0,0,16,{0,1,2}}), false, TransferBackend::NCCL_ONE_SIDED);
+    // The coordinator can queue its first claim before the window is registered.
+    assert(middle.take_control()->message.kind == TENSOR_CLAIM_REQUEST);
+    middle.register_transfer_window();
+    middle.receive_control({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+    for (int64_t id = 0; id < count; ++id)
+        middle.receive_control({TRANSFER_REQUEST, id, 0, 1});
+    for (int64_t id = 0; id < count; ++id) {
+        auto ready = middle.take_control().value();
+        assert(ready.peer_rank == 0 && ready.message.kind == TRANSFER_READY);
+        assert(ready.message.tensor_id == id && ready.message.peer_sequence == 0);
+        memset(static_cast<char*>(pool) + ready.message.destination_offset, id + 1, 16);
+    }
+    assert(waits == 0);
+    for (int64_t id = count - 1; id >= 0; --id)
+        middle.receive_control({TRANSFER_WRITTEN, id, 0, 1, 0, 0, 0, 0, 0, id});
+    for (int64_t id = 0; id < count; ++id) {
+        auto tensor = middle.next();
+        assert(waits_complete > id && tensor.tensor_id == static_cast<size_t>(id));
+        middle.release(id);
+        auto request = middle.take_control().value();
+        assert(request.peer_rank == 2 && request.message.kind == TRANSFER_REQUEST && request.message.tensor_id == id);
+    }
+    assert(puts == 0);
+    // READY has no sequence. The sender numbers puts in reverse tensor order here.
+    for (int64_t id = count - 1; id >= 0; --id) {
+        ControlMessage ready{TRANSFER_READY, id, 1, 2};
+        ready.destination_offset = 256 + 16 * id;
+        middle.receive_control(ready);
+    }
+    for (int64_t sequence = 0; sequence < count; ++sequence) {
+        auto written = middle.take_control().value();
+        assert(written.peer_rank == 2 && written.message.kind == TRANSFER_WRITTEN);
+        assert(written.message.tensor_id == count - 1 - sequence);
+        assert(written.message.peer_sequence == sequence && puts_complete > sequence);
+    }
+    assert(middle.take_control()->message.kind == RANK_DONE);
+    middle.receive_control({FINISHED});
+    middle.close();
+}
+
 int main() {
     cuda_binding::lib_handle = reinterpret_cast<void*>(2);
     cudaSetDevice_fn = [](int) { return cudaSuccess; };
@@ -158,4 +278,5 @@ int main() {
     try { loader.close(); } catch (const std::runtime_error&) {}
     assert(aborts > 0 && active == 0);
     test_pipelined_receives();
+    test_one_sided_forwarding();
 }

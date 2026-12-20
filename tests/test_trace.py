@@ -103,6 +103,34 @@ def test_control_roles_and_claim_order(tmp_path):
         (1, 'tx'), ('pool', 'rx'), ('pool', 'tx'), (1, 'rx'), ('msn', 'tx'), (1, 'rx')]
 
 
+def test_one_sided_transfer_trace(tmp_path):
+    sender, receiver = (empty_record(i, 2) for i in range(2))
+    for record in (sender, receiver):
+        record['config']['transfer_backend'] = 'NCCL_ONE_SIDED'
+        record['tensors'] = [['weight', 32]]
+    sender['device'] = [['put', 0, 200, 0, 7, 2, 0]]
+    sender['transfer'] = [[0, 210, 220, 230, 240, 250, 1, 7]]
+    receiver['device'] = [['wait', 0, 300, 0, 5, 2, 0]]
+    receiver['transfer'] = [[0, 310, 320, 330, 340, 350, 0, 5]]
+    for kind, src, dst, stamp in [(3, sender, receiver, 110), (10, receiver, sender, 160),
+                                   (11, sender, receiver, 260)]:
+        packet = [kind, 0, 0, 1, 0, 0, 2 if kind == 11 else 0, 512 if kind == 10 else 0, 0]
+        src['sent'].append([packet, dst['rank'], stamp, stamp + 1])
+        dst['received'].append([packet, stamp + 2])
+    for record in (sender, receiver):
+        (tmp_path / f"rank_{record['rank']}.json").write_text(json.dumps(record))
+    row, = collect(tmp_path)['rows']
+    request, ready, written = row['messages']
+    assert [m['kind'] for m in row['messages']] == ['TRANSFER_REQUEST', 'TRANSFER_READY', 'TRANSFER_WRITTEN']
+    assert [(m['sender'], m['receiver']) for m in row['messages']] == [(0, 1), (1, 0), (0, 1)]
+    assert request['transfer_src'] == ready['transfer_src'] == written['transfer_src'] == 0
+    put, wait = row['gpu']
+    assert (put['kind'], wait['kind']) == ('put', 'wait')
+    assert put['peer_sequence'] == wait['peer_sequence'] == 2
+    assert 'msn' not in put and 'msn' not in wait
+    assert ready['rx'] < put['queued'] < put['observed'] < written['tx'] < written['rx'] < wait['queued']
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
     from safetensors.torch import save_file

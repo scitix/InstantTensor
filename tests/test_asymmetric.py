@@ -9,20 +9,25 @@ import pytest
 import torch
 
 
-def test_asymmetric_distributed_loading():
+@pytest.mark.parametrize("one_sided", [False, True], ids=["two-sided", "one-sided"])
+def test_asymmetric_distributed_loading(one_sided):
     if torch.cuda.device_count() < 3:
         pytest.skip('three GPUs required for a ring wrap and noncontiguous subgroup')
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone',
-        '--nproc_per_node=3', __file__, '--worker'], cwd=root,
+        '--nproc_per_node=3', __file__, '--worker', *(['--one-sided'] if one_sided else [])], cwd=root,
         env=dict(os.environ, PYTHONPATH=str(root)), capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
+    if one_sided and "SKIP: host RMA unavailable" in result.stdout:
+        pytest.skip("NCCL host RMA unavailable on this communicator")
 
 
 def worker():
     import torch.distributed as dist
     from safetensors.torch import save_file
-    from instanttensor import safe_open, Backend
+    from instanttensor import safe_open, Backend, TransferBackend
+    transfer_backend = (TransferBackend.NCCL_ONE_SIDED if '--one-sided' in sys.argv
+                        else TransferBackend.NCCL_TWO_SIDED)
     from instanttensor._internal.transport import Transport
     from unittest.mock import patch
     rank = int(os.environ['LOCAL_RANK'])
@@ -78,7 +83,7 @@ def worker():
 
             try:
                 loader = safe_open(path, 'pt', rank, process_group=group, tensor_filter=names,
-                    backend=Backend.URING, chunk_size=16384, io_depth=3, load_now=False,
+                    backend=Backend.URING, transfer_backend=transfer_backend, chunk_size=16384, io_depth=3, load_now=False,
                     copy=scenario not in ('early-close', 'forced-wrap'),
                     staging_buffer_size=405504, device_buffer_size=800016)
                 if scenario == 'init-failure':
@@ -103,6 +108,13 @@ def worker():
                     if scenario != 'early-close' or local_rank != 0:
                         assert seen == set(names)
             except RuntimeError as error:
+                if scenario == 'overlap' and transfer_backend == TransferBackend.NCCL_ONE_SIDED and 'host RMA' in str(error):
+                    # An unavailable window must fail before the borrowed group is aborted.
+                    marker = torch.tensor(1, device=rank)
+                    dist.all_reduce(marker, group=group)
+                    assert marker.item() == world
+                    print("SKIP: host RMA unavailable")
+                    break
                 if scenario not in ('failure', 'init-failure'):
                     raise
                 assert 'fail' in str(error).lower(), str(error)

@@ -73,13 +73,18 @@ public:
 Loader::Loader(const vector<string>& filenames, int device, int rank, int world_size,
     size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_maximum_tensor_size,
     size_t chunk_size, size_t io_depth, int backend,
-    vector<TensorInfo> tensors, bool trace_enabled)
+    vector<TensorInfo> tensors, bool trace_enabled, TransferBackend transfer_backend)
     : tensors(std::move(tensors)), rank(rank), world_size(world_size),
-      communicator(reinterpret_cast<ncclComm_t>(communicator)), staging_size(staging_size),
+      communicator(reinterpret_cast<ncclComm_t>(communicator)), transfer_backend(transfer_backend),
+      staging_size(staging_size),
       device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size) {
     if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
     if (this->world_size > 1 && (!this->communicator || !nccl_binding::init()))
         throw std::invalid_argument("distributed loading requires a NCCL communicator");
+    if (transfer_backend != TransferBackend::NCCL_TWO_SIDED && transfer_backend != TransferBackend::NCCL_ONE_SIDED)
+        throw std::invalid_argument("invalid transfer backend");
+    if (this->one_sided() && !nccl_binding::has_host_rma_api())
+        throw std::runtime_error("NCCL_ONE_SIDED requires NCCL host RMA APIs (NCCL 2.29 or newer)");
     if (this->rank < 0 || this->rank >= this->world_size || !io_depth || io_depth > MAX_IO_DEPTH ||
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
         !this->aligned_maximum_tensor_size || this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT)
@@ -122,6 +127,8 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         this->uses_host_staging = context.io_backend->needs_host_buffer();
         this->open_files();
         this->init_buffer();
+        // Local IO and copies can overlap window registration. Peer transfers
+        // require control messages from Gloo, which Python starts afterward.
         this->init_threads();
     } catch (...) {
         this->worker_stop_requested = true;
@@ -150,7 +157,8 @@ void Loader::close_files() {
 
 void Loader::init_buffer() {
     auto &context = this->io_context;
-    CUDA_CHECK(cudaMalloc(&this->device_allocation, this->device_buffer_size));
+    if (this->one_sided()) NCCL_CHECK(ncclMemAlloc(&this->device_allocation, this->device_buffer_size));
+    else CUDA_CHECK(cudaMalloc(&this->device_allocation, this->device_buffer_size));
     this->final_device_buffer = this->device_allocation;
     if (this->uses_host_staging) {
         context.host_staging_buffer_entry = host_buffer_cache->get(this->staging_size);
@@ -171,6 +179,35 @@ void Loader::init_buffer() {
     }
     context.io_backend->init_buffer();
     this->backend_buffer_initialized = true;
+}
+
+// Window registration is collective. Python first checks that every rank has
+// opened its files and allocated its pool, including ranks with no local demand.
+void Loader::register_transfer_window() {
+    if (!this->one_sided() || this->transfer_window) throw std::logic_error("invalid window registration");
+    // NCCL_WIN_COLL_SYMMETRIC describes the registered pool. Source and
+    // destination offsets within it can differ. Without a symmetric source
+    // window ncclPutSignal returns ncclInvalidArgument (NCCL 2.29).
+    NCCL_CHECK(ncclCommWindowRegister(this->communicator, this->final_device_buffer,
+        this->device_buffer_size, &this->transfer_window, NCCL_WIN_COLL_SYMMETRIC));
+    // NCCL may report success with a null window on unsupported communicators.
+    if (!this->transfer_window)
+        throw std::runtime_error("NCCL_ONE_SIDED requires symmetric windows and host RMA support on this communicator");
+    // NCCL 2.29 lazily registers its internal signal window collectively
+    // on the first RMA operation. Even ranks without transfers must enter it.
+    // Signal and consume our own slot on one stream, leaving peer FIFOs untouched.
+    GPUStream setup;
+    GPUEvent initialized;
+    NCCL_CHECK(ncclSignal(this->rank, this->communicator, setup.stream));
+    NCCL_CHECK(ncclWaitSignal(this->rank, this->communicator, setup.stream));
+    CUDA_CHECK(cudaEventRecord(initialized.event, setup.stream));
+    CUDA_CHECK(cudaEventSynchronize(initialized.event));
+}
+
+// No transport worker has started. Stop locally without waiting for peers.
+void Loader::cancel_open() {
+    this->worker_stop_requested = true;
+    this->close();
 }
 
 void Loader::init_threads() {
@@ -291,7 +328,14 @@ void Loader::destroy_buffer() {
         this->staging_allocation = nullptr;
     }
     if (this->device_allocation) {
-        CUDA_CHECK(cudaFree(this->device_allocation));
+        if (this->one_sided()) {
+            // Runtime failure aborts the borrowed communicator. NCCL owns
+            // window teardown on abort and its handle must not be used again.
+            if (this->transfer_window && !this->pipeline_failed)
+                NCCL_CHECK(ncclCommWindowDeregister(this->communicator, this->transfer_window));
+            this->transfer_window = nullptr;
+            NCCL_CHECK(ncclMemFree(this->device_allocation));
+        } else CUDA_CHECK(cudaFree(this->device_allocation));
         this->device_allocation = nullptr;
     }
 }
@@ -465,48 +509,83 @@ void Loader::run_staging_to_device_copy() {
 }
 
 void Loader::run_p2p_transfer() {
-    GPUStream transfer_stream;
-    unique_ptr<tracing::GPURecorder> gpu_recorder;
-    if (this->recorder && this->world_size > 1) gpu_recorder = std::make_unique<tracing::GPURecorder>(
-        this->recorder->transfer, transfer_stream.stream, this->transfer_depth);
-    struct PendingTransfer {
-        RankTransferTask task;
-        GPUEvent completion;
+    struct StreamQueue {
+        GPUStream stream;
+        struct Slot {
+            RankTransferTask task;
+            GPUEvent completion;
+        };
+        std::array<Slot, Loader::transfer_depth> slots;
+        int64_t submitted = 0, completed = 0;
+        unique_ptr<tracing::GPURecorder> recorder;
     };
-    std::array<PendingTransfer, Loader::transfer_depth> pending_transfers;
-    int64_t next_submission_msn = 0, next_completion_msn = 0;
-    while (!this->worker_stop_requested && !this->pipeline_failed) {
+    StreamQueue transfers;
+    std::optional<StreamQueue> waits;
+    // On current NCCL, PutSignal and WaitSignal serialize on the same communicator
+    // even across streams. One stream would suffice today. Keep independent
+    // depth-two streams so later NCCL versions can progress them concurrently.
+    if (this->one_sided()) waits.emplace();
+    std::deque<tracing::GPUOperation> wait_log;
+    if (this->recorder && this->world_size > 1) {
+        transfers.recorder = std::make_unique<tracing::GPURecorder>(
+            this->recorder->transfer, transfers.stream.stream, this->transfer_depth);
+        if (waits) waits->recorder = std::make_unique<tracing::GPURecorder>(
+            wait_log, waits->stream.stream, this->transfer_depth);
+    }
+
+    auto progress = [&](StreamQueue &queue, Channel<RankTransferTask> &submissions) {
         bool made_progress = false;
-        // The stream completes in MSN order. Only the oldest event needs polling.
-        while (next_completion_msn < next_submission_msn) {
-            auto &oldest = pending_transfers[next_completion_msn % this->transfer_depth];
+        // Only the oldest event on each stream needs polling.
+        while (queue.completed < queue.submitted) {
+            size_t index = queue.completed % this->transfer_depth;
+            auto &oldest = queue.slots[index];
             if (!oldest.completion.is_complete()) break;
-            if (gpu_recorder) gpu_recorder->complete(next_completion_msn % this->transfer_depth);
+            if (queue.recorder) queue.recorder->complete(index);
             this->transfer_completion_queue.push(oldest.task);
-            ++next_completion_msn;
+            ++queue.completed;
             made_progress = true;
         }
-        auto &slot = pending_transfers[next_submission_msn % this->transfer_depth];
-        if (next_submission_msn - next_completion_msn < this->transfer_depth &&
-            this->transfer_submission_queue.pop(slot.task)) {
-            const auto &transfer_task = slot.task;
-            if (transfer_task.local_msn != next_submission_msn) throw std::logic_error("out-of-order NCCL MSN");
-            void *tensor_data = (char*)this->final_device_buffer + transfer_task.device_offset;
-            if (gpu_recorder)
-                gpu_recorder->begin(next_submission_msn % this->transfer_depth, transfer_task.tensor_id,
-                                    transfer_task.peer_rank, transfer_task.local_msn);
-            if (transfer_task.is_send) NCCL_CHECK(ncclSend(tensor_data, this->tensors[transfer_task.tensor_id].size,
-                ncclInt8, transfer_task.peer_rank, this->communicator, transfer_stream.stream));
-            else NCCL_CHECK(ncclRecv(tensor_data, this->tensors[transfer_task.tensor_id].size,
-                ncclInt8, transfer_task.peer_rank, this->communicator, transfer_stream.stream));
-            if (gpu_recorder) gpu_recorder->end(next_submission_msn % this->transfer_depth);
-            CUDA_CHECK(cudaEventRecord(slot.completion.event, transfer_stream.stream));
-            ++next_submission_msn;
-            made_progress = true;
+        if (queue.submitted - queue.completed == this->transfer_depth) return made_progress;
+        size_t index = queue.submitted % this->transfer_depth;
+        auto &slot = queue.slots[index];
+        if (!submissions.pop(slot.task)) return made_progress;
+        const auto &task = slot.task;
+        auto stream = queue.stream.stream;
+        void *source = static_cast<char*>(this->final_device_buffer) + task.device_offset;
+        size_t size = this->tensors[task.tensor_id].size;
+        if (queue.recorder) queue.recorder->begin(index, task.tensor_id, task.peer_rank, task.operation_id);
+        if (this->one_sided()) {
+            if (task.is_send) NCCL_CHECK(ncclPutSignal(source, size, task.peer_rank, this->transfer_window,
+                                                      task.destination_offset, this->communicator, stream));
+            else NCCL_CHECK(ncclWaitSignal(task.peer_rank, this->communicator, stream));
+        } else {
+            if (task.operation_id != queue.submitted) throw std::logic_error("out-of-order NCCL MSN");
+            if (task.is_send) NCCL_CHECK(ncclSend(source, size, ncclInt8, task.peer_rank, this->communicator, stream));
+            else NCCL_CHECK(ncclRecv(source, size, ncclInt8, task.peer_rank, this->communicator, stream));
+        }
+        if (queue.recorder) queue.recorder->end(index);
+        CUDA_CHECK(cudaEventRecord(slot.completion.event, stream));
+        ++queue.submitted;
+        return true;
+    };
+
+    while (!this->worker_stop_requested && !this->pipeline_failed) {
+        bool made_progress;
+        if (waits) {
+            made_progress = progress(transfers, this->transfer_send_queue);
+            made_progress |= progress(*waits, this->transfer_recv_queue);
+        } else {
+            made_progress = progress(transfers, this->transfer_send_recv_queue);
         }
         if (!made_progress) std::this_thread::yield();
     }
-    if (gpu_recorder) gpu_recorder->finish();
+    if (transfers.recorder) transfers.recorder->finish();
+    if (waits && waits->recorder) {
+        // Calibrate each stream against its own origin before merging logs.
+        waits->recorder->finish();
+        auto &log = this->recorder->transfer;
+        log.insert(log.end(), wait_log.begin(), wait_log.end());
+    }
 }
 
 void Loader::run_device_manager() {
@@ -523,6 +602,12 @@ void Loader::run_device_manager() {
     std::map<size_t, DeviceTensorState> device_tensors;
     std::deque<StagingCopyTask> copies_awaiting_device_memory;
     std::deque<ControlMessage> pending_transfer_requests;
+    struct PeerState {
+        int64_t next_put = 0, next_wait = 0;
+        std::map<int64_t, ControlMessage> written;
+    };
+    vector<PeerState> peers(this->one_sided() ? this->world_size : 0);
+    int64_t nccl_one_sided_next_trace_id = 0;
     std::map<int64_t, ControlMessage> transfer_grants_by_msn;
     int64_t next_submission_msn = 0;
     size_t pending_transfer_count = 0;
@@ -578,40 +663,10 @@ void Loader::run_device_manager() {
         }
         return made_progress;
     };
-    auto process_transfers = [&]() {
-        bool made_progress = false;
-        RankTransferTask completed_transfer;
-        while (this->transfer_completion_queue.pop(completed_transfer)) {
-            if (completed_transfer.is_send) device_tensors.at(completed_transfer.tensor_id).forwarding_reference_released = true;
-            else deliver_and_forward_tensor(completed_transfer.tensor_id);
-            --pending_transfer_count;
-            made_progress = true;
-        }
-        made_progress |= release_unused_tensors();
-
-        ControlMessage control_message;
-        while (this->loader_to_device_manager_control.pop(control_message)) {
-            if (control_message.kind == TRANSFER_REQUEST) pending_transfer_requests.push_back(control_message);
-            else if (control_message.kind == TRANSFER_MSN_GRANT) {
-                int64_t local_msn = this->rank == control_message.source_rank ? control_message.source_msn : control_message.destination_msn;
-                if (local_msn < next_submission_msn || !transfer_grants_by_msn.emplace(local_msn, control_message).second)
-                    throw std::logic_error("duplicate or stale MSN grant");
-            } else throw std::logic_error("unexpected CUDA control message");
-            made_progress = true;
-        }
-        // Try remote requests before local copies, preventing continuous local
-        // IO from starving a tensor that already occupies an upstream buffer.
-        for (auto it = pending_transfer_requests.begin(); it != pending_transfer_requests.end();) {
-            if (try_allocate_device_tensor(it->tensor_id, it->buffer_phase, it->origin_rank)) {
-                auto msn_request = *it;
-                msn_request.kind = TRANSFER_MSN_REQUEST;
-                // A numbered message already has both buffers reserved and its
-                // source data ready. Allocation must never block an MSN window.
-                this->scheduler_to_loader.push({this->msn_allocator_rank(), msn_request});
-                it = pending_transfer_requests.erase(it);
-                made_progress = true;
-            } else ++it;
-        }
+    auto queue_nccl_two_sided = [&](const ControlMessage &message) {
+        const int64_t local_msn = this->rank == message.source_rank ? message.source_msn : message.destination_msn;
+        if (local_msn < next_submission_msn || !transfer_grants_by_msn.emplace(local_msn, message).second)
+            throw std::logic_error("duplicate or stale MSN grant");
         // Only a gap in the local MSN sequence delays submission.
         while (!transfer_grants_by_msn.empty() && transfer_grants_by_msn.begin()->first == next_submission_msn) {
             const auto &grant = transfer_grants_by_msn.begin()->second;
@@ -620,13 +675,115 @@ void Loader::run_device_manager() {
             if (this->recorder) {
                 this->recorder->device.mark(is_send ? "send" : "recv", tensor_id, next_submission_msn, grant.global_msn);
             }
-            this->transfer_submission_queue.push({tensor_id, device_tensors.at(tensor_id).device_offset,
+            this->transfer_send_recv_queue.push({tensor_id, device_tensors.at(tensor_id).device_offset,
                 static_cast<int>(is_send ? grant.destination_rank : grant.source_rank), is_send, next_submission_msn});
             transfer_grants_by_msn.erase(transfer_grants_by_msn.begin());
             ++next_submission_msn;
             ++pending_transfer_count;
+        }
+    };
+    auto queue_nccl_one_sided = [&](const ControlMessage &message) {
+        const bool put = message.kind == TRANSFER_READY;
+        int peer = put ? message.destination_rank : message.source_rank;
+        auto &state = peers.at(peer);
+        auto enqueue = [&](const ControlMessage &notification, int64_t next_transfer_id) {
+            size_t id = notification.tensor_id;
+            int64_t trace_id = this->recorder ? nccl_one_sided_next_trace_id++ : 0;
+            if (this->recorder) this->recorder->device.mark(put ? "put" : "wait", id, trace_id, next_transfer_id);
+            auto &queue = put ? this->transfer_send_queue : this->transfer_recv_queue;
+            queue.push({id, device_tensors.at(id).device_offset, peer, put, trace_id, next_transfer_id,
+                        static_cast<size_t>(notification.destination_offset)});
+            ++pending_transfer_count;
+        };
+
+        // Each READY reserves a distinct destination. Number puts in submission order.
+        if (put) {
+            enqueue(message, state.next_put++);
+            return;
+        }
+
+        // WaitSignal counts signals from this peer, so only WRITTEN needs reordering.
+        if (message.peer_sequence != state.next_wait) {
+            if (message.peer_sequence < state.next_wait || !state.written.emplace(message.peer_sequence, message).second)
+                throw std::logic_error("duplicate or stale WRITTEN notification");
+            return;
+        }
+        enqueue(message, state.next_wait++);
+        while (!state.written.empty() && state.written.begin()->first == state.next_wait) {
+            enqueue(state.written.begin()->second, state.next_wait++);
+            state.written.erase(state.written.begin());
+        }
+    };
+    auto process_transfer_completions = [&]() {
+        bool made_progress = false;
+        RankTransferTask completed_transfer;
+        while (this->transfer_completion_queue.pop(completed_transfer)) {
+            if (completed_transfer.is_send) {
+                if (this->one_sided()) {
+                    // WRITTEN follows CUDA event completion, never just the return
+                    // of ncclPutSignal. An earlier WaitSignal can block a future
+                    // put on the same communicator and deadlock a cycle of peers.
+                    int peer = completed_transfer.peer_rank;
+                    ControlMessage written{TRANSFER_WRITTEN, static_cast<int64_t>(completed_transfer.tensor_id),
+                                           this->rank, peer};
+                    written.peer_sequence = completed_transfer.peer_sequence;
+                    this->scheduler_to_loader.push({peer, written});
+                }
+                device_tensors.at(completed_transfer.tensor_id).forwarding_reference_released = true;
+            } else deliver_and_forward_tensor(completed_transfer.tensor_id);
+            --pending_transfer_count;
             made_progress = true;
         }
+        made_progress |= release_unused_tensors();
+        return made_progress;
+    };
+    auto process_transfer_controls = [&]() {
+        bool made_progress = false;
+        ControlMessage message;
+        while (this->loader_to_device_manager_control.pop(message)) {
+            if (message.kind == TRANSFER_REQUEST) {
+                pending_transfer_requests.push_back(message);
+            } else if (!this->one_sided() && message.kind == TRANSFER_MSN_GRANT) {
+                queue_nccl_two_sided(message);
+            } else if (this->one_sided() && (message.kind == TRANSFER_READY || message.kind == TRANSFER_WRITTEN)) {
+                queue_nccl_one_sided(message);
+            } else {
+                throw std::logic_error("unexpected CUDA control message");
+            }
+            made_progress = true;
+        }
+        return made_progress;
+    };
+    auto process_pending_transfer_requests = [&]() {
+        bool made_progress = false;
+        // Try remote requests before local copies, preventing continuous local
+        // IO from starving a tensor that already occupies an upstream buffer.
+        for (auto it = pending_transfer_requests.begin(); it != pending_transfer_requests.end();) {
+            if (!try_allocate_device_tensor(it->tensor_id, it->buffer_phase, it->origin_rank)) {
+                ++it;
+                continue;
+            }
+            auto request = *it;
+            if (this->one_sided()) {
+                request.kind = TRANSFER_READY;
+                request.destination_offset = device_tensors.at(request.tensor_id).device_offset;
+                this->scheduler_to_loader.push({static_cast<int>(request.source_rank), request});
+            } else {
+                // A numbered message already has both buffers reserved and its
+                // source data ready. Allocation must never block an MSN window.
+                request.kind = TRANSFER_MSN_REQUEST;
+                this->scheduler_to_loader.push({this->msn_allocator_rank(), request});
+            }
+            it = pending_transfer_requests.erase(it);
+            made_progress = true;
+        }
+        return made_progress;
+    };
+    auto process_transfers = [&]() {
+        bool made_progress = false;
+        made_progress |= process_transfer_completions();
+        made_progress |= process_transfer_controls();
+        made_progress |= process_pending_transfer_requests();
         return made_progress;
     };
 
@@ -674,7 +831,7 @@ void Loader::run_coordinator() {
     std::unique_ptr<MessageSequencer> transfer_msn_allocator;
     if (this->rank == claim_rank)
         global_tensor_tasks = std::make_unique<TensorTaskPool>(this->tensors, this->world_size);
-    if (this->rank == this->msn_allocator_rank())
+    if (!this->one_sided() && this->rank == this->msn_allocator_rank())
         transfer_msn_allocator = std::make_unique<MessageSequencer>(this->world_size);
     std::deque<ControlMessage> local_control_messages;
     std::set<int> drained_ranks;
@@ -682,7 +839,8 @@ void Loader::run_coordinator() {
     auto trace_control = [&](const char *event, const ControlMessage &message, int recipient) {
         if (message.kind == TENSOR_CLAIM_REQUEST ||
             (message.kind == TENSOR_CLAIM_RESPONSE && message.tensor_id >= 0) ||
-            message.kind == TRANSFER_REQUEST || message.kind == TRANSFER_MSN_REQUEST || message.kind == TRANSFER_MSN_GRANT)
+            message.kind == TRANSFER_REQUEST || message.kind == TRANSFER_MSN_REQUEST || message.kind == TRANSFER_MSN_GRANT ||
+            message.kind == TRANSFER_READY || message.kind == TRANSFER_WRITTEN)
             this->recorder->coordinator.mark(event, message.tensor_id, message.kind, message.source_rank, recipient);
     };
     auto route_control_message = [&](int rank, ControlMessage control_message) {
@@ -723,7 +881,7 @@ void Loader::run_coordinator() {
                     }
                     break;
                 case TRANSFER_MSN_REQUEST: {
-                    if (this->rank != this->msn_allocator_rank()) throw std::logic_error("MSN request sent to the wrong rank");
+                    if (!transfer_msn_allocator) throw std::logic_error("MSN request sent to the wrong rank");
                     auto assigned_sequences = transfer_msn_allocator->allocate(control_message.source_rank, control_message.destination_rank);
                     control_message.kind = TRANSFER_MSN_GRANT;
                     control_message.source_msn = assigned_sequences.source;
@@ -733,7 +891,7 @@ void Loader::run_coordinator() {
                     route_control_message(control_message.destination_rank, control_message);
                     break;
                 }
-                case TRANSFER_REQUEST: case TRANSFER_MSN_GRANT:
+                case TRANSFER_REQUEST: case TRANSFER_MSN_GRANT: case TRANSFER_READY: case TRANSFER_WRITTEN:
                     this->loader_to_device_manager_control.push(control_message);
                     break;
                 case RANK_DONE:

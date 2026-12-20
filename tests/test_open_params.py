@@ -31,6 +31,7 @@ def make_loader(process_group, device):
     loader.chunk_size = 1 << 23
     loader.io_depth = 2
     loader.backend = impl.Backend.URING
+    loader.transfer_backend = impl.TransferBackend.NCCL_TWO_SIDED
     loader.tensor_ranges = [(0, 128, 1 << 32), (1, 128, 128)]
     loader.tensor_keep = [True, False]
     return loader
@@ -96,6 +97,7 @@ def exercise_distributed(backend):
 
         changes = [
             ('buffer_size', 1 << 27), ('chunk_size', 1 << 22),
+            ('transfer_backend', impl.TransferBackend.NCCL_ONE_SIDED),
             ('io_depth', 3), ('backend', impl.Backend.AIO),
             # Only the upper 32 bits differ, so truncating ranges would miss this.
             ('tensor_ranges', [(0, 128, 0), (1, 128, 128)]),

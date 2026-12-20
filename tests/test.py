@@ -55,6 +55,11 @@ def parse_args():
         help='Optional load group size value (integer). If not set, the default value is the same as the world size.'
     )
     parser.add_argument(
+        '--transfer-backend',
+        choices=['NCCL_TWO_SIDED', 'NCCL_ONE_SIDED'],
+        help='Override the InstantTensor rank-to-rank transfer backend.'
+    )
+    parser.add_argument(
         '--checksum',
         action='store_true',
         help='Compute checksum of the tensors'
@@ -173,8 +178,12 @@ def safetensors_iterator(files):
 
 def instanttensor_iterator(files, device, process_group):
     global t_open, t_close, t_keys, t_first
+    options = {}
+    if args.transfer_backend:
+        from instanttensor import TransferBackend
+        options['transfer_backend'] = TransferBackend[args.transfer_backend]
     t_open_record = time.perf_counter()
-    with instant_safe_open(files, framework='pt', device=device, process_group=process_group, copy=False) as f:
+    with instant_safe_open(files, framework='pt', device=device, process_group=process_group, copy=False, **options) as f:
         t_open += time.perf_counter() - t_open_record
         for name, tensor in f.tensors():
             yield name, tensor

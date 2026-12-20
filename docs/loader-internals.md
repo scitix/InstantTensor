@@ -8,7 +8,7 @@ storage reads, GPU operations, scheduling and completion tracking.
 ## Tasks and selection
 
 All ranks have identical file layouts and metadata. Python checks page size,
-IO configuration, explicit pool sizes and a SHA-256 digest of tensor file
+IO configuration, transfer backend, explicit pool sizes and a SHA-256 digest of tensor file
 ranges before gathering selection masks. Selection masks may differ: an
 all-gather determines each tensor's sorted target ranks. Global size statistics
 count the selected union once. Default pool sizes are deterministic from these
@@ -84,16 +84,16 @@ flowchart LR
     CUDA -->|copy job| H2D[H2D / D2D worker]
     H2D -->|staging release| IO
     H2D -->|GPU completion| CUDA
-    CUDA -->|send / receive| NCCL[NCCL worker]
+    CUDA -->|send / receive or put / wait| NCCL[NCCL worker]
     NCCL -->|GPU completion| CUDA
     CUDA -->|ready tensor| Python
     CUDA <-->|control records| Loader
     Loader <-->|queues| Gloo[Gloo send / receive workers]
 ```
 
-Rank zero handles tensor claims and coordinates global completion. The last
-rank in the group (`world_size - 1`) assigns transfer MSNs. A single rank
-performs both roles when loading alone.
+Rank zero handles tensor claims and coordinates global completion. Only
+two-sided transfers use the last rank in the group (`world_size - 1`) to
+assign message sequence numbers (MSNs).
 The IO thread alone owns the staging allocator and backend submit/poll calls.
 The CUDA manager owns the final-device allocator and tensor forwarding state.
 Two additional native workers isolate copy and NCCL submission, which can block
@@ -105,7 +105,7 @@ inside the runtime even though their APIs submit asynchronous work.
 | `run_storage_io` | Storage reads and staging allocation/reclamation |
 | `run_device_manager` | Final-device allocation, user delivery and forwarding dependencies |
 | `run_staging_to_device_copy` | Local H2D or D2D copies from staging to final tensor storage |
-| `run_p2p_transfer` | NCCL send/receive between ranks |
+| `run_p2p_transfer` | NCCL send/receive or put/wait between ranks |
 
 Channels name their producer, consumer and payload, such as
 `staging_copy_to_io_buffer_releases` and
@@ -189,7 +189,7 @@ payloads into 16 MiB operations, with two in flight. It reports completion to
 the CUDA manager and returns staging memory to IO only after a CUDA event
 confirms the last copy has finished reading it.
 
-## Forwarding and MSN ordering
+## Forwarding and transfer backends
 
 A tensor initially enters b0 on its storage-reading rank. Demanders form an
 increasing-rank ring. The tensor visits each demander once, stopping before it
@@ -197,12 +197,13 @@ returns to its origin. On the sole high-to-low transition the destination uses
 b1; later hops remain in b1. This makes buffer dependencies increase rank within
 each phase, with only b0-to-b1 crossings, preventing a circular allocation wait.
 
-The caller's NCCL communicator is borrowed for two-sided send/receive operations.
-Only the Gloo control context is newly created. The session-ID collective on the
-parent group initializes its communicator before the pointer is borrowed; no
-additional NCCL group or warmup is needed. Loading has exclusive use of this
-communicator until close, since unrelated operations would not follow the MSN
-ordering protocol.
+Both backends borrow the caller's NCCL communicator exclusively until close.
+The session-ID collective on the parent group initializes the communicator
+before the pointer is borrowed. Python creates a dedicated Gloo context for
+control messages. A single-rank loader skips inter-rank transfers and window
+registration.
+
+### Two-sided send and receive (default)
 
 Once the source data is ready, the sender issues a `TRANSFER_REQUEST`.
 The receiver reserves its target buffer and sends a `TRANSFER_MSN_REQUEST`
@@ -220,6 +221,33 @@ Each rank follows the same global order restricted to its own transfers, so
 ordering dependencies cannot form a cycle. Disjoint endpoint pairs may proceed
 concurrently. Both buffers and the source data must be ready before numbering,
 and every numbered transfer must run.
+
+### One-sided put and wait
+
+Every rank allocates its final device pool with `ncclMemAlloc`. After all
+ranks report successful local initialization, they register equal-sized
+`NCCL_WIN_COLL_SYMMETRIC` windows in the same collective order. The source
+address and destination offset can differ. NCCL 2.29 registers an internal
+signal window on first RMA use, so every rank signals itself and consumes
+that signal during setup, including ranks with no tensors to forward.
+
+1. The sender issues `TRANSFER_REQUEST` once its tensor is ready.
+2. The receiver reserves a slot and replies with `TRANSFER_READY` and its byte offset.
+3. The sender queues each put immediately as READY arrives and assigns a
+   sequence number per destination in put submission order. Empty tensors use
+   `ncclSignal` in place of `ncclPutSignal`. After CUDA event completion the
+   sender releases its forwarding reference and sends `TRANSFER_WRITTEN`
+   carrying that sequence number.
+4. The receiver buffers out-of-order WRITTEN notifications per source so
+   waits follow the sender's put order. After
+   `ncclWaitSignal` completes on the GPU, it delivers or forwards the tensor.
+
+One worker submits both directions on separate streams with two operations
+in flight per stream. The current NCCL implementation serializes these
+operations on the same communicator. Posting waits before the corresponding
+puts complete can block a put needed to break a cycle. The two streams allow
+independent progress if a future NCCL implementation supports it. Normal close
+deregisters the window after global drain and before freeing the pool.
 
 ## Delivery, reclamation and close
 

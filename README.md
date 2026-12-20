@@ -87,7 +87,14 @@ InstantTensor can use a `torch.distributed` NCCL process group to coordinate loa
 
 Loading exclusively borrows that group's NCCL communicator until the context
 closes. Do not run other communication on the group during loading. Normal close
-preserves the group; a runtime abort makes it unusable.
+preserves the group. A runtime abort makes it unusable.
+
+Transfers default to `TransferBackend.NCCL_TWO_SIDED` (send/receive).
+To use one-sided writes, import `TransferBackend` from `instanttensor` and pass
+`transfer_backend=TransferBackend.NCCL_ONE_SIDED` on every rank. This mode
+requires NCCL 2.29 or newer and a communicator with symmetric window and host
+RMA support. An unsupported configuration fails at open. The storage `backend`
+is independent of the transfer backend.
 
 Passing all files in a single `safe_open` call lets the backend plan reads across files and typically provides higher throughput than loading each file separately. This applies to both single-GPU and distributed loading.
 
@@ -295,13 +302,13 @@ python -m instanttensor.trace ./traces/"$SESSION_ID" -o timeline.html
 Each open gets its own session ID. For distributed loads, collect all
 `rank_*.json` files in the same directory. Cross-host alignment relies on
 synchronized system clocks. The report shows rank-local IO, GPU copies, NCCL,
-control messages and user consumption. The task pool manager and MSN manager
-have separate lanes for tensor claims and sequence number allocation. Each
-control lane shows TX above RX.
+control messages and user consumption. Tensor claims have a task pool manager
+lane. Two-sided transfers also have an MSN manager lane. One-sided transfers
+show READY and WRITTEN messages between peers. Each control lane shows TX above RX.
 
 Select any combination of ranks and operations to compare them on a shared
 time axis. Use **Only** to isolate one item, then check others to add them.
-The **NCCL** checkbox toggles both send and receive. Hover over **Staging** or
+The **NCCL** checkbox toggles both directions. Hover over **Staging** or
 **Device slot** to see live tensor counts, payload bytes and allocated bytes
 including padding. Click a tensor to inspect chunks, transfers and the
 physical ranks behind each message.

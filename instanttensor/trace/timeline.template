@@ -145,7 +145,8 @@ Staging and Device slot count only live allocations in the selected pool. Payloa
 IO spans run from first chunk submission to final completion observation, including retries. Synchronous backends also show worker execution.</p>
 <p>GPU intervals use timing events on the operation stream. Their position on the host clock is estimated from submission and completion bounds.
 NCCL intervals include waits for peers. Control timestamps mark the Gloo send call and receive wait return, or local routing and dispatch.
-The task pool manager assigns tensors on rank 0. The MSN manager allocates message sequence numbers on the last rank.
+The task pool manager assigns tensors on rank 0. Two-sided transfers use the last rank as the MSN manager.
+One-sided transfers use a FIFO sequence per directed peer pair. WRITTEN follows put completion and enables the matching wait.
 Each control lane shows outgoing messages above incoming messages. Arrows connect the two endpoints, including local exchanges.</p>
 <p>User consumption runs from the iterator yield until iteration resumes or the loader closes, including stream synchronization for borrowed views.
 With copy=True the loader can release its buffer before user consumption. Shaded intervals can overlap. Narrow events have a minimum display width.</p>
@@ -205,9 +206,12 @@ function table(headers, rows) {
 function metric(label, value) {
     return '<div class="metric">'+label+'<strong>'+value+'</strong></div>';
 }
+const oneSided=data.ranks[0].transfer_backend==='NCCL_ONE_SIDED';
+if(oneSided)$('sort').querySelector('[value="msn"]').remove();
 const kinds = {
     stage:['Staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
     send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
+    put:['NCCL PutSignal','#7345b6'],wait:['NCCL WaitSignal','#9a5ace'],
     ready:['Ready','#455787'],user:['User consumption','#df6226'],device:['Device slot','#99aebe'],
     tx:['Control TX','#c18700'],rx:['Control RX','#d34376']
 };
@@ -282,10 +286,10 @@ function picker(id,title,options) {
         checks.push([input,values]);
         panel.append(row);
     }
-    const nccl=keys.filter(k=>k==='send'||k==='recv');
+    const nccl=keys.filter(k=>['send','recv','put','wait'].includes(k));
     for(const [key,label] of options) {
-        if(nccl.length===2&&key==='send')choice('NCCL',nccl);
-        choice(label,[key],nccl.length===2&&nccl.includes(key));
+        if(nccl.length>1&&key===nccl[0])choice('NCCL',nccl);
+        choice(label,[key],nccl.length>1&&nccl.includes(key));
     }
     panel.onbeforetoggle=e=>{
         if(e.newState!=='open')return;
@@ -307,10 +311,10 @@ const selectedOps=picker('channel','Operations',operationOptions);
 $('session').textContent = 'Session '+data.session;
 $('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+' · '+data.rows.length+' tensors';
 $('metrics').innerHTML = metric('Unique payload', bytes(data.rows.reduce((n,t)=>n+t.size,0)))+
-    metric('Transfers',data.rows.reduce((n,t)=>n+t.gpu.filter(op=>op.kind==='send').length,0))+
+    metric('Transfers',data.rows.reduce((n,t)=>n+t.gpu.filter(op=>op.kind==='send'||op.kind==='put').length,0))+
     metric('Session span',fmt(maxTime,2)+' ms');
-$('config').innerHTML = table(['Rank','Host','Device','Backend','IO depth','Chunk','Staging','Device pool','Copy','Open to close (ms)'],
-    data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
+$('config').innerHTML = table(['Rank','Host','Device','IO backend','Transfer backend','IO depth','Chunk','Staging','Device pool','Copy','Open to close (ms)'],
+    data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.transfer_backend??"NCCL_TWO_SIDED",r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
         bytes(r.device_buffer_size),r.copy,fmt(r.stop-r.start)]));
 if (data.rows.some(row=>row.owner===0&&!row.messages.some(m=>m.sender==='pool'))) {
     $('info').textContent += ' · This trace lacks local task claims on R0.';
@@ -662,11 +666,12 @@ function diagram(lanes,messages=[]) {
     return '<div class="scroll"><svg style="width:'+width+'px;height:'+(lanes.length*22+32)+'px">'+svg+'</svg></div>';
 }
 const messagePath = m=>laneName(m.sender)+' → '+laneName(m.receiver);
-// A hop has one request, one MSN request and two independent grants.
+// A transfer hop uses either READY/WRITTEN or the two MSN grants.
 // Use the data sender instead of timestamp proximity to pair forwarded hops.
 function controlFlow(row) {
     const labels={TENSOR_CLAIM_REQUEST:'Claim request', TENSOR_CLAIM_RESPONSE:'Claim response',
-        TRANSFER_REQUEST:'Transfer request', TRANSFER_MSN_REQUEST:'MSN request', TRANSFER_MSN_GRANT:'MSN grant'};
+        TRANSFER_REQUEST:'Transfer request', TRANSFER_READY:'Ready', TRANSFER_WRITTEN:'Written',
+        TRANSFER_MSN_REQUEST:'MSN request', TRANSFER_MSN_GRANT:'MSN grant'};
     const node=m=>{
         const label=labels[m.kind];
         const path=messagePath(m)+(m.src===m.dst?' (local)':'');
@@ -680,9 +685,16 @@ function controlFlow(row) {
     const claim=row.messages.find(m=>m.kind==='TENSOR_CLAIM_REQUEST');
     const response=row.messages.find(m=>m.kind==='TENSOR_CLAIM_RESPONSE');
     if(claim&&response)flows.push('<div class="flow"><div>Assignment</div>'+node(claim)+next+node(response)+'</div>');
-    for(const op of row.gpu.filter(op=>op.kind==='send')) {
+    for(const op of row.gpu.filter(op=>op.kind==='send'||op.kind==='put')) {
         const messages=row.messages.filter(m=>m.transfer_src===op.rank);
         const request=messages.find(m=>m.kind==='TRANSFER_REQUEST');
+        if(op.kind==='put') {
+            const ready=messages.find(m=>m.kind==='TRANSFER_READY');
+            const written=messages.find(m=>m.kind==='TRANSFER_WRITTEN');
+            if(request&&ready&&written)flows.push('<div class="flow"><div>R'+escapeHTML(op.rank)+' → R'+escapeHTML(op.peer)+
+                '<small>Peer sequence '+escapeHTML(op.peer_sequence)+'</small></div>'+node(request)+next+node(ready)+next+node(written)+'</div>');
+            continue;
+        }
         const msn=messages.find(m=>m.kind==='TRANSFER_MSN_REQUEST');
         const grants=[op.rank,op.peer].map(r=>messages.find(m=>m.kind==='TRANSFER_MSN_GRANT'&&m.dst===r));
         if(!request||!msn||grants.some(m=>!m))continue;
@@ -720,9 +732,10 @@ function inspect(index) {
     section('Control messages',['Message','Path','Transport','Routed','Sent','Send returned','Received','Dispatched','Elapsed (μs)'],
         row.messages.map(m=>[m.kind,messagePath(m),m.src===m.dst?'R'+m.src+' local':'R'+m.src+' → R'+m.dst+' Gloo',
             ...[m.route,m.tx,m.returned,m.rx,m.dispatch].map(v=>fmt(v,5)),fmt((m.rx-m.tx)*1000,2)]));
-    section('GPU operations',['Stream','Size','Offset / peer','Local MSN','Global MSN','Queued','CPU submit','CPU return','GPU start','GPU stop','CPU observed completion','GPU (μs)'],
+    const sequenceHeaders=oneSided?['Peer sequence']:['Local MSN','Global MSN'];
+    section('GPU operations',['Stream','Size','Offset / peer',...sequenceHeaders,'Queued','CPU submit','CPU return','GPU start','GPU stop','CPU observed completion','GPU (μs)'],
         row.gpu.map(o=>['R'+o.rank+' · '+kinds[o.kind][0],bytes(o.size),o.peer==null?o.offset:'R'+o.peer,
-            o.local??'—',o.msn??'—',...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
+            ...(oneSided?[o.peer_sequence??'—']:[o.local??'—',o.msn??'—']),...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
     section('Memory and consumption',['Rank','Device allocated','Ready','Yielded to caller','Iterator resumed','Consumption end','Device released'],
         ranks.filter(r=>row.events.some(e=>e[0]===r&&e[1]==='device')).map(r=>{
             const event=k=>row.events.find(e=>e[0]===r&&e[1]===k)||[];

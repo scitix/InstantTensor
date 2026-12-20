@@ -5,8 +5,10 @@ from pathlib import Path
 
 # Wire values of ControlKind in loader.hpp.
 CLAIM_REQUEST, CLAIM_RESPONSE, TRANSFER_REQUEST, MSN_REQUEST, MSN_GRANT = 1, 2, 3, 4, 5
+TRANSFER_READY, TRANSFER_WRITTEN = 10, 11
 MESSAGE_NAMES = {
     CLAIM_REQUEST: 'TENSOR_CLAIM_REQUEST', CLAIM_RESPONSE: 'TENSOR_CLAIM_RESPONSE',
+    TRANSFER_READY: 'TRANSFER_READY', TRANSFER_WRITTEN: 'TRANSFER_WRITTEN',
     TRANSFER_REQUEST: 'TRANSFER_REQUEST', MSN_REQUEST: 'TRANSFER_MSN_REQUEST', MSN_GRANT: 'TRANSFER_MSN_GRANT',
 }
 MANAGER_SENDER = {CLAIM_RESPONSE: 'pool', MSN_GRANT: 'msn'}
@@ -126,7 +128,7 @@ def collect(directory):
                 row['events'].append([rank, 'device', allocated.pop(index), ms(timestamp)])
             elif kind == 'ready':
                 row['events'].append([rank, 'ready', ms(timestamp), ms(timestamp)])
-            elif kind in ('send', 'recv'):
+            elif kind in ('send', 'recv', 'put', 'wait'):
                 transfers[x] = (kind, ms(timestamp), y)
         for stream in ('copy', 'transfer'):
             for index, submit, enqueued, start, stop, observed, x, y in record[stream]:
@@ -137,8 +139,12 @@ def collect(directory):
                     kind = 'd2d' if record['config']['backend'] in ('CUFILE', 'FGDS') else 'h2d'
                     info = dict(offset=x, size=y)
                 else:
-                    kind, queued, msn = transfers[y]
-                    info = dict(peer=x, local=y, msn=msn, queued=queued, size=row['size'])
+                    kind, queued, sequence = transfers[y]
+                    info = dict(peer=x, queued=queued, size=row['size'])
+                    if kind in ('put', 'wait'):
+                        info.update(peer_sequence=sequence)
+                    else:
+                        info.update(local=y, msn=sequence)
                 row['gpu'].append(dict(rank=rank, kind=kind, submit=ms(submit), enqueued=ms(enqueued),
                                        start=ms(start), stop=ms(stop), observed=ms(observed), **info))
                 row['events'].append([rank, kind, ms(start), ms(stop)])

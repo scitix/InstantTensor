@@ -83,6 +83,17 @@ class Backend(Enum):
 del _backend_values
 
 
+_transfer_backend_values = _C.transfer_backend_values()
+
+
+class TransferBackend(Enum):
+    NCCL_TWO_SIDED = _transfer_backend_values["NCCL_TWO_SIDED"]
+    NCCL_ONE_SIDED = _transfer_backend_values["NCCL_ONE_SIDED"]
+
+
+del _transfer_backend_values
+
+
 class BackendPolicy(Enum):
     BUFFERED = "BUFFERED"
 
@@ -479,6 +490,10 @@ class safe_open:
             tensor selections and local GPU indices. Loading exclusively borrows
             its NCCL communicator until close; do not use this group for other
             communication during loading. A runtime abort invalidates the group.
+        transfer_backend: Rank-to-rank GPU transport. Defaults to
+            ``TransferBackend.NCCL_TWO_SIDED`` (send/receive). Select
+            ``TransferBackend.NCCL_ONE_SIDED`` for put/wait on a communicator
+            supporting NCCL symmetric windows and host RMA. Ignored for a single rank.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
             from tensor sizes, chunk size, IO depth and the memory budget.
             Must be page aligned. Uses pinned host memory, or device memory with CUFILE/FGDS.
@@ -527,6 +542,7 @@ class safe_open:
             device: Union[int, str, torch.device], process_group=None, *,
             buffer_size: Optional[int]=None, staging_buffer_size: Optional[int]=None, device_buffer_size: Optional[int]=None, chunk_size: Optional[int]=None, io_depth: Optional[int]=None,
             max_free_mem_usage: Optional[float]=None, load_now: bool = True, copy: bool = True, backend: BackendCandidates = None,
+            transfer_backend: TransferBackend = TransferBackend.NCCL_TWO_SIDED,
             tensor_filter: Optional[list[str]] = None,
             tensor_name_match_mode: Literal["exact", "glob", "regex"] = "glob"):
         """Initialize the safe_open context manager.
@@ -558,6 +574,9 @@ class safe_open:
         self.device = device
         self.device_idx = device.index
         self.process_group = process_group
+        if not isinstance(transfer_backend, TransferBackend):
+            raise ValueError("transfer_backend must be a TransferBackend")
+        self.transfer_backend = transfer_backend
 
         self.transport = None
         self.tensor_ranges = []
@@ -764,7 +783,7 @@ class safe_open:
         values = [os.sysconf('SC_PAGE_SIZE'), self.buffer_size, self.chunk_size,
                   self.io_depth, self.backend.value]
         values.extend(struct.unpack('<4q', hashlib.sha256(ranges.tobytes()).digest()))
-        values.append(self.staging_buffer_size)
+        values.extend((self.staging_buffer_size, self.transfer_backend.value))
 
         rows = torch.empty((self.world_size, len(values)), dtype=torch.int64, device=self.device)
         record = rows[self.rank]
@@ -773,7 +792,8 @@ class safe_open:
         records = rows.tolist()
         fields = [('page_size', 0, 1), ('buffer_size', 1, 2), ('chunk_size', 2, 3),
                   ('io_depth', 3, 4), ('backend', 4, 5),
-                  ('tensor_ranges', 5, 9), ('staging_buffer_size', 9, 10)]
+                  ('tensor_ranges', 5, 9), ('staging_buffer_size', 9, 10),
+                  ('transfer_backend', 10, 11)]
         mismatched = [name for row in records[1:] if row != records[0]
                       for name, start, end in fields if row[start:end] != records[0][start:end]]
         if mismatched:
@@ -790,30 +810,45 @@ class safe_open:
             from instanttensor.trace._recorder import TraceSession
             self.trace = TraceSession(directory, self.transport)
         communicator = self.transport.communicator if self.transport is not None else 0
-        error = None
-        try:
-            self.loader_handle = _C.Loader(
-                self.filename, self.device_idx, self.rank, self.world_size, communicator,
-                self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
-                self.chunk_size, self.io_depth, self.backend.value,
-                self.tensor_ranges, self.tensor_target_ranks, self.trace is not None)
-        except Exception as exc:
-            error = exc
-        if self.world_size > 1:
+
+        def check_initialization(error):
+            if self.world_size == 1:
+                if error is not None:
+                    raise error
+                return
             success = torch.tensor(int(error is None), dtype=torch.int32, device=self.device)
             dist.all_reduce(success, op=dist.ReduceOp.MIN, group=self.process_group)
             if not success.item():
+                detail = f": {error}" if error is not None else " on another rank"
+                raise RuntimeError("Distributed loader initialization failed" + detail) from error
+
+        try:
+            error = None
+            try:
+                self.loader_handle = _C.Loader(
+                    self.filename, self.device_idx, self.rank, self.world_size, communicator,
+                    self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
+                    self.chunk_size, self.io_depth, self.backend.value, self.tensor_ranges,
+                    self.tensor_target_ranks, self.trace is not None, self.transfer_backend.value)
+            except Exception as exc:
+                error = exc
+            check_initialization(error)
+            if self.world_size > 1 and self.transfer_backend == TransferBackend.NCCL_ONE_SIDED:
+                # Registration is collective. Enter it only after every rank has a pool.
+                try:
+                    self.loader_handle.register_transfer_window()
+                except Exception as exc:
+                    error = exc
+                check_initialization(error)
+        except Exception:
+            try:
                 if self.loader_handle is not None:
-                    self.loader_handle.fail("Another rank failed to initialize its loader")
-                    try:
-                        self.loader_handle.close()
-                    except RuntimeError:
-                        pass
-                self.transport.close()
+                    self.loader_handle.cancel_open()
+            finally:
                 self.loader_handle = None
-                raise RuntimeError("Distributed loader initialization failed") from error
-        elif error is not None:
-            raise error
+                if self.transport is not None:
+                    self.transport.close()
+            raise
         if self.transport is not None:
             self.transport.start(self.loader_handle)
         self.open_seconds = time.perf_counter() - open_started_at

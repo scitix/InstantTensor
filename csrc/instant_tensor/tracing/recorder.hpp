@@ -41,7 +41,7 @@ struct alignas(64) ReadTiming {
 struct GPUOperation {
     size_t tensor_id;
     int64_t submitted, enqueued, start, stop, observed;
-    // Copy offset and length, or peer rank and local MSN.
+    // Copy offset and length, or peer rank and local transfer ID.
     int64_t arg0, arg1;
 };
 
