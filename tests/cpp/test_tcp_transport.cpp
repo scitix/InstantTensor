@@ -1,5 +1,6 @@
 #include <instant_tensor/pipeline/tcp_transport.hpp>
 #include <cassert>
+#include <numeric>
 #include <thread>
 
 using namespace instanttensor;
@@ -53,7 +54,7 @@ static void test_lazy_connections() {
     std::vector<TCPEndpoint> endpoints{local.endpoint(), delayed.endpoint(), fast.endpoint(), unused.endpoint()};
     ControlOutbox outbox(true);
     Channel<ControlMessage> inbox;
-    TCPTransport transport(0, local.fd, magic, endpoints, nullptr);
+    TCPTransport transport(0, local.fd, magic, endpoints, nullptr, 32768);
     std::vector<int> destinations;
     std::thread worker([&] { destinations = transport.run(outbox, inbox, [] { assert(false); }, 0); });
 
@@ -99,12 +100,71 @@ static void test_lazy_connections() {
     for (int fd : {from_fast, from_delayed, to_local}) close(fd);
 }
 
+static void test_claim_frames() {
+    Listener local, remote;
+    std::vector<TCPEndpoint> endpoints{local.endpoint(), remote.endpoint()};
+    ControlOutbox outbox(true);
+    Channel<ControlMessage> inbox;
+    std::vector<int64_t> ids(32768);
+    std::iota(ids.begin(), ids.end(), 0);
+    TCPTransport transport(0, local.fd, magic, endpoints, nullptr, ids.size());
+    std::thread worker([&] { transport.run(outbox, inbox, [] { assert(false); }, 0); });
+
+    int sender = local.dial();
+    write_record(sender, Hello{magic, 1});
+    assert((read_record<Hello>(sender) == Hello{magic, 0}));
+    // Pause in the middle of an ID while the opposite direction progresses.
+    write_record(sender, ControlMessage::claim_response(1, 0, {8, 3, 7}).pack());
+    int64_t suffix[] = {3, 7};
+    auto bytes = reinterpret_cast<const char*>(suffix);
+    assert(write(sender, bytes, 5) == 5);
+
+    // Queue enough variable-length frames to back up the sender's socket.
+    constexpr int frames = 24;
+    for (int i = 0; i < frames; ++i) outbox.push({1, ControlMessage::claim_response(0, 1, ids)});
+    int receiver = remote.accept_sender();
+    assert((read_record<Hello>(receiver) == Hello{magic, 0}));
+    write_record(receiver, Hello{magic, 1});
+    auto header = read_record<ControlPacket>(receiver);
+    ControlMessage message;
+    assert(!inbox.pop(message));
+    assert(write(sender, bytes + 5, 11) == 11);
+    write_record(sender, ControlMessage::claim_response(1, 0, {9}).pack());
+    write_record(sender, ControlMessage::claim_response(1, 0, {}).pack());
+    for (std::vector<int64_t> expected : std::vector<std::vector<int64_t>>{{8, 3, 7}, {9}, {}}) {
+        while (!inbox.pop(message)) std::this_thread::yield();
+        assert(message.kind == TENSOR_CLAIM_RESPONSE && message.claimed_tensor_ids == expected);
+    }
+    write_record(sender, ControlMessage{SHUTDOWN}.pack());
+    outbox.push({-1, {SHUTDOWN}});
+    std::vector<int64_t> tail(ids.size() - 1);
+    size_t length = tail.size() * sizeof(int64_t);
+    for (int i = 0; i < frames; ++i) {
+        if (i) header = read_record<ControlPacket>(receiver);
+        assert(header[0] == TENSOR_CLAIM_RESPONSE && header[1] == ids.front() && header[4] == ids.size());
+        assert(recv(receiver, tail.data(), length, MSG_WAITALL) == length);
+        assert(std::equal(tail.begin(), tail.end(), ids.begin() + 1));
+    }
+    assert(read_record<ControlPacket>(receiver)[0] == SHUTDOWN);
+    worker.join();
+    close(sender);
+    close(receiver);
+
+    // Reject an oversized header before allocating or waiting for a suffix.
+    try {
+        ControlMessage::unpack(header, ids.size() - 1);
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(std::string(error.what()).find("claim response length") != std::string::npos);
+    }
+}
+
 static void test_disconnect() {
     Listener local, remote;
     std::vector<TCPEndpoint> endpoints{local.endpoint(), remote.endpoint()};
     ControlOutbox outbox(true);
     Channel<ControlMessage> inbox;
-    TCPTransport transport(0, local.fd, magic, endpoints, nullptr);
+    TCPTransport transport(0, local.fd, magic, endpoints, nullptr, 32768);
     std::thread sender([&] {
         int fd = local.dial();
         write_record(fd, Hello{magic, 1});
@@ -122,5 +182,6 @@ static void test_disconnect() {
 
 int main() {
     test_lazy_connections();
+    test_claim_frames();
     test_disconnect();
 }

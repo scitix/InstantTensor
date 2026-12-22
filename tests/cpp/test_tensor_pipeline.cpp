@@ -68,6 +68,28 @@ public:
 }
 #include "../../csrc/instant_tensor/loader.cpp"
 
+static void test_staging_claims() {
+    nccl_binding::lib_handle = reinterpret_cast<void*>(2);
+    submissions = 0;
+    allow_first = false;
+    Loader loader({"unused"}, 0, 1, 2, 1, 16384, 32768, 12288, 4096, 2, Backend::MMAP,
+                  {{0, 0, 12288, {1}}, {0, 12288, 4096, {1}}});
+    MockControlTransport transport(loader);
+    auto first = transport.pop_outgoing().message;
+    assert(first.kind == TENSOR_CLAIM_REQUEST && first.claim_bytes == 16384);
+    transport.push_incoming(ControlMessage::claim_response(0, 1, {0, 1}));
+    // Both allocations must be charged even though the first read is still pending.
+    auto second = transport.pop_outgoing().message;
+    assert(second.kind == TENSOR_CLAIM_REQUEST && second.claim_bytes == 0);
+    transport.push_incoming(ControlMessage::claim_response(0, 1, {}));
+    allow_first = true;
+    for (int i = 0; i < 2; ++i) loader.release(loader.next().tensor_id);
+    assert(transport.pop_outgoing().message.kind == RANK_DONE);
+    assert(loader.storage_reads() == 2);
+    transport.push_incoming({FINISHED});
+    loader.close();
+}
+
 // Simulate rank 1 receiving enough tensors to reuse the P2P event slots.
 static void test_pipelined_receives() {
     constexpr int64_t tensor_count = 24;
@@ -376,6 +398,7 @@ int main() {
         assert(submissions == 4 && maximum_active == 2);
         assert(loader.storage_reads() == 2);
     }
+    test_staging_claims();
     inject_error = true;
     Loader loader({"unused"}, 0,0,1,0,16384,24592,12288,4096,2,Backend::MMAP,
                   {{0,0,12288,{0}}});

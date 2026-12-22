@@ -51,8 +51,25 @@ order once, before filtering by requesting rank. Within each descending
 power-of-two size bucket `[2^k, 2^(k+1))`, a file with n tensors contributes
 them at relative positions `(i + 0.5) / n` for zero-based i. File index breaks
 ties. Zero-byte tensors have their own bucket. Each file retains descending
-size order and tensor-ID order for ties. IO must allocate a tensor's staging range and
-acknowledge acceptance before its requester claims another tensor.
+size order and tensor-ID order for ties.
+
+Each IO thread reports its free staging bytes in the claim request. The
+task pool computes the batch budget once per request as
+`min(free staging bytes, max(remaining preassigned bytes / 8, 128 MiB))`.
+Remaining bytes count unclaimed tensor payloads on the original owner's
+list. A steal reduces that owner's remaining load. Once the list is exhausted,
+or when preassignment is disabled, the limit is 128 MiB.
+
+The task pool charges the page-aligned staging footprint of each tensor
+against the budget, including one page for an empty tensor.
+If eligible work remains, the first tensor is always granted, even with a
+zero budget. The batch stops before the next tensor that would exceed the
+budget, preserving the scheduling order. An empty response signals exhaustion.
+
+Each rank has at most one outstanding claim. IO allocates staging ranges in
+batch order and requests the next batch once the last allocation succeeds.
+If free space is fragmented, IO continues processing completions and releases
+until the next tensor fits in a contiguous range.
 
 For comparisons, `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY=SIZE` disables
 preassignment and uses descending size buckets for eligible tasks.
@@ -70,16 +87,19 @@ No file interleaving is performed before or during preassignment.
 
 At the Python/C++ boundary, file ranges and target ranks become one `TensorInfo`
 per tensor, with `file_index`, `file_offset`, `size`, and `target_ranks` fields.
-Control messages use named fields internally. Each TCP record contains nine
-int64 values in native byte order, as defined in `pipeline/control.hpp`.
+Control messages use named fields internally. Each TCP record starts with
+nine native-endian int64 values, as defined in `pipeline/control.hpp`.
+A claim request carries its byte budget. A response carries the batch count
+and first tensor ID (−1 for an empty batch), followed by any remaining IDs
+as consecutive int64 values.
 
 ## Threads and ownership
 
 ```mermaid
 flowchart LR
     Python -->|next / release / close| Loader
-    Loader -->|claimed tensor| IO
-    IO -->|allocation accepted| Loader
+    IO -->|claim byte budget| Loader
+    Loader -->|batch of tensor IDs| IO
     IO -->|whole tensor read| CUDA[CUDA manager]
     CUDA -->|copy job| H2D[H2D / D2D worker]
     H2D -->|staging release| IO
@@ -145,9 +165,11 @@ the selected local IP. Both ends check the magic and group rank. The sender
 queues records in order while connecting and during partial writes. After the
 handshake, control traffic uses the socket in one direction only. The reverse
 direction opens independently on first use. When tracing is enabled, the TCP
-worker appends control records to contiguous buffers owned by the loader's
-`Recorder`. After the worker joins, `take_trace()` exports them as JSON arrays
-alongside the other pipeline events.
+worker records each control header once in the loader's `Recorder`. Assignment
+events record the position of each tensor in its batch. The trace viewer uses
+these positions to show the same request and response times for every tensor
+in a batch. After the worker joins, `take_trace()` exports the records as JSON
+arrays alongside the other pipeline events.
 
 Native scheduling loops poll and yield when idle.
 Native calls that wait for progress release the GIL. Descriptor queues do not

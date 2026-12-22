@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <deque>
 #include <functional>
+#include <optional>
+#include <span>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,7 +33,7 @@ public:
     int fd() const { return this->wake_fd; }
     bool pop(RoutedControlMessage &message) { return this->messages.pop(message); }
     void push(RoutedControlMessage message) {
-        this->messages.push(message);
+        this->messages.push(std::move(message));
         if (this->notified.exchange(true)) return;
         while (eventfd_write(this->wake_fd, 1) < 0)
             if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "eventfd_write");
@@ -52,14 +54,19 @@ using TCPEndpoint = std::pair<std::string, int>;
 class TCPTransport {
     using Clock = std::chrono::steady_clock;
     enum class Phase { CONNECTING, SEND_HELLO, RECV_HELLO, SEND, RECEIVE };
+    struct Frame {
+        ControlPacket header{};
+        std::vector<int64_t> claim_ids;
+    };
     struct Connection {
         int fd, peer;
         bool outgoing;
         Phase phase;
         Clock::time_point deadline = Clock::now() + std::chrono::seconds(10);
         std::array<int64_t, 2> hello{};
-        ControlPacket incoming{};
-        std::deque<ControlPacket> pending;
+        ControlPacket incoming_header{};
+        std::optional<ControlMessage> incoming;
+        std::deque<Frame> pending;
         size_t offset = 0;
         int64_t send_start = 0;
 
@@ -75,6 +82,7 @@ class TCPTransport {
     int64_t magic;
     const std::vector<TCPEndpoint> &endpoints;
     tracing::ControlTrace *trace;
+    size_t max_claim_count;
     int poll_fd;
     std::unordered_map<int, Connection> connections; // fd -> state
     std::unordered_map<int, int> outgoing; // destination rank -> fd
@@ -146,14 +154,28 @@ class TCPTransport {
         }
     }
 
-    // A connection has only one active record at a time, including the hello.
-    template<class Record>
-    static bool progress(Connection &conn, Record &record, bool writing) {
-        auto data = reinterpret_cast<char*>(record.data());
-        while (conn.offset < sizeof(record)) {
-            auto remaining = sizeof(record) - conn.offset;
-            auto bytes = writing ? ::send(conn.fd, data + conn.offset, remaining, MSG_NOSIGNAL)
-                                 : ::recv(conn.fd, data + conn.offset, remaining, 0);
+    // A single byte offset survives short writes, including writes that
+    // stop inside the header or any ID in the variable-length suffix.
+    static bool progress(Connection &conn, std::span<int64_t> words, bool writing,
+                         std::span<int64_t> suffix = {}) {
+        auto data = reinterpret_cast<char*>(words.data());
+        size_t total = words.size_bytes() + suffix.size_bytes();
+        while (conn.offset < total) {
+            ssize_t bytes;
+            if (!writing) {
+                bytes = ::recv(conn.fd, data + conn.offset, total - conn.offset, 0);
+            } else if (suffix.empty()) {
+                bytes = ::send(conn.fd, data + conn.offset, total - conn.offset, MSG_NOSIGNAL);
+            } else {
+                size_t header_offset = std::min(conn.offset, words.size_bytes());
+                size_t suffix_offset = conn.offset - header_offset;
+                iovec parts[] = {{data + header_offset, words.size_bytes() - header_offset},
+                                 {reinterpret_cast<char*>(suffix.data()) + suffix_offset, suffix.size_bytes() - suffix_offset}};
+                msghdr message{};
+                message.msg_iov = parts;
+                message.msg_iovlen = 2;
+                bytes = ::sendmsg(conn.fd, &message, MSG_NOSIGNAL);
+            }
             if (bytes < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
@@ -198,9 +220,12 @@ class TCPTransport {
 
     void flush(Connection &conn, bool watching_writes) {
         while (!conn.pending.empty()) {
-            auto &packet = conn.pending.front();
+            auto &frame = conn.pending.front();
+            auto &packet = frame.header;
+            std::span<int64_t> suffix;
+            if (frame.claim_ids.size() > 1) suffix = std::span(frame.claim_ids).subspan(1);
             if (this->trace && !conn.send_start) conn.send_start = tracing::now();
-            if (!progress(conn, packet, true)) {
+            if (!progress(conn, packet, true, suffix)) {
                 if (!watching_writes) this->watch(EPOLL_CTL_MOD, conn.fd, EPOLLOUT);
                 return;
             }
@@ -217,16 +242,21 @@ class TCPTransport {
         if (watching_writes) this->watch(EPOLL_CTL_MOD, conn.fd, EPOLLIN);
     }
 
-    void enqueue(Connection &conn, const ControlMessage &message) {
-        conn.pending.push_back(message.pack());
+    void enqueue(Connection &conn, ControlMessage &message) {
+        conn.pending.push_back({message.pack(), std::move(message.claimed_tensor_ids)});
         if (conn.phase == Phase::SEND && conn.pending.size() == 1) this->flush(conn, false);
     }
 
     void receive(Connection &conn, Channel<ControlMessage> &inbox, const std::function<void()> &abort) {
         // Return to epoll periodically even when a single peer stays readable.
         for (int i = 0; i < 64; ++i) {
-            if (!progress(conn, conn.incoming, false)) return;
-            auto message = ControlMessage::unpack(conn.incoming);
+            if (!conn.incoming) {
+                if (!progress(conn, conn.incoming_header, false)) return;
+                conn.incoming = ControlMessage::unpack(conn.incoming_header, this->max_claim_count);
+            }
+            auto &message = *conn.incoming;
+            auto &ids = message.claimed_tensor_ids;
+            if (ids.size() > 1 && !progress(conn, std::span(ids).subspan(1), false)) return;
             if (message.kind == SHUTDOWN || message.kind == FAILED) {
                 if (message.kind == FAILED) {
                     inbox.push(message);
@@ -235,8 +265,9 @@ class TCPTransport {
                 this->connections.erase(conn.fd);
                 return;
             }
-            if (this->trace) this->trace->record_receive(conn.incoming, tracing::now());
-            inbox.push(message);
+            if (this->trace) this->trace->record_receive(conn.incoming_header, tracing::now());
+            inbox.push(std::move(message));
+            conn.incoming.reset();
         }
     }
 
@@ -262,8 +293,8 @@ class TCPTransport {
 
 public:
     TCPTransport(int rank, int listener, int64_t magic, const std::vector<TCPEndpoint> &endpoints,
-                 tracing::ControlTrace *trace)
-        : rank(rank), listener(listener), magic(magic), endpoints(endpoints), trace(trace),
+                 tracing::ControlTrace *trace, size_t max_claim_count)
+        : rank(rank), listener(listener), magic(magic), endpoints(endpoints), trace(trace), max_claim_count(max_claim_count),
           poll_fd(epoll_create1(EPOLL_CLOEXEC)) {
         if (this->poll_fd < 0) throw std::system_error(errno, std::generic_category(), "epoll_create1");
     }

@@ -104,10 +104,8 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
             throw std::invalid_argument("tensor target ranks must be sorted and unique");
         for (int peer_rank : target_ranks) if (peer_rank < 0 || peer_rank >= this->world_size)
             throw std::invalid_argument("invalid tensor target rank");
-        size_t padded_read_size = tensor.size
-            ? ROUND_UP(tensor.file_offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
         if (!target_ranks.empty() && (tensor.size > this->aligned_maximum_tensor_size ||
-                                     padded_read_size > this->staging_size))
+                                     tensor.staging_bytes() > this->staging_size))
             throw std::invalid_argument("buffer cannot hold largest tensor");
     }
     auto &context = this->io_context;
@@ -280,7 +278,10 @@ void Loader::finish_control() {
 vector<int> Loader::run_tcp(int listener, int64_t magic, const vector<TCPEndpoint> &endpoints,
                             const std::function<void()> &abort) {
     if (endpoints.size() != size_t(this->world_size)) throw std::invalid_argument("Invalid TCP peer count");
-    TCPTransport transport(this->rank, listener, magic, endpoints, this->recorder ? &this->recorder->control : nullptr);
+    // Every allocation, including an empty tensor, occupies at least one page.
+    size_t max_claim_count = std::min(this->tensors.size(), this->staging_size / PAGE_SIZE);
+    TCPTransport transport(this->rank, listener, magic, endpoints,
+                           this->recorder ? &this->recorder->control : nullptr, max_claim_count);
     return transport.run(this->control_send_queue, this->control_recv_queue, abort, this->tensor_claim_rank());
 }
 
@@ -347,7 +348,12 @@ void Loader::run_storage_io() {
     BufferAllocator staging_allocator(this->staging_size, PAGE_SIZE);
     std::map<size_t, TensorReadState> tensor_reads;
     std::deque<size_t> tensors_awaiting_read_submission;
-    std::optional<size_t> tensor_awaiting_staging_allocation;
+    vector<int64_t> claim_batch;
+    size_t next_claim_index = 0;
+    bool claims_exhausted = false;
+    auto request_batch = [&]() {
+        this->io_to_coordinator_claim_requests.push(staging_allocator.available_bytes());
+    };
     auto &context = this->io_context;
     vector<size_t> free_read_slots;
     vector<size_t> tensor_by_read_slot(context.io_depth);
@@ -371,6 +377,7 @@ void Loader::run_storage_io() {
         }
     };
     try {
+        request_batch();
         while (!this->worker_stop_requested && !this->pipeline_failed) {
             bool made_progress = false;
             size_t tensor_id;
@@ -381,18 +388,25 @@ void Loader::run_storage_io() {
                 tensor_reads.erase(tensor_id);
                 made_progress = true;
             }
-            if (!tensor_awaiting_staging_allocation && this->loader_to_io_tensor_requests.pop(tensor_id)) tensor_awaiting_staging_allocation = tensor_id;
-            if (tensor_awaiting_staging_allocation) {
-                tensor_id = *tensor_awaiting_staging_allocation;
-                const auto &tensor = this->tensors[tensor_id];
-                size_t padded_read_size = tensor.size ? ROUND_UP(tensor.file_offset % PAGE_SIZE + tensor.size, PAGE_SIZE) : 0;
+            if (!claims_exhausted && claim_batch.empty() && this->coordinator_to_io_claim_batches.pop(claim_batch)) {
+                claims_exhausted = claim_batch.empty();
+                next_claim_index = 0;
+                made_progress = true;
+            }
+            if (!claim_batch.empty()) {
+                tensor_id = claim_batch[next_claim_index];
+                size_t padded_read_size = this->tensors[tensor_id].padded_read_size();
+                // Free bytes may be fragmented. Keep the current ID at the
+                // head until a contiguous allocation succeeds.
                 if (auto staging_offset = staging_allocator.allocate(padded_read_size)) {
                     if (this->recorder) this->recorder->io.mark("stage", tensor_id, *staging_offset, padded_read_size);
                     tensor_reads.emplace(tensor_id, TensorReadState{*staging_offset, padded_read_size});
-                    this->io_to_loader_accepted_tensors.push(tensor_id);
-                    tensor_awaiting_staging_allocation.reset();
                     if (padded_read_size) tensors_awaiting_read_submission.push_back(tensor_id);
                     else this->io_completion_queue.push({tensor_id, *staging_offset, 0});
+                    if (++next_claim_index == claim_batch.size()) {
+                        claim_batch.clear();
+                        request_batch();
+                    }
                     made_progress = true;
                 }
             }
@@ -443,7 +457,7 @@ void Loader::run_storage_io() {
                 made_progress = true;
             }
             if (_env_debug()) this->io_statistics.observe({context.io_depth - free_read_slots.size()});
-            if (this->storage_claims_exhausted && tensor_reads.empty() && !tensor_awaiting_staging_allocation) {
+            if (claims_exhausted && tensor_reads.empty()) {
                 this->storage_io_drained = true;
                 return;
             }
@@ -848,41 +862,48 @@ void Loader::run_coordinator() {
     };
     auto route_control_message = [&](int rank, ControlMessage control_message) {
         if (this->recorder) trace_control("route", control_message, rank);
-        if (rank == this->rank) local_control_messages.push_back(control_message);
-        else this->control_send_queue.push({rank, control_message});
+        if (rank == this->rank) local_control_messages.push_back(std::move(control_message));
+        else this->control_send_queue.push({rank, std::move(control_message)});
     };
-    const ControlMessage claim_request{TENSOR_CLAIM_REQUEST, 0, this->rank, claim_rank, 0, 0, 0, 0, 0};
-    route_control_message(claim_rank, claim_request);
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
         ControlMessage control_message;
-        while (this->control_recv_queue.pop(control_message)) local_control_messages.push_back(control_message);
+        while (this->control_recv_queue.pop(control_message))
+            local_control_messages.push_back(std::move(control_message));
         RoutedControlMessage queued_control_message;
         while (this->scheduler_to_loader.pop(queued_control_message))
             route_control_message(queued_control_message.peer_rank, queued_control_message.message);
-        size_t accepted_tensor_id;
-        if (this->io_to_loader_accepted_tensors.pop(accepted_tensor_id)) {
-            route_control_message(claim_rank, claim_request);
+        size_t claim_bytes;
+        if (this->io_to_coordinator_claim_requests.pop(claim_bytes)) {
+            ControlMessage request{TENSOR_CLAIM_REQUEST, 0, this->rank, claim_rank};
+            request.claim_bytes = claim_bytes;
+            route_control_message(claim_rank, std::move(request));
             made_progress = true;
         }
         while (!local_control_messages.empty()) {
-            control_message = local_control_messages.front();
+            control_message = std::move(local_control_messages.front());
             local_control_messages.pop_front();
             if (this->recorder) trace_control("dispatch", control_message, this->rank);
             switch (control_message.kind) {
-                case TENSOR_CLAIM_REQUEST:
+                case TENSOR_CLAIM_REQUEST: {
                     if (this->rank != claim_rank) throw std::logic_error("tensor claim sent to the wrong rank");
-                    route_control_message(control_message.source_rank, {TENSOR_CLAIM_RESPONSE,
-                        global_tensor_tasks->claim(control_message.source_rank), claim_rank, control_message.source_rank, 0, 0, 0, 0, 0});
+                    int requester = control_message.source_rank;
+                    if (size_t(control_message.claim_bytes) > this->staging_size)
+                        throw std::logic_error("invalid claim staging budget");
+                    auto ids = global_tensor_tasks->claim_batch(requester, control_message.claim_bytes);
+                    route_control_message(requester, ControlMessage::claim_response(claim_rank, requester, std::move(ids)));
                     break;
-                case TENSOR_CLAIM_RESPONSE:
-                    if (control_message.tensor_id < 0) this->storage_claims_exhausted = true;
-                    else {
-                        if (this->recorder) this->recorder->coordinator.mark("assigned", control_message.tensor_id);
-                        ++this->storage_read_tensor_count;
-                        this->loader_to_io_tensor_requests.push(control_message.tensor_id);
+                }
+                case TENSOR_CLAIM_RESPONSE: {
+                    auto &ids = control_message.claimed_tensor_ids;
+                    for (size_t i = 0; i < ids.size(); ++i) {
+                        if (size_t(ids[i]) >= this->tensors.size()) throw std::logic_error("invalid claimed tensor ID");
+                        if (this->recorder) this->recorder->coordinator.mark("assigned", ids[i], i);
                     }
+                    this->storage_read_tensor_count += ids.size();
+                    this->coordinator_to_io_claim_batches.push(std::move(ids));
                     break;
+                }
                 case TRANSFER_MSN_REQUEST: {
                     if (!transfer_msn_allocator) throw std::logic_error("MSN request sent to the wrong rank");
                     auto assigned_sequences = transfer_msn_allocator->allocate(control_message.source_rank, control_message.destination_rank);

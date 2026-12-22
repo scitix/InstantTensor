@@ -71,7 +71,7 @@ private:
     bool host_staging_registered = false, backend_buffer_initialized = false, files_open = false;
     std::thread coordinator_thread, storage_io_thread, device_manager_thread, staging_to_device_copy_thread, p2p_transfer_thread;
     std::atomic<bool> user_close_requested{false}, pipeline_failed{false}, distributed_loading_finished{false}, worker_stop_requested{false};
-    std::atomic<bool> storage_claims_exhausted{false}, storage_io_drained{false}, device_tensors_drained{false};
+    std::atomic<bool> storage_io_drained{false}, device_tensors_drained{false};
     std::atomic<size_t> storage_read_tensor_count{0};
     std::mutex pipeline_error_mutex;
     std::exception_ptr pipeline_error;
@@ -79,8 +79,8 @@ private:
     Channel<RoutedControlMessage> scheduler_to_loader;
     Channel<ControlMessage> control_recv_queue;
     Channel<ControlMessage> loader_to_device_manager_control;
-    Channel<size_t> loader_to_io_tensor_requests;
-    Channel<size_t> io_to_loader_accepted_tensors;
+    Channel<size_t> io_to_coordinator_claim_requests;
+    Channel<vector<int64_t>> coordinator_to_io_claim_batches;
     Channel<size_t> staging_copy_to_io_buffer_releases;
     Channel<size_t> user_released_tensors;
     Channel<StagingCopyTask> io_completion_queue;

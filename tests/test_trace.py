@@ -103,6 +103,29 @@ def test_control_roles_and_claim_order(tmp_path):
         (1, 'tx'), ('pool', 'rx'), ('pool', 'tx'), (1, 'rx'), ('msn', 'tx'), (1, 'rx')]
 
 
+def test_batched_claim_trace(tmp_path):
+    pool, worker = [empty_record(i, 2) for i in range(2)]
+    for record in (pool, worker):
+        record['tensors'] = [['a', 16], ['b', 16], ['c', 16]]
+    for start, ids in ((200, [2, 0]), (300, [1]), (400, [])):
+        request = [1, 0, 1, 0, 8192, 0, 0, 0, 0]
+        response = [2, ids[0] if ids else -1, 0, 1, len(ids), 0, 0, 0, 0]
+        worker['sent'].append([request, 0, start, start + 10])
+        pool['received'].append([request, start + 20])
+        pool['sent'].append([response, 1, start + 30, start + 40])
+        worker['received'].append([response, start + 50])
+        for position, index in enumerate(ids):
+            worker['coordinator'].append(['assigned', index, start + 60, 0, position, 0, 0])
+    for record in (pool, worker):
+        (tmp_path / f"rank_{record['rank']}.json").write_text(json.dumps(record))
+
+    a, b, c = collect(tmp_path)['rows']
+    assert a['messages'] == c['messages']
+    request, response = a['messages']
+    assert request['tx'] == 0.0001 and response['rx'] == 0.00015
+    assert len(b['messages']) == 2 and b['messages'][0]['tx'] == 0.0002
+
+
 def test_one_sided_transfer_trace(tmp_path):
     sender, receiver = (empty_record(i, 2) for i in range(2))
     for record in (sender, receiver):

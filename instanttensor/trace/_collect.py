@@ -48,17 +48,33 @@ def collect(directory):
             rows[index] = dict(id=index, name=name, size=size, events=[], reads=[], gpu=[], messages=[])
         return rows[index]
 
-    # A rank has only one outstanding claim. Requests carry a placeholder ID,
-    # so match each observation stream to successful assignments in rank order.
-    # The last request (pool exhausted) has no corresponding tensor.
-    assignments = [[index for kind, index, *_ in r['coordinator'] if kind == 'assigned'] for r in ranks]
-    claim_order = {step: [iter(ids) for ids in assignments] for step in ('route', 'dispatch', 'tx', 'rx')}
+    # Each response header identifies its first tensor. Assignment events
+    # carry the position in the batch (always zero in older traces).
+    batches = []
+    for record in ranks:
+        by_first_id = {}
+        for kind, index, _, _, position, *_ in record['coordinator']:
+            if kind == 'assigned':
+                if position == 0:
+                    batch = by_first_id[index] = []
+                batch.append(index)
+        batches.append(by_first_id)
+    claim_order = {step: [iter(groups) for groups in batches] for step in ('route', 'dispatch', 'tx', 'rx')}
 
     def observe(rank, step, kind, index, source, receiver, timestamp, returned=None):
         if kind == CLAIM_REQUEST:
+            # One outstanding request per rank. The last one has no assignment.
             index = next(claim_order[step][source], -1)
         if kind not in MESSAGE_NAMES or index < 0:
             return
+        if kind in (CLAIM_REQUEST, CLAIM_RESPONSE):
+            owner = source if kind == CLAIM_REQUEST else receiver
+            for tensor_id in batches[owner].get(index, (index,)):
+                observe_tensor(rank, step, kind, tensor_id, source, receiver, timestamp, returned)
+        else:
+            observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned)
+
+    def observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned):
         # The transfer source identifies a hop, even for grants from the MSN
         # manager. The two grants for a hop have different control recipients.
         key = index, kind, source, receiver

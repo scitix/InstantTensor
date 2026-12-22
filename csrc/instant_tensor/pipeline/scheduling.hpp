@@ -59,7 +59,7 @@ class BufferAllocator {
     using OffsetMap = std::map<size_t, Range>;
 
 public:
-    BufferAllocator(size_t capacity, size_t alignment) : alignment(alignment) {
+    BufferAllocator(size_t capacity, size_t alignment) : alignment(alignment), free_bytes(capacity) {
         if (!this->alignment || (this->alignment & (this->alignment - 1)))
             throw std::invalid_argument("buffer alignment must be a nonzero power of two");
         if (!capacity || capacity % this->alignment)
@@ -83,6 +83,7 @@ public:
         }
         this->free_ranges_by_size.erase(best_fit);
         range->second = {size, true};
+        this->free_bytes -= size;
         return offset;
     }
 
@@ -90,6 +91,7 @@ public:
         auto range = this->ranges_by_offset.find(offset);
         if (range == this->ranges_by_offset.end() || !range->second.allocated)
             throw std::logic_error("invalid buffer release");
+        this->free_bytes += range->second.length;
         range->second.allocated = false;
         if (range != this->ranges_by_offset.begin()) {
             auto previous = std::prev(range);
@@ -110,12 +112,15 @@ public:
             std::make_pair(range->second.length, range->first), range);
     }
 
+    size_t available_bytes() const { return this->free_bytes; }
+
     bool empty() const {
         return this->ranges_by_offset.size() == 1 && !this->ranges_by_offset.begin()->second.allocated;
     }
 
 private:
     const size_t alignment;
+    size_t free_bytes;
     OffsetMap ranges_by_offset;
     std::map<std::pair<size_t, size_t>, OffsetMap::iterator> free_ranges_by_size;
 };
@@ -123,9 +128,19 @@ private:
 struct TensorInfo {
     size_t file_index, file_offset, size;
     std::vector<int> target_ranks;
+
+    size_t padded_read_size() const {
+        return this->size ? ROUND_UP(this->file_offset % PAGE_SIZE + this->size, PAGE_SIZE) : 0;
+    }
+
+    // The allocator reserves one page even for a zero-byte tensor.
+    size_t staging_bytes() const { return std::max(PAGE_SIZE, this->padded_read_size()); }
 };
 
 class TensorTaskPool {
+    static constexpr size_t claim_limit_divisor = 8;
+    static constexpr size_t min_claim_limit_bytes = 128ULL << 20;
+
     using UnclaimedTasks = std::map<size_t, size_t>; // Global order index -> tensor ID.
 
 public:
@@ -157,10 +172,13 @@ public:
             [&](size_t a, size_t b) { return tensors[a].size > tensors[b].size; });
 
         if (assignment_policy.empty()) {
-            auto tensor_owners = this->preassign(tensors, tensor_order);
-            if (interleave_enabled) this->redistribute_by_file(tensors, tensor_owners);
-            for (size_t tensor_id : tensor_order)
-                this->rank_tasks.at(tensor_owners[tensor_id]).preassigned_tensor_ids.push_back(tensor_id);
+            this->preassigned_owners = this->preassign(tensors, tensor_order);
+            if (interleave_enabled) this->redistribute_by_file(tensors, this->preassigned_owners);
+            for (size_t tensor_id : tensor_order) {
+                auto &owner = this->rank_tasks.at(this->preassigned_owners[tensor_id]);
+                owner.preassigned_tensor_ids.push_back(tensor_id);
+                owner.remaining_preassigned_bytes += tensors[tensor_id].size;
+            }
         } else {
             if (assignment_policy == "TARGET_COUNT") this->sort_by_target_count(tensors, tensor_order);
             for (auto& rank_state : this->rank_tasks) rank_state.preassigned_exhaustion_reported = true;
@@ -178,41 +196,66 @@ public:
         }
     }
 
-    int64_t claim(int rank) {
-        auto& rank_state = this->rank_tasks.at(rank);
-        while (rank_state.preassigned_position < rank_state.preassigned_tensor_ids.size()) {
-            size_t tensor_id = rank_state.preassigned_tensor_ids[rank_state.preassigned_position++];
-            auto task = this->task_by_tensor_id[tensor_id];
-            if (task != this->unclaimed_by_order.end()) return this->claim_task(task);
+    std::vector<int64_t> claim_batch(int rank, size_t free_staging_bytes) {
+        std::vector<int64_t> ids;
+        auto &state = this->rank_tasks.at(rank);
+        // Freeze the limit for this batch. Stealing and policies without
+        // preassignment have zero remaining assigned bytes and use the floor.
+        size_t limit = std::max(state.remaining_preassigned_bytes / this->claim_limit_divisor,
+                                this->min_claim_limit_bytes);
+        size_t budget = std::min(free_staging_bytes, limit);
+        for (;;) {
+            auto task = this->next_task(state, rank);
+            if (task == this->unclaimed_by_order.end()) break;
+            size_t id = task->second;
+            size_t bytes = this->tensor_metadata[id].staging_bytes();
+            // Keep the first task even when the pool is full. Leave the first
+            // non-fitting successor eligible for the next claim or a steal.
+            if (!ids.empty() && bytes > budget) break;
+            ids.push_back(id);
+            if (!this->preassigned_owners.empty()) {
+                // A steal reduces the original owner's remaining work.
+                auto &owner = this->rank_tasks[this->preassigned_owners[id]];
+                owner.remaining_preassigned_bytes -= this->tensor_metadata[id].size;
+            }
+            this->task_by_tensor_id[id] = this->unclaimed_by_order.end();
+            this->unclaimed_by_order.erase(task);
+            if (bytes >= budget) break;
+            budget -= bytes;
         }
-        if (!rank_state.preassigned_exhaustion_reported) {
-            debug_log("Rank %d exhausted its preassigned tensors; checking for tasks to steal", rank);
-            rank_state.preassigned_exhaustion_reported = true;
-        }
-        // Another rank may erase the next candidate between calls. Resume by key.
-        auto task = this->unclaimed_by_order.lower_bound(rank_state.next_steal_index);
-        for (; task != this->unclaimed_by_order.end(); ++task) {
-            rank_state.next_steal_index = task->first + 1;
-            const auto& target_ranks = this->tensor_metadata[task->second].target_ranks;
-            if (std::binary_search(target_ranks.begin(), target_ranks.end(), rank))
-                return this->claim_task(task);
-        }
-        return -1;
+        return ids;
     }
 
 private:
     struct RankTasks {
         std::vector<size_t> preassigned_tensor_ids;
+        size_t remaining_preassigned_bytes = 0;
         size_t preassigned_position = 0;
         size_t next_steal_index = 0;
         bool preassigned_exhaustion_reported = false;
     };
 
-    int64_t claim_task(UnclaimedTasks::iterator task) {
-        size_t tensor_id = task->second;
-        this->task_by_tensor_id[tensor_id] = this->unclaimed_by_order.end();
-        this->unclaimed_by_order.erase(task);
-        return static_cast<int64_t>(tensor_id);
+    // Advance past unavailable tasks only. The caller decides whether to
+    // consume the candidate after checking its staging cost.
+    UnclaimedTasks::iterator next_task(RankTasks &state, int rank) {
+        while (state.preassigned_position < state.preassigned_tensor_ids.size()) {
+            size_t id = state.preassigned_tensor_ids[state.preassigned_position];
+            auto task = this->task_by_tensor_id[id];
+            if (task != this->unclaimed_by_order.end()) return task;
+            ++state.preassigned_position;
+        }
+        if (!state.preassigned_exhaustion_reported) {
+            debug_log("Rank %d exhausted its preassigned tensors; checking for tasks to steal", rank);
+            state.preassigned_exhaustion_reported = true;
+        }
+        // The next candidate may be taken by another rank between batches.
+        auto task = this->unclaimed_by_order.lower_bound(state.next_steal_index);
+        for (; task != this->unclaimed_by_order.end(); ++task) {
+            state.next_steal_index = task->first;
+            const auto &targets = this->tensor_metadata[task->second].target_ranks;
+            if (std::binary_search(targets.begin(), targets.end(), rank)) return task;
+        }
+        return task;
     }
 
     static void sort_by_target_count(const std::vector<TensorInfo>& tensors, std::vector<size_t>& tensor_order) {
@@ -363,6 +406,7 @@ private:
     UnclaimedTasks unclaimed_by_order;
     std::vector<UnclaimedTasks::iterator> task_by_tensor_id;
     std::vector<RankTasks> rank_tasks;
+    std::vector<int> preassigned_owners;
 };
 
 struct MessageSequence {
