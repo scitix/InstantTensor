@@ -1,205 +1,303 @@
+#include <instant_tensor/pipeline/scheduling.hpp>
+#include <instant_tensor/pipeline/channel.hpp>
 #include <cassert>
+#include <numeric>
 #include <random>
-#include <stdexcept>
-
-#include "../../csrc/instant_tensor/loader.cpp"
-
+#include <thread>
 using namespace instanttensor;
 
-namespace {
-
-void require(bool condition, const char *message) {
-    if (!condition) throw std::runtime_error(message);
-}
-
-void configure(Loader &loader, size_t chunk_size, int world_size, size_t logical_size) {
-    loader.world_size = world_size;
-    loader.rank_chunk_size = chunk_size;
-    loader.rank_alignment = PAGE_SIZE;
-    loader.world_chunk_alignment = PAGE_SIZE * world_size;
-    loader.world_chunk_size = chunk_size * world_size;
-    loader.buffer_size = logical_size + 3 * (loader.first_tensor_alignment +
-        loader.rank_alignment + loader.world_chunk_alignment);
-}
-
-void verify(const Loader &loader) {
-    chunk_id_t previous_watermark = -1;
-    chunk_id_t completed = -1;
-    for (const auto &tensor : loader.tensors) {
-        require(tensor.prefetch_chunk_id >= previous_watermark, "watermarks must be monotonic");
-        require(tensor.prefetch_chunk_id < static_cast<chunk_id_t>(loader.chunks.size()), "invalid watermark");
-        previous_watermark = tensor.prefetch_chunk_id;
-        if (tensor.size == 0) {
-            require(tensor.first_chunk_id == tensor.last_chunk_id && tensor.last_chunk_id >= -1 &&
-                    tensor.last_chunk_id < static_cast<chunk_id_t>(loader.chunks.size()), "invalid empty tensor anchor");
-            require(tensor.last_chunk_id <= completed, "empty tensor waits beyond the completed prefix");
-        } else {
-            require(tensor.first_chunk_id >= 0 && tensor.first_chunk_id <= tensor.last_chunk_id,
-                    "invalid tensor chunk range");
-            require(tensor.last_chunk_id <= tensor.prefetch_chunk_id, "watermark prevents tensor completion");
-            const auto &first = loader.chunks[tensor.first_chunk_id];
-            const auto &last = loader.chunks[tensor.last_chunk_id];
-            require(first.device_buffer_offset <= tensor.device_buffer_offset &&
-                    tensor.device_buffer_offset < first.device_buffer_offset + first.size, "incorrect first chunk");
-            size_t end = tensor.device_buffer_offset + tensor.size;
-            require(last.device_buffer_offset < end && end <= last.device_buffer_offset + last.size,
-                    "incorrect last chunk");
-            require(end <= loader.buffer_size, "tensor exceeds allocation");
-        }
-
-        // On advancing to this tensor, only the preceding tensors are guaranteed complete.
-        // Check the whole permitted prefetch window, without relying on an IO-depth limit.
-        for (chunk_id_t a = completed + 1; a <= tensor.prefetch_chunk_id; ++a) {
-            const auto &left = loader.chunks[a];
-            size_t left_end = left.device_buffer_offset + ROUND_UP(left.size, loader.world_chunk_alignment);
-            require(left_end <= loader.buffer_size, "chunk exceeds allocation");
-            for (chunk_id_t b = a + 1; b <= tensor.prefetch_chunk_id; ++b) {
-                const auto &right = loader.chunks[b];
-                size_t right_end = right.device_buffer_offset + ROUND_UP(right.size, loader.world_chunk_alignment);
-                require(left_end <= right.device_buffer_offset || right_end <= left.device_buffer_offset,
-                        "permitted in-flight chunks overlap");
-            }
-        }
-        completed = std::max(completed, tensor.last_chunk_id);
-    }
-
-    for (size_t id = 0; id < loader.chunks.size(); ++id) {
-        const auto &chunk = loader.chunks[id];
-        bool has_payload = false;
-        for (const auto &tensor : loader.tensors) {
-            if (tensor.size == 0 || tensor.first_chunk_id > static_cast<chunk_id_t>(id) ||
-                tensor.last_chunk_id < static_cast<chunk_id_t>(id)) continue;
-            require(tensor.file_index == chunk.file_index, "tensor crosses files");
-            require(static_cast<ssize_t>(tensor.device_buffer_offset) - static_cast<ssize_t>(tensor.file_offset) ==
-                    static_cast<ssize_t>(chunk.device_buffer_offset) - static_cast<ssize_t>(chunk.file_offset),
-                    "noncontiguous tensor placement");
-            has_payload |= tensor.device_buffer_offset < chunk.device_buffer_offset + chunk.size &&
-                chunk.device_buffer_offset < tensor.device_buffer_offset + tensor.size;
-        }
-        require(has_payload, "chunk contains only header or reread prefix");
-    }
-}
-
-void test_header_only_chunk() {
-    Loader loader(nullptr, nullptr);
-    configure(loader, 4096, 2, 65536);
-    loader.compute_layout({{0, 4096}, {0, 53248}, {1, 5120}, {1, 70656}});
-    require(loader.chunks.size() == 15, "header-only chunk was emitted");
-    require(loader.tensors[1].first_chunk_id == 6, "incorrect first chunk after header wrap");
-    require(loader.chunks[6].device_buffer_offset == 16, "header chunk was not skipped");
-    verify(loader);
-}
-
-void test_first_chunk_prefix() {
-    Loader loader(nullptr, nullptr);
-    configure(loader, 8192, 4, 273380);
-    loader.compute_layout({
-        {0,5832}, {0,48981}, {0,90554}, {0,142964}, {0,217929},
-        {1,5592}, {1,10616}, {1,45020}, {1,71367}, {1,166175}, {1,228380},
-        {2,6264}, {2,38695}, {2,69314}, {2,115248}, {2,228971}, {2,243621},
-        {3,5296}, {3,83058}, {3,180764}, {3,208846},
-        {4,4488}, {4,13883}, {4,102719}, {4,115287}, {4,190737}, {4,220644},
-        {5,6800}, {5,18114},
-    });
-    require(loader.tensors[9].first_chunk_id == 15, "incorrect prefix first chunk");
-    require(loader.tensors[9].prefetch_chunk_id == 22, "watermark still allows chunk 23 to overwrite the prefix");
-    verify(loader);
-}
-
-void test_boundaries_and_empty_tensors() {
-    Loader loader(nullptr, nullptr);
-    configure(loader, 4096, 2, 65536);
-    loader.compute_layout({{0,4096}, {0,4096}, {0,12288}, {0,12288}, {0,20480}, {0,20480}});
-    require(loader.chunks.size() == 2, "empty tensor created an extra chunk");
-    require(loader.tensors[1].first_chunk_id == 0 && loader.tensors[1].last_chunk_id == 0, "first full chunk");
-    require(loader.tensors[3].first_chunk_id == 1 && loader.tensors[3].last_chunk_id == 1, "second full chunk");
-    require(loader.tensors[0].last_chunk_id == -1, "leading empty tensor anchor");
-    require(loader.tensors[2].last_chunk_id == 0, "middle empty tensor anchor");
-    require(loader.tensors[4].last_chunk_id == 1, "trailing empty tensor anchor");
-    verify(loader);
-
-    Loader empty(nullptr, nullptr);
-    configure(empty, 4096, 2, 65536);
-    empty.compute_layout({{0,4096}, {0,4096}, {1,5120}, {1,5120}});
-    require(empty.chunks.empty(), "all-empty input performs IO");
-    verify(empty);
-
-    Loader shared(nullptr, nullptr);
-    configure(shared, 4096, 2, 65536);
-    shared.compute_layout({{0,5120}, {0,5121}, {0,5121}, {0,10239}, {0,51200}, {0,51200}});
-    require(shared.tensors[0].first_chunk_id == shared.tensors[2].first_chunk_id, "small tensors should share a chunk");
-    require(shared.tensors[3].last_chunk_id > shared.tensors[3].first_chunk_id, "large tensor must span chunks");
-    require(shared.tensors[1].last_chunk_id == -1, "empty tensor before any emission");
-    require(shared.tensors[4].last_chunk_id == shared.tensors[3].last_chunk_id - 1,
-            "empty tensor after a partial chunk must anchor to a previously emitted chunk");
-    verify(shared);
-}
-
-void test_random_layouts() {
-    std::mt19937 random(73);
-    for (int trial = 0; trial < 1000; ++trial) {
-        size_t ranks = 1 + random() % 4;
-        size_t chunk = PAGE_SIZE * (1 + random() % 8);
-        size_t world_chunk = chunk * ranks;
-        vector<size_t> sizes = {0, 1, PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE + 1,
-                              world_chunk - 1, world_chunk, world_chunk + 1, 3 * world_chunk + 13};
-        vector<pair<size_t, size_t>> offsets;
-        size_t files = 1 + random() % 4;
-        for (size_t file = 0; file < files; ++file) {
-            size_t offset = ROUND_UP(PAGE_SIZE + random() % PAGE_SIZE, size_t(8));
-            offsets.emplace_back(file, offset);
-            size_t count = 1 + random() % 10;
-            for (size_t t = 0; t < count; ++t) {
-                offset += sizes[random() % sizes.size()];
-                offsets.emplace_back(file, offset);
-            }
-        }
-        Loader loader(nullptr, nullptr);
-        configure(loader, chunk, ranks, 10 * world_chunk + 64);
-        loader.compute_layout(offsets);
-        try {
-            verify(loader);
-        } catch (...) {
-            fprintf(stderr, "layout trial %d failed, ranks=%zu chunk=%zu\n", trial, ranks, chunk);
-            throw;
-        }
-        vector<bool> keep(offsets.size() - files);
-        for (size_t i = 0; i < keep.size(); ++i) keep[i] = random() % 2;
-        Loader filtered(nullptr, nullptr);
-        configure(filtered, chunk, ranks, 10 * world_chunk + 64);
-        filtered.compute_layout(offsets, keep);
-        verify(filtered);
-    }
-}
-
-void test_filtered_layout() {
-    vector<pair<size_t, size_t>> offsets = {
-        {0,4096}, {0,8192}, {0,12288}, {0,65536}, {0,69632},
-        {1,4096}, {1,8192}, {1,12288},
-    };
-    Loader loader(nullptr, nullptr);
-    configure(loader, 4096, 1, 65536);
-    loader.compute_layout(offsets, {true, false, false, true, false, true});
-    require(loader.tensors.size() == 3 && loader.chunks.size() == 3,
-            "only selected tensors should have chunks");
-    require(loader.chunks[0].file_offset == 4096 &&
-            loader.chunks[1].file_offset == 65536 &&
-            loader.chunks[2].file_offset == 8192,
-            "skipped tensor payloads must not be read");
-    verify(loader);
-
-    Loader empty(nullptr, nullptr);
-    configure(empty, 4096, 1, 65536);
-    empty.compute_layout(offsets, vector<bool>(6, false));
-    require(empty.chunks.empty() && empty.tensors.empty(), "empty selection performs IO");
-}
-}
-
 int main() {
-    test_header_only_chunk();
-    test_first_chunk_prefix();
-    test_boundaries_and_empty_tensors();
-    test_random_layouts();
-    test_filtered_layout();
-    puts("layout regressions and 1000 randomized layouts passed");
+    setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "", 1);
+    unsetenv("INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE");
+    BufferAllocator single_byte(TENSOR_ALIGNMENT, TENSOR_ALIGNMENT);
+    assert(single_byte.allocate(0) == 0);
+    assert(!single_byte.allocate(0));
+    single_byte.release(0);
+    assert(single_byte.empty());
+
+    for (size_t capacity : {size_t(0), size_t(1), size_t(19)}) {
+        bool rejected = false;
+        try { BufferAllocator invalid(capacity, TENSOR_ALIGNMENT); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    BufferAllocator rounded(32, TENSOR_ALIGNMENT);
+    assert(rounded.allocate(17) == 0);
+    assert(!rounded.allocate(1));
+    rounded.release(0);
+    assert(rounded.allocate(32) == 0);
+
+    BufferAllocator best_fit(256, TENSOR_ALIGNMENT);
+    for (auto [size, offset] : std::vector<std::pair<size_t, size_t>>{
+             {64, 0}, {16, 64}, {32, 80}, {16, 112}, {32, 128}, {16, 160}, {80, 176}})
+        assert(best_fit.allocate(size) == offset);
+    best_fit.release(0);
+    best_fit.release(80);
+    best_fit.release(128);
+    // Prefer the two 32-byte holes over the earlier 64-byte hole, with offset
+    // breaking ties. A 17-byte request occupies the entire aligned 32-byte hole.
+    assert(best_fit.allocate(17) == 80);
+    assert(best_fit.allocate(32) == 128);
+    assert(best_fit.allocate(48) == 0);
+    assert(best_fit.allocate(16) == 48);
+    assert(!best_fit.allocate(1));
+    // Release the middle of two free neighbors, then coalesce the whole pool.
+    best_fit.release(64);
+    best_fit.release(112);
+    best_fit.release(80);
+    for (size_t offset : {0, 48, 128, 160, 176}) best_fit.release(offset);
+    assert(best_fit.empty());
+    assert(best_fit.allocate(256) == 0);
+
+    BufferAllocator pool(4096, TENSOR_ALIGNMENT);
+    assert(pool.allocate(3) == 0);
+    assert(pool.allocate(16) == 16);
+    pool.release(0);
+    pool.release(16);
+    assert(pool.empty());
+    assert(pool.allocate(4096) == 0);
+    assert(!pool.allocate(1));
+    pool.release(0);
+    std::mt19937 random(73);
+    std::vector<std::pair<size_t,size_t>> allocations;
+    for (int i = 0; i < 10000; ++i) {
+        if (!allocations.empty() && random() % 2) {
+            size_t j = random() % allocations.size();
+            pool.release(allocations[j].first);
+            allocations.erase(allocations.begin() + j);
+        } else {
+            size_t size = 1 + random() % 200;
+            if (auto offset = pool.allocate(size)) {
+                assert(*offset % TENSOR_ALIGNMENT == 0 && *offset + size <= 4096);
+                for (auto [start, length] : allocations)
+                    assert(*offset + size <= start || start + length <= *offset);
+                allocations.emplace_back(*offset, size);
+            }
+        }
+    }
+    for (auto allocation : allocations) pool.release(allocation.first);
+    assert(pool.allocate(4096) == 0);
+
+    // Size-first gives loads [190, 210], target-count-first [220, 180].
+    const std::vector<TensorInfo> size_first_inputs{{0,0,100,{0,1}}, {0,100,90,{0}}, {0,190,80,{1}},
+                              {0,270,70,{0,1}}, {0,340,60,{0,1}}};
+    TensorTaskPool size_first(size_first_inputs, 3);
+    assert(size_first.claim(0) == 0);
+    assert(size_first.claim(0) == 1);
+    assert(size_first.claim(1) == 2);
+    assert(size_first.claim(1) == 3);
+    assert(size_first.claim(1) == 4);
+    assert(size_first.claim(0) == -1);
+    assert(size_first.claim(1) == -1);
+    assert(size_first.claim(2) == -1);
+
+    // Target-count-first gives [180, 220], size-first [100, 300].
+    std::vector<TensorInfo> preassigned_tensors{
+        {0,0,100,{0}}, {0,100,90,{1}}, {0,190,80,{0,1}}, {0,270,70,{1}}, {0,340,60,{1}}};
+    TensorTaskPool target_count_first(preassigned_tensors, 2);
+    assert(target_count_first.claim(0) == 0); // Assigned tasks follow descending size.
+    assert(target_count_first.claim(0) == 2);
+    assert(target_count_first.claim(1) == 1);
+    assert(target_count_first.claim(1) == 3);
+    assert(target_count_first.claim(1) == 4);
+    assert(target_count_first.claim(0) == -1);
+    assert(target_count_first.claim(1) == -1);
+
+    TensorTaskPool stolen_assignment(preassigned_tensors, 2);
+    assert(stolen_assignment.claim(1) == 1);
+    assert(stolen_assignment.claim(1) == 3); // Own smaller tasks precede an eligible steal.
+    assert(stolen_assignment.claim(1) == 4);
+    assert(stolen_assignment.claim(1) == 2);
+    assert(stolen_assignment.claim(1) == -1);
+    assert(stolen_assignment.claim(0) == 0);
+    assert(stolen_assignment.claim(0) == -1); // Tensor 2 was stolen.
+
+    // Both plans tie. Assigned work precedes steals, which follow size order.
+    const std::vector<TensorInfo> steals_inputs{{0,0,100,{0,1}}, {0,100,70,{0,1}},
+                           {0,170,60,{0,1}}, {0,230,50,{0,1}}};
+    TensorTaskPool steals(steals_inputs, 2);
+    for (int64_t tensor_id : {1, 2, 0, 3}) assert(steals.claim(1) == tensor_id);
+    assert(steals.claim(0) == -1);
+    assert(steals.claim(1) == -1);
+
+    const std::vector<TensorInfo> zero_tensors_inputs{{0,0,999,{}}, {0,999,0,{0,1}}, {0,999,0,{0,1}}};
+    TensorTaskPool zero_tensors(zero_tensors_inputs, 2);
+    assert(zero_tensors.claim(1) == 1); // Stable ID order, even for zero-byte steals.
+    assert(zero_tensors.claim(0) == 2);
+    assert(zero_tensors.claim(0) == -1);
+    assert(zero_tensors.claim(1) == -1);
+
+    // All zero-byte tasks are preassigned to rank 0. Rank 1 skips its
+    // ineligible prefix and steals task 1. Rank 0 then removes task 2,
+    // the next entry at rank 1's cursor, before rank 1 resumes.
+    const std::vector<TensorInfo> cursor_inputs{
+        {0,0,0,{0}}, {0,0,0,{0,1}}, {0,0,0,{0,1}}, {0,0,0,{0,1}}};
+    TensorTaskPool alternating_claims(cursor_inputs, 2);
+    assert(alternating_claims.claim(1) == 1);
+    assert(alternating_claims.claim(0) == 0);
+    assert(alternating_claims.claim(0) == 2);
+    assert(alternating_claims.claim(1) == 3);
+    assert(alternating_claims.claim(0) == -1);
+    assert(alternating_claims.claim(1) == -1);
+
+    const std::vector<TensorInfo> no_tensors;
+    TensorTaskPool empty_tasks(no_tensors, 2);
+    assert(empty_tasks.claim(0) == -1);
+    assert(empty_tasks.claim(1) == -1);
+
+    std::vector<TensorInfo> naive_tensors{
+        {0,0,1000,{}}, {0,1000,100,{0,1}}, {0,1100,90,{1}},
+        {0,1190,80,{0,1}}, {0,1270,80,{0,1}}, {0,1350,0,{0,1}}, {0,1350,200,{2}}};
+    setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "SIZE", 1);
+    TensorTaskPool naive_size(naive_tensors, 3);
+    assert(naive_size.claim(1) == 1);
+    assert(naive_size.claim(1) == 2);
+    assert(naive_size.claim(1) == 3);
+    assert(naive_size.claim(0) == 4);
+    assert(naive_size.claim(1) == 5);
+    assert(naive_size.claim(1) == -1);
+    assert(naive_size.claim(0) == -1);
+    assert(naive_size.claim(2) == 6);
+    assert(naive_size.claim(2) == -1);
+
+    setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "TARGET_COUNT", 1);
+    TensorTaskPool naive_target_count(naive_tensors, 3);
+    for (int64_t tensor_id : {2, 1, 3, 4, 5}) assert(naive_target_count.claim(1) == tensor_id);
+    assert(naive_target_count.claim(0) == -1);
+    assert(naive_target_count.claim(1) == -1);
+    assert(naive_target_count.claim(2) == 6);
+    assert(naive_target_count.claim(2) == -1);
+    TensorTaskPool naive_empty(no_tensors, 2);
+    assert(naive_empty.claim(0) == -1);
+    assert(naive_empty.claim(1) == -1);
+
+    // Rank 0 skips tensor 0 in the shared order [5, 0, 3, 1, 4, 2].
+    // Its private list has two tensors per file in the smaller bucket.
+    std::vector<TensorInfo> filtered_files{
+        {0,0,10,{1}}, {0,10,10,{0}}, {0,20,10,{0}}, {1,0,10,{0}}, {1,10,10,{0}}, {1,20,20,{0}}};
+    for (const char* policy : {"", "SIZE", "TARGET_COUNT"}) {
+        setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", policy, 1);
+        TensorTaskPool interleaved(filtered_files, 2);
+        auto expected = *policy ? std::vector<int64_t>{5, 3, 1, 4, 2} : std::vector<int64_t>{5, 1, 3, 2, 4};
+        for (int64_t id : expected) assert(interleaved.claim(0) == id);
+        assert(interleaved.claim(0) == -1);
+        assert(interleaved.claim(1) == 0);
+        assert(interleaved.claim(1) == -1);
+    }
+
+    // The two-target group interleaves files in a 1:2 ratio.
+    // The one-target tensor takes priority despite being smaller.
+    setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "TARGET_COUNT", 1);
+    const std::vector<TensorInfo> count_interleaved_inputs{{0,0,10,{1}}, {0,10,10,{0,1}},
+        {1,0,10,{0,1}}, {1,10,10,{0,1}}, {2,0,1,{0}}};
+    TensorTaskPool count_interleaved(count_interleaved_inputs, 2);
+    for (int64_t id : {4, 2, 1, 3}) assert(count_interleaved.claim(0) == id);
+    assert(count_interleaved.claim(0) == -1);
+    assert(count_interleaved.claim(1) == 0);
+    assert(count_interleaved.claim(1) == -1);
+
+    // Reassign equal-size, equal-target tensors by file while retaining quotas.
+    // The shared rotation skips tasks already claimed from the private list.
+    unsetenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY");
+    const std::vector<TensorInfo> assigned_interleaved_inputs{{0,0,10,{0,1}}, {0,10,10,{0,1}},
+        {0,20,10,{0,1}}, {0,30,10,{0,1}}, {1,0,10,{0,1}}, {1,10,10,{0,1}},
+        {2,0,10,{0,1}}, {2,10,10,{0,1}}};
+    TensorTaskPool assigned_interleaved(assigned_interleaved_inputs, 2);
+    for (int64_t id : {0, 4, 6, 2, 1, 5, 7, 3}) assert(assigned_interleaved.claim(0) == id);
+    assert(assigned_interleaved.claim(0) == -1);
+    assert(assigned_interleaved.claim(1) == -1);
+
+    // Rank 1's forced 20-byte tensor makes the shared-group quotas [3, 1].
+    // File 1 has three tensors, so it is assigned first. Rank 1 must leave
+    // the rotation after one shared tensor; its zero-quota peers never enter.
+    std::vector<TensorInfo> quota_tensors{
+        {2,0,20,{1}}, {0,0,10,{0,1}}, {1,0,10,{0,1}},
+        {1,10,10,{0,1}}, {1,20,10,{0,1}}, {3,0,10,{2}}};
+    TensorTaskPool quota_interleaved(quota_tensors, 3);
+    for (int64_t id : {2, 1, 4}) assert(quota_interleaved.claim(0) == id);
+    for (int64_t id : {0, 3}) assert(quota_interleaved.claim(1) == id);
+    assert(quota_interleaved.claim(2) == 5);
+    for (int rank = 0; rank < 3; ++rank) assert(quota_interleaved.claim(rank) == -1);
+
+    // Spread the two minority-file tensors across the full ten-task bucket.
+    std::vector<TensorInfo> uneven_files;
+    for (size_t i = 0; i < 8; ++i) uneven_files.push_back({0, i * 10, 10, {0}});
+    for (size_t i = 0; i < 2; ++i) uneven_files.push_back({1, i * 10, 10, {0}});
+    for (const char* policy : {"", "SIZE", "TARGET_COUNT"}) {
+        setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", policy, 1);
+        TensorTaskPool proportional(uneven_files, 1);
+        for (int64_t id : {0, 1, 8, 2, 3, 4, 5, 9, 6, 7}) assert(proportional.claim(0) == id);
+        assert(proportional.claim(0) == -1);
+    }
+
+    // Unequal sizes rotate within [8,16), but 16 and 7 belong to other buckets.
+    // Both private and shared lists use the same size buckets.
+    std::vector<TensorInfo> bucket_tensors{
+        {0,0,15,{0}}, {0,15,14,{0}}, {0,29,8,{0}}, {0,37,7,{0}},
+        {0,44,0,{0}}, {1,0,13,{0}}, {1,13,9,{0}}, {1,22,4,{0}},
+        {1,26,0,{0}}, {2,0,16,{0}}, {2,16,1,{0}}};
+    for (const char* policy : {"", "SIZE", "TARGET_COUNT"}) {
+        setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", policy, 1);
+        TensorTaskPool bucket_interleaved(bucket_tensors, 1);
+        for (int64_t id : {9, 0, 5, 1, 6, 2, 3, 7, 10, 4, 8})
+            assert(bucket_interleaved.claim(0) == id);
+        assert(bucket_interleaved.claim(0) == -1);
+    }
+    unsetenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY");
+
+    setenv("INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE", "1", 1);
+    TensorTaskPool original_quotas(quota_tensors, 3);
+    for (int64_t id : {1, 2, 3}) assert(original_quotas.claim(0) == id);
+    for (int64_t id : {0, 4}) assert(original_quotas.claim(1) == id);
+    assert(original_quotas.claim(2) == 5);
+    for (int rank = 0; rank < 3; ++rank) assert(original_quotas.claim(rank) == -1);
+    TensorTaskPool no_interleave(bucket_tensors, 1);
+    for (int64_t id : {9, 0, 1, 5, 6, 2, 3, 7, 10, 4, 8})
+        assert(no_interleave.claim(0) == id);
+    assert(no_interleave.claim(0) == -1);
+    unsetenv("INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE");
+
+    const std::vector<TensorInfo> empty_interleaved_inputs{{0,0,0,{0,1}}, {0,0,0,{0,1}},
+        {1,0,0,{0,1}}, {1,0,0,{0,1}}, {2,0,0,{0,1}}};
+    TensorTaskPool empty_interleaved(empty_interleaved_inputs, 2);
+    for (int64_t id : {0, 2, 4, 1, 3}) assert(empty_interleaved.claim(1) == id);
+    assert(empty_interleaved.claim(0) == -1);
+    assert(empty_interleaved.claim(1) == -1);
+
+    setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "INVALID", 1);
+    bool invalid_mode_rejected = false;
+    try { TensorTaskPool invalid_mode(no_tensors, 2); }
+    catch (const std::invalid_argument&) { invalid_mode_rejected = true; }
+    assert(invalid_mode_rejected);
+    unsetenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY");
+
+    // All 720 orders of a three-rank triangle. Later grants may arrive first;
+    // execute only when both endpoint windows match their allocated sequence.
+    std::vector<std::pair<int,int>> edges{{0,1},{1,0},{0,2},{2,0},{1,2},{2,1}};
+    std::vector<int> order(6); std::iota(order.begin(), order.end(), 0);
+    do {
+        MessageSequencer allocator(3);
+        std::vector<MessageSequence> msns;
+        for (int i : order) msns.push_back(allocator.allocate(edges[i].first, edges[i].second));
+        int64_t current[3] = {}; bool done[6] = {}; int remaining = 6;
+        while (remaining) {
+            bool progress = false;
+            for (int j = 5; j >= 0; --j) {
+                auto [src,dst] = edges[order[j]];
+                if (!done[j] && current[src] == msns[j].source && current[dst] == msns[j].destination) {
+                    ++current[src]; ++current[dst]; done[j] = true; --remaining; progress = true;
+                }
+            }
+            assert(progress);
+        }
+    } while (std::next_permutation(order.begin(), order.end()));
+
+    Channel<size_t> channel;
+    std::thread producer([&] { for (size_t i=0; i<100000; ++i) channel.push(i); });
+    for (size_t i=0; i<100000; ++i) {
+        size_t result;
+        while (!channel.pop(result)) std::this_thread::yield();
+        assert(result == i);
+    }
+    producer.join();
 }

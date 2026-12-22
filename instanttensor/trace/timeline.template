@@ -1,0 +1,933 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InstantTensor · Loading timeline</title>
+<style>
+* { box-sizing:border-box }
+:root { font:14px system-ui,sans-serif; color:#183247; background:#f3f6f9; --label:235px; --line:#dce5ec }
+body,h1,h2,p { margin:0 }
+body { font-variant-numeric:tabular-nums }
+header { background:#102c3e; color:white }
+main,.head { max-width:1800px; margin:auto; padding:0 3vw }
+.head { padding-block:22px }
+.brand { color:#95e2d5; display:flex; align-items:center; gap:9px; font:bold 14px monospace }
+h1 { font:600 25px system-ui; margin:7px 0 }
+h2 { font:600 16px system-ui }
+.head p { color:#cadce7; font-size:13px }
+.row { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+.between { justify-content:space-between }
+#metrics { display:flex; gap:20px; flex-wrap:wrap }
+.metric { border-left:1px solid #426073; padding-left:20px; font-size:12px; color:#bdd2df }
+.metric strong { display:block; margin-top:4px; color:white; font-size:22px; font-weight:600 }
+.panel { background:white; border:1px solid var(--line); border-radius:10px; margin-top:14px }
+.pad { padding:13px 16px }
+small,.note,summary { font-size:12px; color:#536b7e }
+.note { line-height:1.6 }
+summary { font-weight:600; cursor:pointer }
+details p,details .scroll { margin-top:9px }
+button,input,select { background:white; border:1px solid #cedbe4; font:13px system-ui; color:inherit; padding:6px 9px; min-height:33px; border-radius:6px; max-width:100% }
+button,select { cursor:pointer }
+button:hover,#rank,#channel { color:#096e70; background:#edf8f7; border-color:#aed9d7 }
+button:disabled { opacity:.45; cursor:default }
+input { width:165px }
+#rank,#channel { font-weight:600; max-width:205px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#rank::after,#channel::after { content:" ▾" }
+.picker { position:fixed; inset:auto; margin:0; width:min(292px,96vw); max-height:90vh; padding:0 8px 8px;
+    background:white; color:inherit; border:1px solid #cbd9e3; border-radius:9px; box-shadow:0 8px 26px #102c3e2b }
+.picker .actions { position:sticky; top:0; padding:8px 0; background:white; border-bottom:1px solid var(--line); gap:4px }
+.picker strong { margin:0 auto 0 6px; font-size:13px }
+.picker button { font-size:12px; min-height:26px; padding:3px 7px }
+.choice { display:flex; align-items:center; border-radius:5px; padding-right:4px; font-size:13px }
+.choice:hover,.choice:focus-within { background:#edf8f7 }
+.choice label { cursor:pointer; flex:1; padding:8px 6px; display:flex; align-items:center; gap:8px }
+.choice input { margin:0; width:15px; height:15px; min-height:0; accent-color:#007b74 }
+.choice button { color:#096e70; border-color:transparent; background:transparent }
+.choice button:hover { border-color:#aed9d7 }
+.choice.child { padding-left:16px }
+#overviewScroll { max-height:max(350px,52vh); overflow-y:auto; scrollbar-width:thin }
+#filters { position:sticky; top:0; background:white; z-index:1; border-radius:10px 10px 0 0; box-shadow:0 1px 0 var(--line) }
+#filters .row { gap:7px }
+#legend { font-size:12px; color:#40596b }
+#legendRow { padding:0 16px 9px }
+#page { width:5.5em; text-align:center }
+#pagination { font-size:12px; color:#40596b }
+#pagination button,#page { min-height:27px; padding:3px 6px }
+#window { font-size:12px; color:#086e71; background:#e7f5f4; border-radius:5px; padding:5px 8px }
+#selection,#brush { fill:#00857c0d; stroke:#006e69; stroke-width:2 }
+#brush { fill:#099b9133 }
+.dot { display:inline-block; width:9px; height:9px; margin-right:4px; border-radius:2px }
+#count { background:#ecf5f6; color:#086e71; border-radius:6px; padding:4px 8px; font-size:12px }
+svg { display:block; width:100%; min-width:0; overflow:hidden }
+svg text { font:11px system-ui; fill:#50697d }
+#overview { touch-action:pan-y; cursor:crosshair }
+#overviewTicks { height:28px }
+#axis { touch-action:none; cursor:crosshair }
+#scale,.item { display:grid; grid-template-columns:var(--column) minmax(0,1fr); align-items:center }
+#scale { position:relative; background:#f4f8fa; padding:0; border-top:1px solid var(--line) }
+#scale span { padding-left:14px }
+#filters,#body { --column:clamp(126px,var(--label),100% - 175px) }
+#body { position:relative }
+.divider { position:absolute; top:0; bottom:0; left:var(--column); width:10px; transform:translateX(-50%); cursor:col-resize; touch-action:none }
+.divider::before { content:""; position:absolute; inset:0 auto 0 4px; width:1px; background:#c6d5df }
+#splitter::after { content:""; position:absolute; inset:7px 2px; border-inline:2px solid #609399 }
+.divider:hover::before,.divider:focus-visible::before,.resizing .divider::before { width:2px; background:#008778 }
+.resizing { cursor:col-resize; user-select:none }
+.message-link { pointer-events:none; stroke:#46647c; stroke-width:1.1; fill:none; marker-end:url(#arrow) }
+.time-link { opacity:.8; stroke-dasharray:3 2 }
+.flow { display:grid; grid-template-columns:110px 1fr 46px 1fr 60px 1fr; min-width:770px; align-items:center; padding:9px 12px; font-size:12px }
+.flow + .flow { border-top:1px solid var(--line) }
+.flow .node { padding:5px 9px; border:1px solid #dbe4ea; background:#f6f9fb; border-radius:5px }
+.flow .branch { display:grid; gap:6px }
+.flow small { display:block; font-size:11px }
+.flow svg { height:100% }
+#axis { height:30px }
+.item { border-bottom:1px solid #e6edf3; cursor:pointer; background:white; border-radius:0 }
+.item:nth-child(even) { background:#fafcfd }
+.item:hover,.item:focus-visible { background:#eafbfa }
+.name { padding:0 10px 0 13px; display:flex; gap:10px; align-items:center; justify-content:space-between; min-width:0; font:12px/16px ui-monospace,monospace }
+.name b { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; direction:rtl; text-align:left }
+.lane { font-family:system-ui,sans-serif; display:block; line-height:var(--lane-height); text-align:right }
+.name span { color:#587286; font-size:11px; flex-shrink:0 }
+#rows { position:relative }
+#cursor { position:absolute; width:1px; background:#173f6066; inset-block:0; pointer-events:none }
+#tip { position:fixed; pointer-events:none; z-index:5; padding:9px 12px; border-radius:7px; font-size:12px; color:white; background:#102c3ef5; line-height:1.7; max-width:min(480px,95vw); overflow-wrap:anywhere; white-space:pre-line }
+#tip:empty { display:none }
+dialog { border:0; padding:0; width:min(1360px,96vw); max-width:none; max-height:94vh; border-radius:12px; color:inherit }
+dialog::backdrop { background:#09203199 }
+body:has(dialog[open]) { overflow:hidden }
+.dhead { position:sticky; top:0; z-index:2; background:white; border-bottom:1px solid var(--line) }
+.dhead h2 { overflow-wrap:anywhere; max-width:85% }
+#detail h3 { font-size:14px; margin:16px 0 8px }
+.scroll { border-radius:7px; border:1px solid var(--line); overflow:auto }
+table { width:100%; border-collapse:collapse; white-space:nowrap; font-size:12px; text-align:right }
+th,td { padding:7px 10px; border-bottom:1px solid #e6edf3 }
+th { font-weight:600; background:#f3f7fa }
+td:first-child,th:first-child { text-align:left }
+tr:last-child td { border:0 }
+tr:hover { background:#f3fbfa }
+footer { margin:18px 0 36px; overflow-wrap:anywhere }
+@media(max-width:780px) {
+ :root { --label:135px }
+ main,.head { padding-inline:10px }
+ .pad { padding:9px }
+ .name { padding:0 4px; gap:3px; font-size:10px }
+ .name span { font-size:10px }
+ .metric { padding-left:0; border:none }
+ .metric strong { font-size:17px }
+ #filters { position:static }
+ button,select,input { font-size:12px; min-height:28px; padding:4px }
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+<path d="M0 0L6 3L0 6Z" fill="#46647c"/></marker></defs>
+</svg>
+<header><div class="head row between">
+<div><div class="brand"><svg style="width:30px;height:20px" aria-hidden="true"><path stroke="#72d2c4" stroke-width="3.5" stroke-linecap="round" d="M2 3h13M8 10h18M14 17h8"/></svg>InstantTensor</div>
+<h1>Loading timeline</h1><p id="info"></p></div><div id="metrics"></div>
+</div></header>
+<main>
+<section class="panel">
+<div class="row between pad"><h2 id="summary"></h2><span id="stats" class="note"></span></div>
+<div id="overviewScroll"><svg id="overview" aria-label="Whole session. Drag to zoom."></svg></div>
+<svg id="overviewTicks" aria-label="Session time in milliseconds"></svg>
+<div class="row between pad note"><span id="hint"></span><span>Drag across the overview or time axis to zoom. Double-click to reset.</span></div>
+</section>
+<details class="panel pad note"><summary>Configuration and timing details</summary>
+<div id="config"></div>
+<p>Times are in milliseconds relative to the earliest trace start, after metadata preparation and communicator setup.
+With all operations selected, the overview counts local tensors from staging allocation and remote tensors from receive allocation until device slot release.
+Staging and Device slot count only live allocations in the selected pool. Payload sums tensor sizes. Allocated includes alignment padding and the minimum allocation for empty tensors.
+IO spans run from first chunk submission to final completion observation, including retries. Synchronous backends also show worker execution.</p>
+<p>GPU intervals use timing events on the operation stream. Their position on the host clock is estimated from submission and completion bounds.
+NCCL intervals include waits for peers. Control timestamps mark the send interval and complete record reception, or local routing and dispatch.
+The task pool manager assigns tensors on rank 0. Two-sided transfers use the last rank as the MSN manager.
+One-sided transfers use a FIFO sequence per directed peer pair. WRITTEN follows put completion and enables the matching wait.
+Each control lane shows outgoing messages above incoming messages. Arrows connect the two endpoints, including local exchanges.</p>
+<p>User consumption runs from the iterator yield until iteration resumes or the loader closes, including stream synchronization for borrowed views.
+With copy=True the loader can release its buffer before user consumption. Shaded intervals can overlap. Narrow events have a minimum display width.</p>
+</details>
+<section class="panel">
+<div id="filters">
+<div class="row between pad"><div class="row">
+<h2>Tensors</h2><span id="count"></span>
+<button id="rank" popovertarget="rankChoices" aria-label="Filter ranks and managers"></button>
+<div id="rankChoices" class="picker" popover aria-label="Ranks and managers"></div>
+<button id="channel" popovertarget="channelChoices" aria-label="Filter operations"></button>
+<div id="channelChoices" class="picker" popover aria-label="Operations"></div>
+<input id="search" type="search" placeholder="Name or ID" aria-label="Filter by name or ID">
+<select id="owner" aria-label="Filter by source"><option value="">All sources</option></select>
+<select id="sort" aria-label="Sort by"><option value="start">Start time</option><option value="id">Tensor ID</option><option value="duration">Longest first</option><option value="msn">Global MSN</option></select>
+</div><div class="row"><output id="window" aria-label="Visible time range"></output>
+<button id="left" title="Pan left">←</button><button id="out" title="Zoom out">−</button><button id="in" title="Zoom in from the start of the visible range">+</button><button id="right" title="Pan right">→</button><button id="fit">Fit</button><button id="reset">Reset</button></div></div>
+<div id="legendRow" class="row between">
+<div id="legend" class="row"></div>
+<div id="pagination" class="row">
+<button id="prevPage">Previous</button>
+<label>Page <input id="page" type="number" min="1" step="1" inputmode="numeric" title="Enter a page number and press Enter"></label>
+<span id="pages"></span><button id="nextPage">Next</button>
+</div></div>
+<div id="scale"><span class="note" id="axisTitle"></span><svg id="axis" aria-label="Time axis in milliseconds"></svg>
+<div class="divider" id="splitter" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Tensor column width"
+     title="Drag to resize the tensor column. Double-click to reset."></div></div>
+</div>
+<div id="body"><div id="rows"></div><div class="divider" aria-hidden="true"></div></div>
+<div class="pad"><small>Click a tensor to inspect its events.</small></div>
+</section>
+<footer id="session" class="note"></footer>
+</main>
+<dialog id="modal"><div class="row between pad dhead"><h2 id="title"></h2><div class="row"><button id="prev">←</button><button id="next">→</button><button id="close">Close ×</button></div></div><div id="detail" class="pad"></div></dialog>
+<div id="tip"></div>
+<script type="application/json" id="data">__REPORT__</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const data = JSON.parse($('data').textContent);
+const ranks = data.ranks.map((_,i) => i);
+const maxTime = Math.max(.001,...data.ranks.map(r => r.stop));
+const fmt = (v, precision=3) => v == null ? '—' : v.toFixed(precision);
+const escapeHTML = value => String(value).replace(/[&<>"']/g, c => ({
+    '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+})[c]);
+function bytes(n) {
+    if (!n) return '0 B';
+    const i = Math.min(3,Math.floor(Math.log2(n)/10));
+    return fmt(n/1024**i, i ? 2 : 0)+' '+['B','KiB','MiB','GiB'][i];
+}
+function table(headers, rows) {
+    const headings = headers.map(h => '<th>'+escapeHTML(h)+'</th>').join('');
+    const body = rows.map(row => '<tr>'+row.map(x => '<td>'+escapeHTML(x)+'</td>').join('')+'</tr>').join('');
+    return '<div class="scroll"><table><thead><tr>'+headings+'</tr></thead><tbody>'+body+'</tbody></table></div>';
+}
+function metric(label, value) {
+    return '<div class="metric">'+label+'<strong>'+value+'</strong></div>';
+}
+const oneSided=data.ranks[0].transfer_backend==='NCCL_ONE_SIDED';
+if(oneSided)$('sort').querySelector('[value="msn"]').remove();
+const kinds = {
+    stage:['Staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
+    send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
+    put:['NCCL PutSignal','#7345b6'],wait:['NCCL WaitSignal','#9a5ace'],
+    ready:['Ready','#455787'],user:['User consumption','#df6226'],device:['Device slot','#99aebe'],
+    tx:['Control TX','#c18700'],rx:['Control RX','#d34376']
+};
+const managers = {
+    pool:{name:'Task pool manager',short:'Pool',rank:0},
+    msn:{name:'MSN manager',short:'MSN',rank:ranks.length-1}
+};
+function laneName(r,compact=false) {
+    const manager=managers[r];
+    if(!manager)return 'R'+r;
+    return (compact?manager.short:manager.name)+' (R'+manager.rank+')';
+}
+const laneOrder = ['pool',...ranks,'msn'];
+const channelKind = k => k==='tx'||k==='rx'?'control':k;
+const channelNames = new Map([['control','Control']]);
+for (const [kind,[label]] of Object.entries(kinds)) {
+    if (channelKind(kind)!=='control') channelNames.set(kind,label);
+}
+const present = new Set();
+for (const row of data.rows) {
+    const active = new Set(row.events.map(e=>e[0]));
+    row.lanes = laneOrder.filter(r=>active.has(r));
+    row.msn = row.gpu.find(op=>op.msn!=null)?.msn ?? Infinity;
+    for (const [r,k] of row.events) {
+        present.add(r+'-'+channelKind(k));
+    }
+}
+for (const r of ranks) $('owner').add(new Option('Source R'+r,r));
+
+// Filters hold independent sets. NCCL is a shortcut for its two directions,
+// so selecting a group and a direction can never duplicate an event.
+function picker(id,title,options) {
+    const button=$(id),panel=$(id+'Choices');
+    const keys=[...options.keys()],selected=new Set(keys),checks=[];
+    panel.innerHTML='<div class="actions row"><strong>'+title+'</strong><button>All</button><button>Clear</button><button>Done</button></div>';
+    const [all,clear,done]=panel.querySelectorAll('button');
+    const update=()=>{
+        for(const [input,values] of checks) {
+            input.checked=values.every(v=>selected.has(v));
+            input.indeterminate=!input.checked&&values.some(v=>selected.has(v));
+        }
+        const names=keys.filter(k=>selected.has(k)).map(k=>options.get(k));
+        const noun=title.toLowerCase();
+        const summary=names.length<=2?names.join(', '):names.length+' '+noun;
+        button.textContent=!names.length?'No '+noun:names.length===keys.length?'All '+noun:summary;
+        button.title=names.join(', ')||button.textContent;
+        button.setAttribute('aria-label',title+' · '+button.textContent);
+    };
+    const change=(values,checked,replace=false)=>{
+        if(replace)selected.clear();
+        for(const value of values) {
+            if(checked)selected.add(value);
+            else selected.delete(value);
+        }
+        update();
+        page=0;
+        $('overviewScroll').scrollTop=0;
+        plot();
+    };
+    all.onclick=()=>change(keys,true);
+    clear.onclick=()=>change(keys,false);
+    done.onclick=()=>panel.hidePopover();
+    function choice(label,values,child=false) {
+        const row=document.createElement('div');
+        row.className=child?'choice child':'choice';
+        row.innerHTML='<label><input type="checkbox">'+escapeHTML(label)+'</label><button>Only</button>';
+        const input=row.querySelector('input'),only=row.querySelector('button');
+        input.value=values.join(',');
+        input.onchange=()=>change(values,input.checked);
+        only.setAttribute('aria-label','Only '+label);
+        only.onclick=()=>change(values,true,true);
+        checks.push([input,values]);
+        panel.append(row);
+    }
+    const nccl=keys.filter(k=>['send','recv','put','wait'].includes(k));
+    for(const [key,label] of options) {
+        if(nccl.length>1&&key===nccl[0])choice('NCCL',nccl);
+        choice(label,[key],nccl.length>1&&nccl.includes(key));
+    }
+    panel.onbeforetoggle=e=>{
+        if(e.newState!=='open')return;
+        const box=button.getBoundingClientRect();
+        const below=innerHeight-box.bottom>=Math.min(450,box.top);
+        panel.style.left=Math.max(4,Math.min(box.left,innerWidth-300))+'px';
+        panel.style.top=below?box.bottom+4+'px':'auto';
+        panel.style.bottom=below?'auto':innerHeight-box.top+4+'px';
+        panel.style.maxHeight=(below?innerHeight-box.bottom:box.top)-10+'px';
+    };
+    update();
+    return selected;
+}
+const roleOptions=new Map(ranks.map(r=>[r,'Rank '+r]));
+for(const id of Object.keys(managers))if(present.has(id+'-control'))roleOptions.set(id,laneName(id));
+const operationOptions=new Map([...channelNames].filter(([k])=>laneOrder.some(r=>present.has(r+'-'+k))));
+const selectedRanks=picker('rank','Ranks',roleOptions);
+const selectedOps=picker('channel','Operations',operationOptions);
+$('session').textContent = 'Session '+data.session;
+$('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+' · '+data.rows.length+' tensors';
+$('metrics').innerHTML = metric('Unique payload', bytes(data.rows.reduce((n,t)=>n+t.size,0)))+
+    metric('Transfers',data.rows.reduce((n,t)=>n+t.gpu.filter(op=>op.kind==='send'||op.kind==='put').length,0))+
+    metric('Session span',fmt(maxTime,2)+' ms');
+$('config').innerHTML = table(['Rank','Host','Device','IO backend','Transfer backend','IO depth','Chunk','Staging','Device pool','Copy','Open to close (ms)'],
+    data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.transfer_backend??"NCCL_TWO_SIDED",r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
+        bytes(r.device_buffer_size),r.copy,fmt(r.stop-r.start)]));
+if (data.rows.some(row=>row.owner===0&&!row.messages.some(m=>m.sender==='pool'))) {
+    $('info').textContent += ' · This trace lacks local task claims on R0.';
+}
+if (data.multiHost) {
+    $('info').textContent += ' · Multi-host alignment uses system clocks. Clock skew can affect ordering.';
+}
+const svgLine = (x,y,u,v,c) => '<line x1="'+x+'" y1="'+y+'" x2="'+u+'" y2="'+v+'" stroke="'+c+'"/>';
+const svgText = (x,y,value,anchor='start') => '<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+escapeHTML(value)+'</text>';
+function rect(x,y,w,h,c,tip='',id=null) {
+    const attr = id==null ? '' : ' data-id="'+id+'"';
+    return '<rect x="'+x+'" y="'+y+'" width="'+Math.max(w,1.7)+'" height="'+h+'" fill="'+c+'" rx="1" data-tip="'+escapeHTML(tip)+'"'+attr+'/>';
+}
+function ticks(width,from,to,y,height) {
+    let text='', grid='';
+    const count=Math.max(2,Math.floor(width/120));
+    for(let i=0;i<=count;i++) {
+        const x=i*width/count;
+        text+=svgText(x+(i===0?3:i===count?-3:0),y,fmt(from+i*(to-from)/count,to-from>80?1:3)+(i===count?' ms':''),
+                      i===count?'end':i===0?'start':'middle');
+        grid+=svgLine(x,0,x,height,'#e2eaf0');
+    }
+    return {text,grid};
+}
+function eventName([r,k,a,b,info]) {
+    return laneName(r)+' · '+kinds[k][0]+(typeof info==='string'?' · '+info:'');
+}
+function eventTip(e) {
+    const [,k,a,b]=e;
+    const interval=fmt(a,5)+(a===b?' ms':' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+    if(k==='user') {
+        const resumed=e[4];
+        return eventName(e)+'\n'+interval+'\nYielded to caller · '+
+            (resumed==null?'closed before iterator resumed':'iterator resumed at '+fmt(resumed,5)+' ms');
+    }
+    return eventName(e)+'\n'+interval;
+}
+// Count [start, stop) intervals. Apply all changes at a timestamp together so
+// that immediate reuse of a slot does not produce a transient peak.
+function channelStats(intervals) {
+    const changes=[];
+    for(const [a,b,size=0,reserved=0] of intervals) {
+        if(b>a)changes.push([a,1,size,reserved],[b,-1,-size,-reserved]);
+    }
+    changes.sort((a,b)=>a[0]-b[0]);
+    const points=[];
+    let count=0,payload=0,allocated=0,peak=0,peakPayload=0,peakAllocated=0,covered=0,last=0;
+    for(let i=0;i<changes.length;) {
+        const time=changes[i][0];
+        if(count)covered+=time-last;
+        while(i<changes.length&&changes[i][0]===time) {
+            const [,delta,size,reserved]=changes[i++];
+            count+=delta;
+            payload+=size;
+            allocated+=reserved;
+        }
+        last=time;
+        peak=Math.max(peak,count);
+        peakPayload=Math.max(peakPayload,payload);
+        peakAllocated=Math.max(peakAllocated,allocated);
+        points.push({time,count,payload,allocated});
+    }
+    return {covered,peak,peakPayload,peakAllocated,points};
+}
+function usageAt(track,time) {
+    const points=track.points;
+    let left=0,right=points.length;
+    while(left<right) {
+        const mid=Math.floor((left+right)/2);
+        if(points[mid].time<=time)left=mid+1;
+        else right=mid;
+    }
+    return points[left-1]??{count:0,payload:0,allocated:0};
+}
+function stepPlot(track,key,x,bottom,peak,color) {
+    let path='M'+x(0)+' '+bottom;
+    const scale=32/Math.max(1,peak);
+    for(const point of track.points)path+=' H'+x(point.time)+' V'+(bottom-point[key]*scale);
+    return '<path d="'+path+'" fill="'+color+'" fill-opacity=".08" stroke="'+color+'" stroke-width="1.5"/>';
+}
+let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,current=-1;
+let filtered=[],visible=[],overviewTracks=[];
+const isMemory=op=>op==='stage'||op==='device';
+const allOps=()=>selectedOps.size===operationOptions.size;
+const pageSize=100;
+function selectRows() {
+    const unfiltered=allOps()&&selectedRanks.size===roleOptions.size;
+    const query=$('search').value.toLowerCase().trim(),owner=$('owner').value;
+    filtered=[];
+    for(const row of data.rows) {
+        if(owner!==''&&row.owner!==+owner) continue;
+        if(query&&!row.name.toLowerCase().includes(query)&&String(row.id)!==query) continue;
+        const events=unfiltered?row.events:row.events.filter(([r,k])=>selectedRanks.has(r)&&selectedOps.has(channelKind(k)));
+        if(!events.length)continue;
+        const lanes=unfiltered?row.lanes:row.lanes.filter(r=>events.some(e=>e[0]===r));
+        const start=events[0][2];
+        const stop=unfiltered?row.end:events.reduce((t,e)=>Math.max(t,e[3]),start);
+        const duration=selectedOps.size===1&&selectedRanks.size===1?events.reduce((s,e)=>s+e[3]-e[2],0):stop-start;
+        filtered.push({row,events,lanes,start,stop,duration});
+    }
+    const sort=$('sort').value;
+    filtered.sort((a,b)=>sort==='start'?a.start-b.start:sort==='duration'?b.duration-a.duration:
+                   sort==='msn'?a.row.msn-b.row.msn:a.row.id-b.row.id);
+    visible=filtered.filter(t=>t.events.some(e=>e[3]>=lo&&e[2]<=hi));
+}
+function buildOverviewTracks() {
+    const tracks=[];
+    const physical=ranks.filter(r=>selectedRanks.has(r));
+    if(!selectedOps.size||!selectedRanks.size)return tracks;
+    if(allOps()&&physical.length) {
+        const series=new Map(physical.map(r=>[r,[[],[]]]));
+        for(const {row,events} of filtered)for(const [r,k,a,b] of events) {
+            if(k!=='device')continue;
+            const local=r===row.owner;
+            series.get(r)[local?0:1].push([local?row.stage:a,b]);
+        }
+        for(const [rank,pair] of series) {
+            const [local,remote]=pair.map(channelStats);
+            tracks.push({rank,local,remote});
+        }
+    }
+    // Keep each operation's ranks adjacent, including ranks with no events.
+    const byOp=new Map();
+    for(const op of operationOptions.keys()) {
+        if(!selectedOps.has(op))continue;
+        const lanes=new Map();
+        for(const rank of laneOrder) {
+            if(!selectedRanks.has(rank)||(managers[rank]&&op!=='control'))continue;
+            const items=[];
+            tracks.push({rank,op,items});
+            lanes.set(rank,items);
+        }
+        byOp.set(op,lanes);
+    }
+    for(const {row,events} of filtered)for(const e of events)
+        byOp.get(channelKind(e[1])).get(e[0]).push([row,e]);
+    for(const track of tracks) {
+        if(!track.op)continue;
+        const {rank,op,items}=track;
+        const config=data.ranks[rank];
+        const alignment=op==='stage'?config?.page_size:config?.tensor_alignment;
+        const intervals=items.map(([row,[,,a,b]])=>{
+            if(!isMemory(op))return [a,b];
+            // BufferAllocator reserves at least one alignment unit.
+            const requested=op==='stage'?row.padded:row.size;
+            const reserved=alignment?Math.max(1,Math.ceil(requested/alignment))*alignment:0;
+            return [a,b,row.size,reserved];
+        });
+        Object.assign(track,channelStats(intervals),{hasAllocation:!!alignment});
+    }
+    return tracks;
+}
+function overviewLabel() {
+    const first=overviewTracks[0];
+    if(!first) {
+        $('summary').textContent='No lanes selected';
+        $('stats').textContent='';
+        $('hint').textContent=selectedOps.size&&selectedRanks.size?'Managers only handle control messages.':'Choose at least one rank and one operation.';
+        return;
+    }
+    const oneOp=overviewTracks.every(t=>t.op===first.op);
+    const title=oneOp?channelNames.get(first.op):allOps()?'All operations':'Selected operations';
+    $('summary').textContent=(selectedRanks.size===1?laneName(first.rank)+' · ':'')+title;
+    const memory=overviewTracks.filter(t=>isMemory(t.op));
+    $('hint').textContent=memory.length?'Hover for live tensor counts and byte totals. '+(memory.every(t=>t.hasAllocation)?
+        'Allocated bytes include padding.':'Older traces without alignment data show payload bytes.'):
+        'Each bar is an event. Click to inspect a tensor.';
+    if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length?'Shared scales per operation':'Coverage per lane');
+    else if(!first.peak)$('stats').textContent=first.items.length?first.items.length+' markers':'No events';
+    else $('stats').textContent=fmt(first.covered)+' ms covered · '+fmt(100*first.covered/maxTime,1)+'% of session · peak '+first.peak;
+}
+function renderOverview() {
+    const el=$('overview');
+    overviewTracks=buildOverviewTracks();
+    overviewLabel();
+    const showResidents=overviewTracks.length&&!overviewTracks[0].op;
+    let height=showResidents?28:0;
+    const scales=new Map();
+    for(const track of overviewTracks) {
+        const {op}=track;
+        track.top=height;
+        height+=isMemory(op)?104:op?48:43;
+        track.bottom=height;
+        if(!scales.has(op))scales.set(op,{count:1,bytes:1});
+        const scale=scales.get(op);
+        scale.count=Math.max(scale.count,op?track.peak:Math.max(track.local.peak,track.remote.peak));
+        if(isMemory(op))scale.bytes=Math.max(scale.bytes,track.hasAllocation?track.peakAllocated:track.peakPayload);
+    }
+    height=Math.max(height,43);
+    el.style.height=height+'px';
+    const w=el.clientWidth-labelWidth,x=t=>labelWidth+t*w/maxTime;
+    let svg='';
+    if(showResidents) {
+        svg+=svgText(12,18,'Resident tensors')+
+            rect(labelWidth+4,10,8,8,'#008778')+svgText(labelWidth+17,18,'Local')+
+            rect(labelWidth+66,10,8,8,'#7345b6')+svgText(labelWidth+79,18,'Remote');
+    }
+    for(const track of overviewTracks) {
+        const {op,top:y}=track,scale=scales.get(op);
+        const label=laneName(track.rank,labelWidth<225);
+        if(y)svg+=svgLine(0,y,labelWidth+w,y,'#dde6ed');
+        if(!op) {
+            const {local,remote}=track;
+            svg+=svgText(12,y+16,label+'   Local '+local.peak)+svgText(12,y+32,'Remote '+remote.peak);
+            svg+=svgLine(labelWidth,y+38,labelWidth+w,y+38,'#dde6ed');
+            svg+=stepPlot(local,'count',x,y+38,scale.count,'#008778')+stepPlot(remote,'count',x,y+38,scale.count,'#7345b6');
+            continue;
+        }
+        const memory=isMemory(op);
+        if(memory) {
+            const peakBytes=track.hasAllocation?track.peakAllocated:track.peakPayload;
+            svg+=svgText(12,y+16,label+' · '+channelNames.get(op))+svgText(12,y+32,'Peak '+track.peak+' tensors');
+            svg+=svgText(12,y+56,track.hasAllocation?'Allocated bytes':'Payload bytes')+svgText(12,y+72,'Peak '+bytes(peakBytes));
+            svg+=svgLine(labelWidth,y+37,labelWidth+w,y+37,'#dde6ed')+svgLine(labelWidth,y+77,labelWidth+w,y+77,'#dde6ed');
+            svg+=stepPlot(track,'count',x,y+37,scale.count,'#008778');
+            svg+=stepPlot(track,track.hasAllocation?'allocated':'payload',x,y+77,scale.bytes,'#2074cf');
+        }
+        const coverage=!track.items.length?'No events':track.peak?fmt(100*track.covered/maxTime,1)+'% covered':track.items.length+' markers';
+        if(!memory)svg+=svgText(12,y+18,managers[track.rank]?label:label+' · '+channelNames.get(op));
+        svg+=svgText(12,y+(memory?96:34),coverage);
+        for(const [row,e] of track.items) {
+            const [,k,a,b]=e;
+            const [dy,h]=eventBand(k,memory?14:30);
+            svg+=rect(x(a),y+(memory?83:9)+dy,x(b)-x(a),h,kinds[k][1],row.name+'\n'+eventTip(e),row.id);
+        }
+    }
+    if(scales.has('stage')||scales.has('device'))
+        svg+='<line id="usageCursor" y1="0" y2="'+height+'" stroke="#173f60" visibility="hidden" pointer-events="none"/>';
+    $('overviewTicks').innerHTML='<g transform="translate('+labelWidth+' 0)">'+ticks(w,0,maxTime,18,1).text+'</g>';
+    svg+='<g pointer-events="none">';
+    if(lo>0||hi<maxTime) {
+        if(lo>0) svg+=rect(labelWidth,0,x(lo)-labelWidth,height,'#bdcbd99c');
+        if(hi<maxTime) svg+=rect(x(hi),0,x(maxTime)-x(hi),height,'#bdcbd99c');
+        svg+='<rect id="selection" x="'+x(lo)+'" y="1" width="'+(x(hi)-x(lo))+'" height="'+(height-2)+'"/>';
+        for(const edge of [x(lo),x(hi)]) {
+            svg+=rect(edge-2,height/2-8,4,16,'#006e69');
+        }
+    }
+    el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="1" height="'+(height-2)+'"/></g>';
+}
+// Keep both directions visible even when a reply follows within a pixel.
+function eventBand(kind,height) {
+    if(kind==='tx')return [0,height/2];
+    if(kind==='rx')return [height/2,height/2];
+    return [0,height];
+}
+function messageLinks(messages,x,top,height) {
+    const padding=height/4;
+    let links='';
+    for(const m of messages) {
+        const from=top(m.sender)+padding,to=top(m.receiver)+3*padding;
+        if(from===to)continue;
+        const trim=Math.sign(to-from)*padding;
+        links+='<path class="message-link time-link" d="M'+x(m.tx)+' '+(from+trim)+
+            ' L'+x(m.rx)+' '+(to-trim)+'"/>';
+    }
+    return links;
+}
+function renderRows() {
+    const oneOp=selectedOps.size===1;
+    const compact=oneOp&&selectedRanks.size===1;
+    const size=oneOp?16:25, pages=Math.max(1,Math.ceil(visible.length/pageSize));
+    page=Math.min(page,pages-1);
+    $('page').max=pages;
+    $('page').value=page+1;
+    $('page').disabled=pages===1;
+    $('pages').textContent='of '+pages;
+    $('prevPage').disabled=!page;
+    $('nextPage').disabled=page+1>=pages;
+    $('axisTitle').textContent=compact?'Tensor · ms':'Tensor · lane';
+    $('axis').innerHTML=ticks(width,lo,hi,20,0).text;
+    const x=t=>(t-lo)*width/(hi-lo);
+    let html='';
+    $('rows').style.setProperty('--lane-height',size+'px');
+    for(const {row,events,lanes,duration} of visible.slice(page*pageSize,(page+1)*pageSize)) {
+        const h=lanes.length*size;
+        let g=ticks(width,lo,hi,20,h).grid;
+        const bands={stage:[0,2],device:[22,2],user:[16,5],ready:[16,5]};
+        const controlTop=r=>!oneOp&&managers[r]?8:2;
+        for(const e of events) {
+            const [r,k,a,b]=e;
+            if(a>hi||b<lo)continue;
+            const [top,height]=oneOp?[2,12]:channelKind(k)==='control'?[controlTop(r),8]:bands[k]||[10,6];
+            const [dy,bh]=eventBand(k,height);
+            const y=lanes.indexOf(r)*size+top+dy;
+            const begin=Math.max(0,x(a)),finish=Math.min(width,x(b));
+            g+=rect(begin,y,finish-begin,bh,kinds[k][1],eventTip(e));
+        }
+        if(selectedOps.has('control')&&lanes.length>1) {
+            const links=row.messages.filter(m=>selectedRanks.has(m.sender)&&selectedRanks.has(m.receiver));
+            g+=messageLinks(links,x,r=>lanes.indexOf(r)*size+controlTop(r),oneOp?12:8);
+        }
+        const right=compact?(events.every(e=>e[2]===e[3])?events.length+'×':fmt(duration)):
+            lanes.map(r=>'<span class="lane" title="'+laneName(r)+'">'+(r===row.owner?'● ':'')+
+                laneName(r,labelWidth<225)+'</span>').join('');
+        html+='<div class="item" tabindex="0" role="button" data-id="'+row.id+'"><div class="name" title="'+escapeHTML(row.name)+
+            '"><b><bdi>'+escapeHTML(row.name)+'</bdi></b><span>'+right+'</span></div><svg style="height:'+h+'px">'+g+'</svg></div>';
+    }
+    $('rows').innerHTML=(html||'<p class="pad note">No events in this view.</p>')+'<div id="cursor" hidden></div>';
+}
+function layout() {
+    width=$('axis').clientWidth;
+    labelWidth=$('axis').getBoundingClientRect().left-$('overview').getBoundingClientRect().left;
+    $('splitter').setAttribute('aria-valuenow',Math.round(labelWidth));
+    $('splitter').setAttribute('aria-valuemin',126);
+    $('splitter').setAttribute('aria-valuemax',Math.max(126,$('scale').clientWidth-175));
+    renderOverview();
+    renderRows();
+}
+function plot() {
+    hide();
+    selectRows();
+    $('count').textContent=visible.length+' / '+data.rows.length;
+    $('window').textContent=fmt(lo)+' – '+fmt(hi)+' ms · Δ '+fmt(hi-lo)+' ms';
+    $('left').disabled=lo===0;
+    $('right').disabled=hi>=maxTime;
+    $('out').disabled=hi-lo>=maxTime;
+    $('in').disabled=hi-lo<=.001;
+    $('fit').disabled=!filtered.length;
+    const keys=Object.keys(kinds).filter(k=>selectedOps.has(channelKind(k))&&
+        laneOrder.some(r=>selectedRanks.has(r)&&present.has(r+'-'+channelKind(k))));
+    $('legend').innerHTML=keys.map(k=>'<span><i class="dot" style="background:'+kinds[k][1]+'"></i>'+kinds[k][0]+'</span>').join(' ')+
+        (!keys.length?'':selectedOps.size===1&&selectedRanks.size===1?' · compact view · full event durations in ms':' · ● source rank')+
+        (keys.includes('tx')?' · TX above RX':'');
+    layout();
+}
+function diagram(lanes,messages=[]) {
+    let first=Infinity,last=-Infinity;
+    for(const [,events] of lanes) for(const [,a,b] of events) {
+        first=Math.min(first,a,b);
+        last=Math.max(last,a,b);
+    }
+    const width=Math.max(800,$('detail').clientWidth-40),w=width-190;
+    const scale=t=>178+w*(t-first)/Math.max(last-first,.0001);
+    const {text,grid}=ticks(w,first,last,18,lanes.length*22);
+    let svg='<g transform="translate(178 0)">'+text+'</g><g transform="translate(178 25)">'+grid+'</g>';
+    const controlY=new Map();
+    lanes.forEach(([name,events,rank],i)=>{
+        const y=25+i*22;
+        if(channelKind(events[0][0])==='control')controlY.set(rank,y+4);
+        svg+=svgText(10,y+15,name);
+        for(const [k,a,b,tip] of events) {
+            const [dy,h]=eventBand(k,14);
+            svg+=rect(scale(Math.min(a,b)),y+4+dy,Math.abs(scale(b)-scale(a)),h,kinds[k][1],
+                tip ?? name+'\n'+fmt(a,5)+' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+        }
+    });
+    svg+=messageLinks(messages,scale,r=>controlY.get(r),14);
+    return '<div class="scroll"><svg style="width:'+width+'px;height:'+(lanes.length*22+32)+'px">'+svg+'</svg></div>';
+}
+const messagePath = m=>laneName(m.sender)+' → '+laneName(m.receiver);
+// A transfer hop uses either READY/WRITTEN or the two MSN grants.
+// Use the data sender instead of timestamp proximity to pair forwarded hops.
+function controlFlow(row) {
+    const labels={TENSOR_CLAIM_REQUEST:'Claim request', TENSOR_CLAIM_RESPONSE:'Claim response',
+        TRANSFER_REQUEST:'Transfer request', TRANSFER_READY:'Ready', TRANSFER_WRITTEN:'Written',
+        TRANSFER_MSN_REQUEST:'MSN request', TRANSFER_MSN_GRANT:'MSN grant'};
+    const node=m=>{
+        const label=labels[m.kind];
+        const path=messagePath(m)+(m.src===m.dst?' (local)':'');
+        const tip=m.kind+' · '+path+'\nTX '+fmt(m.tx,5)+' ms → RX '+fmt(m.rx,5)+' ms';
+        return '<div class="node" data-tip="'+escapeHTML(tip)+'">'+label+
+            '<small>'+escapeHTML(path)+' · '+fmt((m.rx-m.tx)*1000,2)+' μs</small></div>';
+    };
+    const arrow=path=>'<path class="message-link" d="'+path+'"/>';
+    const next='<svg viewBox="0 0 46 100" preserveAspectRatio="none">'+arrow('M1 50 H44')+'</svg>';
+    const flows=[];
+    const claim=row.messages.find(m=>m.kind==='TENSOR_CLAIM_REQUEST');
+    const response=row.messages.find(m=>m.kind==='TENSOR_CLAIM_RESPONSE');
+    if(claim&&response)flows.push('<div class="flow"><div>Assignment</div>'+node(claim)+next+node(response)+'</div>');
+    for(const op of row.gpu.filter(op=>op.kind==='send'||op.kind==='put')) {
+        const messages=row.messages.filter(m=>m.transfer_src===op.rank);
+        const request=messages.find(m=>m.kind==='TRANSFER_REQUEST');
+        if(op.kind==='put') {
+            const ready=messages.find(m=>m.kind==='TRANSFER_READY');
+            const written=messages.find(m=>m.kind==='TRANSFER_WRITTEN');
+            if(request&&ready&&written)flows.push('<div class="flow"><div>R'+escapeHTML(op.rank)+' → R'+escapeHTML(op.peer)+
+                '<small>Peer sequence '+escapeHTML(op.peer_sequence)+'</small></div>'+node(request)+next+node(ready)+next+node(written)+'</div>');
+            continue;
+        }
+        const msn=messages.find(m=>m.kind==='TRANSFER_MSN_REQUEST');
+        const grants=[op.rank,op.peer].map(r=>messages.find(m=>m.kind==='TRANSFER_MSN_GRANT'&&m.dst===r));
+        if(!request||!msn||grants.some(m=>!m))continue;
+        flows.push('<div class="flow"><div>R'+escapeHTML(op.rank)+' → R'+escapeHTML(op.peer)+
+            '<small>MSN '+escapeHTML(op.msn)+'</small></div>'+node(request)+next+node(msn)+
+            '<svg viewBox="0 0 60 100" preserveAspectRatio="none">'+arrow('M1 50 H23 V23 H58')+
+            arrow('M23 50 V77 H58')+'</svg><div class="branch">'+grants.map(node).join('')+'</div></div>');
+    }
+    return flows.length?'<h3>Control dependencies</h3><div class="scroll">'+flows.join('')+'</div>':'';
+}
+function inspect(index) {
+    if(index<0||index>=visible.length)return;
+    current=index;
+    const row=visible[index].row;
+    hide();
+    $('prev').disabled=!index;
+    $('next').disabled=index===visible.length-1;
+    $('title').textContent=row.name+' · '+bytes(row.size)+' · source R'+row.owner;
+    if(!$('modal').open)$('modal').showModal();
+    $('modal').scrollTop=0;
+    const controls=[],operations=[];
+    for(const r of row.lanes) for(const [k,label] of channelNames) {
+        const parts=row.events.filter(e=>e[0]===r&&channelKind(e[1])===k).map(e=>[e[1],e[2],e[3],eventTip(e)]);
+        if(!parts.length)continue;
+        const group=k==='control'?controls:operations;
+        group.push([managers[r]?laneName(r):'R'+r+' · '+label,parts,r]);
+    }
+    let html='<p class="note">All timestamps in ms · assignment observed at '+fmt(row.assigned,5)+
+        ' · staging offset '+escapeHTML(row.offset)+' B · padded read '+escapeHTML(row.padded)+' B</p>';
+    html+='<h3>Lifecycle</h3>'+diagram([...controls,...operations],row.messages);
+    html+=controlFlow(row);
+    const section=(title,headers,rows)=>{
+        if(rows.length)html+='<h3>'+title+'</h3>'+table(headers,rows);
+    };
+    section('Control messages',['Message','Path','Transport','Routed','Sent','Send returned','Received','Dispatched','Elapsed (μs)'],
+        row.messages.map(m=>[m.kind,messagePath(m),m.src===m.dst?'R'+m.src+' local':'R'+m.src+' → R'+m.dst+' remote',
+            ...[m.route,m.tx,m.returned,m.rx,m.dispatch].map(v=>fmt(v,5)),fmt((m.rx-m.tx)*1000,2)]));
+    const sequenceHeaders=oneSided?['Peer sequence']:['Local MSN','Global MSN'];
+    section('GPU operations',['Stream','Size','Offset / peer',...sequenceHeaders,'Queued','CPU submit','CPU return','GPU start','GPU stop','CPU observed completion','GPU (μs)'],
+        row.gpu.map(o=>['R'+o.rank+' · '+kinds[o.kind][0],bytes(o.size),o.peer==null?o.offset:'R'+o.peer,
+            ...(oneSided?[o.peer_sequence??'—']:[o.local??'—',o.msn??'—']),...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
+    section('Memory and consumption',['Rank','Device allocated','Ready','Yielded to caller','Iterator resumed','Consumption end','Device released'],
+        ranks.filter(r=>row.events.some(e=>e[0]===r&&e[1]==='device')).map(r=>{
+            const event=k=>row.events.find(e=>e[0]===r&&e[1]===k)||[];
+            const dev=event('device'),user=event('user');
+            return ['R'+r,...[dev[2],event('ready')[2],user[2],user[4],user[3],dev[3]].map(v=>fmt(v,5))];
+        }));
+    if(row.reads.length) {
+        html+='<h3>IO chunks</h3><p class="note">Gray shows submission to completion. Green shows synchronous worker time when available.</p>';
+        html+=diagram(row.reads.map(([,n,a,b,c,d],i)=>['#'+i+' · '+bytes(n),c==null?[['device',a,b]]:[['device',a,b],['io',c,d]]]));
+        html+='<details><summary class="pad">Chunk timestamps</summary>'+table(
+            ['File offset (B)','Bytes','Submitted','Worker start','Worker stop','Completion','Elapsed (μs)'],
+            row.reads.map(([offset,n,a,b,c,d])=>[offset,n,fmt(a,5),fmt(c,5),fmt(d,5),fmt(b,5),fmt(1000*(b-a),2)]))+'</details>';
+    }
+    $('detail').innerHTML=html;
+}
+function range(a,b) {
+    const span=Math.min(maxTime,Math.max(.001,b-a));
+    lo=Math.max(0,Math.min(a,maxTime-span));
+    hi=lo+span;
+    page=0;
+    plot();
+}
+function hide() {
+    $('tip').textContent='';
+    if($('cursor'))$('cursor').hidden=true;
+    $('usageCursor')?.setAttribute('visibility','hidden');
+}
+function hint(e,msg) {
+    const tip=$('tip'),root=$('modal').open?$('modal'):document.body;
+    if(tip.parentNode!==root)root.appendChild(tip);
+    tip.textContent=msg;
+    tip.style.left=Math.max(5,Math.min(innerWidth-tip.offsetWidth-6,e.clientX+12))+'px';
+    tip.style.top=(e.clientY+tip.offsetHeight+23>innerHeight?Math.max(4,e.clientY-tip.offsetHeight-11):e.clientY+12)+'px';
+}
+function openRow(id) {
+    if(id==null)return;
+    if(!visible.some(t=>t.row.id===+id))range(0,maxTime);
+    inspect(visible.findIndex(t=>t.row.id===+id));
+}
+$('rows').onmousemove=e=>{
+    const row=e.target.closest('.item');
+    if(!row)return hide();
+    const x=e.clientX-$('axis').getBoundingClientRect().left;
+    if(x<0)return hide();
+    const cursor=$('cursor');
+    cursor.hidden=false;
+    cursor.style.left=(labelWidth+x)+'px';
+    hint(e,row.querySelector('b').textContent+' · '+fmt(lo+(hi-lo)*x/width,4)+' ms\n'+(e.target.dataset.tip||'Click to inspect'));
+};
+$('rows').onmouseleave=hide;
+$('rows').onclick=e=>openRow(e.target.closest('.item')?.dataset.id);
+$('rows').onkeydown=e=>{
+    if(e.key==='Enter'||e.key===' '){e.preventDefault();e.target.click()}
+};
+$('detail').onmousemove=e=>{
+    const tip=e.target.closest('[data-tip]')?.dataset.tip;
+    if(tip)hint(e,tip);
+    else hide();
+};
+$('detail').onmouseleave=hide;
+$('close').onclick=()=>$('modal').close();
+$('modal').onclose=()=>{hide();current=-1};
+$('prev').onclick=()=>inspect(current-1);
+$('next').onclick=()=>inspect(current+1);
+$('modal').onkeydown=e=>{
+    if(e.key==='ArrowRight')inspect(current+1);
+    if(e.key==='ArrowLeft')inspect(current-1);
+};
+let resizeFrame;
+function setColumnWidth(value) {
+    if(value==null)document.documentElement.style.removeProperty('--label');
+    else {
+        const max=Number($('splitter').getAttribute('aria-valuemax'));
+        const min=Number($('splitter').getAttribute('aria-valuemin'));
+        document.documentElement.style.setProperty('--label',Math.max(min,Math.min(value,max))+'px');
+    }
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame=requestAnimationFrame(layout);
+}
+for(const divider of document.querySelectorAll('.divider')) {
+    let offset;
+    divider.onpointerdown=e=>{
+        if(e.button!==0||!e.isPrimary)return;
+        hide();
+        offset=e.clientX-labelWidth;
+        divider.setPointerCapture(e.pointerId);
+        document.body.classList.add('resizing');
+    };
+    divider.onpointermove=e=>{
+        if(divider.hasPointerCapture(e.pointerId))setColumnWidth(e.clientX-offset);
+    };
+    divider.onlostpointercapture=()=>document.body.classList.remove('resizing');
+    divider.ondblclick=()=>setColumnWidth(null);
+}
+$('splitter').onkeydown=e=>{
+    if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+        e.preventDefault();
+        setColumnWidth(labelWidth+(e.key==='ArrowRight'?10:-10));
+    }
+};
+for(const id of ['overview','axis']) {
+    const el=$(id);
+    let start=null,target=null;
+    const span=()=>id==='axis'?width:el.clientWidth-labelWidth;
+    const pos=e=>Math.max(0,Math.min(span(),e.clientX-$('axis').getBoundingClientRect().left));
+    const time=x=>id==='axis'?lo+x/width*(hi-lo):x/span()*maxTime;
+    el.onpointerdown=e=>{
+        start=pos(e);
+        target=e.target.dataset.id;
+        el.setPointerCapture(e.pointerId);
+    };
+    el.onpointermove=e=>{
+        const x=pos(e),t=time(x);
+        if(start!=null) {
+            const a=time(Math.min(start,x)),b=time(Math.max(start,x));
+            const scale=($('overview').clientWidth-labelWidth)/maxTime;
+            $('brush').setAttribute('x',labelWidth+scale*a);
+            $('brush').setAttribute('width',scale*(b-a));
+            $('brush').setAttribute('visibility','visible');
+            hint(e,fmt(a)+' → '+fmt(b)+' ms');
+        } else if(id==='overview') {
+            const y=e.clientY-el.getBoundingClientRect().top;
+            const track=overviewTracks.find(track=>y>=track.top&&y<track.bottom);
+            if(!track)return hide();
+            const stamp=fmt(t,5)+' ms · '+laneName(track.rank);
+            if(!isMemory(track.op))$('usageCursor')?.setAttribute('visibility','hidden');
+            if(!track.op) {
+                hint(e,stamp+' · Local '+usageAt(track.local,t).count+' · Remote '+usageAt(track.remote,t).count);
+                return;
+            }
+            if(!isMemory(track.op))return hint(e,e.target.dataset.tip||stamp+' · '+channelNames.get(track.op));
+            const {count,payload,allocated}=usageAt(track,t);
+            const cursor=$('usageCursor');
+            cursor.setAttribute('x1',labelWidth+x);
+            cursor.setAttribute('x2',labelWidth+x);
+            cursor.setAttribute('visibility','visible');
+            const total=n=>n.toLocaleString('en-US')+' B'+(n>=1024?' ('+bytes(n)+')':'');
+            const name=e.target.dataset.id!=null?'\n'+e.target.dataset.tip:'';
+            hint(e,stamp+' · '+channelNames.get(track.op)+' · '+count+(count===1?' tensor':' tensors')+
+                '\nPayload · '+total(payload)+(track.hasAllocation?'\nAllocated · '+total(allocated):'')+name);
+        } else hint(e,e.target.dataset.tip||fmt(t,4)+' ms');
+    };
+    el.onpointerup=e=>{
+        if(start==null)return;
+        const a=start,b=pos(e);
+        start=null;
+        hide();
+        $('brush').setAttribute('visibility','hidden');
+        if(Math.abs(a-b)>4)range(time(Math.min(a,b)),time(Math.max(a,b)));
+        else openRow(target);
+    };
+    el.onpointercancel=()=>{start=null;hide();renderOverview()};
+    el.onpointerleave=hide;
+    el.ondblclick=()=>range(0,maxTime);
+}
+$('left').onclick=()=>range(lo-(hi-lo)/2,hi-(hi-lo)/2);
+$('right').onclick=()=>range(lo+(hi-lo)/2,hi+(hi-lo)/2);
+$('in').onclick=()=>range(lo,lo+(hi-lo)/2);
+$('out').onclick=()=>range(lo,hi+(hi-lo));
+$('reset').onclick=()=>range(0,maxTime);
+$('fit').onclick=()=>{
+    let a=Infinity,b=-Infinity;
+    for(const t of filtered){a=Math.min(a,t.start);b=Math.max(b,t.stop)}
+    const margin=Math.max(.002,(b-a)*.02);
+    range(a-margin,b+margin);
+};
+function goToPage(number) {
+    page=Math.max(0,Math.min(number-1,Number($('page').max)-1));
+    hide();
+    renderRows();
+    if($('filters').parentElement.getBoundingClientRect().top<0)
+        $('filters').parentElement.scrollIntoView({block:'start'});
+}
+$('prevPage').onclick=()=>goToPage(page);
+$('nextPage').onclick=()=>goToPage(page+2);
+$('page').onchange=()=>{
+    const requested=$('page').valueAsNumber;
+    if(Number.isInteger(requested))goToPage(requested);
+    else $('page').value=page+1;
+};
+$('page').onkeydown=e=>{
+    if(e.key==='Enter')e.target.blur();
+    if(e.key==='Escape'){e.target.value=page+1;e.target.blur()}
+};
+for(const id of ['owner','sort','search'])$(id).oninput=()=>{page=0;plot()};
+document.addEventListener('scroll',hide,true);
+let resize;
+window.addEventListener('resize',()=>{
+    clearTimeout(resize);
+    resize=setTimeout(()=>{plot();if($('modal').open)inspect(current)},120);
+});
+plot();
+</script>
+</body>
+</html>

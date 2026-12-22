@@ -1,4 +1,5 @@
 from contextlib import ExitStack, contextmanager
+import math
 import unittest
 from unittest import mock
 
@@ -26,29 +27,30 @@ class LoaderTimingTest(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(impl.time, "perf_counter", side_effect=lambda: self.now))
             stack.enter_context(mock.patch.object(impl, "env_debug", return_value=True))
+            stack.enter_context(mock.patch.object(torch.cuda, "device"))
             log = stack.enter_context(mock.patch.object(impl, "debug_log"))
             stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=False))
             stack.enter_context(mock.patch.object(impl, "negotiate_resources",
-                side_effect=timed(2, ResourceBudget(8, 1 << 30, 1 << 30))))
+                side_effect=timed(2, ResourceBudget(8, 1 << 30, 1 << 30, 1))))
             stack.enter_context(mock.patch.object(impl, "select_distributed_backend",
                 side_effect=timed(3, impl.Backend.URING)))
             stack.enter_context(mock.patch.object(impl.safe_open, "_read_metadata",
                 side_effect=timed(5, [(None, metadata, 8)])))
             check = stack.enter_context(mock.patch.object(impl.safe_open, "_check_open_params",
                 side_effect=timed(4)))
-            stack.enter_context(mock.patch.object(impl._C, "open", side_effect=timed(7, 1)))
-            stack.enter_context(mock.patch.object(impl._C, "close", side_effect=timed(11)))
-            stack.enter_context(mock.patch.object(impl._C, "get_dl_tensor",
-                side_effect=lambda handle, index, size: torch.zeros(size, dtype=torch.uint8)))
+            native = mock.Mock()
+            native.close.side_effect = timed(11)
+            native.next.side_effect = [(i, torch.zeros(4, dtype=torch.uint8)) for i in range(2)]
+            stack.enter_context(mock.patch.object(impl._C, "Loader", side_effect=timed(7, native)))
             stream = mock.Mock()
             stream.synchronize.side_effect = timed(13)
             stack.enter_context(mock.patch.object(impl.torch.cuda, "current_stream", return_value=stream))
             loader = impl.safe_open("unused.safetensors", "pt", "cuda:0",
                 backend=impl.Backend.URING, load_now=load_now, chunk_size=4096,
                 io_depth=1, buffer_size=4096)
-            check.assert_called_once()
+            self.assertEqual(check.call_count, 1)
             yield loader, log
-            check.assert_called_once()
+            self.assertEqual(check.call_count, 1)
 
     def logged_values(self, log, prefix):
         return next(call.args[1:] for call in log.call_args_list if call.args[0].startswith(prefix))
@@ -70,6 +72,18 @@ class LoaderTimingTest(unittest.TestCase):
                     self.assertEqual((prepare, outside, opened, load, closed), (14, 100, 7, 30, 11))
                     self.assertEqual(total, prepare + outside + opened + load + closed)
                     self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 4))
+
+    def test_close_without_enter_reports_available_timings(self):
+        with self.timed_loader(True) as (loader, log):
+            self.now += 100
+            loader._close()
+            total, prepare, outside, opened, load, closed = self.logged_values(log, "Time:")
+            self.assertEqual((total, prepare, opened, closed), (145, 14, 7, 11))
+            self.assertTrue(math.isnan(outside))
+            self.assertTrue(math.isnan(load))
+            throughput, load_throughput, yielded = self.logged_values(log, "Throughput:")
+            self.assertEqual((throughput, yielded), (0, 0))
+            self.assertTrue(math.isnan(load_throughput))
 
     def test_throughput_counts_only_yielded_tensors(self):
         for count in (0, 1, 2):

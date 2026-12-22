@@ -29,6 +29,7 @@ class ResourceBudget:
     avail_cpus: int
     avail_mem: int
     avail_device_mem: int
+    max_local_world_size: int
 
 
 def host_available_bytes():
@@ -69,6 +70,7 @@ def allocate_resources(ranks: list[RankResources]) -> tuple[ResourceBudget, ...]
     groups = Counter(key for rank in ranks
                      for key in {entry.key for entry in rank.cgroups.entries})
     cores = Counter((rank.host_boot_id, cpu) for rank in ranks for cpu in rank.affinity)
+    max_local_world_size = max([*hosts.values(), *groups.values()])
     budgets = []
     for rank in ranks:
         host_users = hosts[rank.host_boot_id]
@@ -84,7 +86,7 @@ def allocate_resources(ranks: list[RankResources]) -> tuple[ResourceBudget, ...]
                 cpu_bounds.append(max(entry.avail_cpus // users, 1))
             if entry.avail_mem is not None:
                 mem_bounds.append(max(entry.avail_mem // users, 0))
-        budgets.append(ResourceBudget(min(cpu_bounds), min(mem_bounds), rank.device_free_mem))
+        budgets.append(ResourceBudget(min(cpu_bounds), min(mem_bounds), rank.device_free_mem, max_local_world_size))
     return tuple(budgets)
 
 
@@ -152,4 +154,4 @@ def negotiate_resources(process_group, *, device, max_free_mem_usage) -> Resourc
         # Every rank must reject before the subsequent backend collectives.
         raise RuntimeError("Cannot select memory budget: device memory budget is zero on at least one rank")
     return ResourceBudget(min(b.avail_cpus for b in budgets),
-                          host_memory, device_memory)
+                          host_memory, device_memory, budgets[0].max_local_world_size)

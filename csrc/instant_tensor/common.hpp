@@ -52,11 +52,6 @@ T ROUND_DOWN(T x, T y) {
     return x / y * y;
 }
 
-inline size_t required_buffer_size_for_io(
-    size_t chunk_size, size_t io_depth, size_t world_size) {
-    return ROUND_UP(chunk_size, PAGE_SIZE) * io_depth * world_size;
-}
-
 inline std::optional<string> get_env(const string& name) {
     if (const char* val = std::getenv(name.c_str())) {
         return string(val);
@@ -65,14 +60,22 @@ inline std::optional<string> get_env(const string& name) {
     }
 }
 
-inline bool _env_cache_buffer(){
-    static bool ret = get_env("INSTANTTENSOR_CACHE_BUFFER").value_or("0") == "1";
+inline bool _env_debug() {
+    // Cache this for repeated calls
+    static bool ret = get_env("INSTANTTENSOR_DEBUG").value_or("0") == "1";
     return ret;
 }
 
-inline bool _env_debug() {
-    static bool ret = get_env("INSTANTTENSOR_DEBUG").value_or("0") == "1";
-    return ret;
+inline bool _env_cache_buffer(){
+    return get_env("INSTANTTENSOR_CACHE_BUFFER").value_or("0") == "1";
+}
+
+inline string _env_exp_tensor_assign_policy() {
+    return get_env("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY").value_or("");
+}
+
+inline bool _env_exp_disable_file_interleave() {
+    return get_env("INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE").value_or("0") == "1";
 }
 
 template <typename... Args>

@@ -3,7 +3,7 @@ import random
 import unittest
 from unittest import mock
 
-from instanttensor import safe_open
+from instanttensor import Backend, safe_open
 import instanttensor._internal.loader as impl
 
 
@@ -140,11 +140,23 @@ class TensorFilterTest(unittest.TestCase):
         ]
         for kwargs, selected in cases:
             with self.subTest(kwargs=kwargs), \
-                 mock.patch.object(safe_open, "_determine_io_params"), \
-                 mock.patch.object(safe_open, "_finalize_buffer_size"), \
+                 mock.patch.object(impl.torch.cuda, "device"), \
+                 mock.patch.object(safe_open, "_determine_io_params", side_effect=lambda config: None), \
+                 mock.patch.object(safe_open, "backend", Backend.URING, create=True), \
+                 mock.patch.object(safe_open, "chunk_size", 4096, create=True), \
+                 mock.patch.object(safe_open, "max_local_world_size", 1, create=True), \
+                 mock.patch.object(safe_open, "io_depth", 1, create=True), \
+                 mock.patch.object(safe_open, "host_memory_budget", 1 << 30, create=True), \
+                 mock.patch.object(safe_open, "device_memory_budget", 1 << 30, create=True), \
                  mock.patch.object(safe_open, "_read_metadata", return_value=[(None, metadata, 64)]):
                 loader = safe_open("mock.safetensors", "pt", "cuda:0", load_now=False, **kwargs)
-                self.assertEqual(loader.keys(), selected)
+                self.assertEqual(loader.keys(), names)
+                self.assertEqual(loader.offset_keys(), names)
+                self.assertEqual(loader.selected_tensor_count, len(selected))
+                for name in names:
+                    dtype, shape = loader.get_tensor_metadata(name)
+                    self.assertEqual(str(dtype), 'torch.uint8')
+                    self.assertEqual(tuple(shape), (4,))
                 self.assertEqual(loader.total_tensor_size, 4 * len(selected))
                 self.assertEqual(loader.tensor_keep, [name in selected for name in names])
                 self.assertTrue(all(type(keep) is bool for keep in loader.tensor_keep))

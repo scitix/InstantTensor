@@ -75,41 +75,50 @@ def test_copy_true_survives_list_materialization(small_safetensors):
         torch.testing.assert_close(tensor.cpu(), expected[name])
 
 
-def test_copy_false_warns_when_buffer_smaller_than_total(ring_buffer_safetensors):
-    """Issue #9: small ring buffer + copy=False should warn."""
-    path, _ = ring_buffer_safetensors
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        with safe_open(
-            path, framework="pt", device=0,
-            copy=False, buffer_size=8 * 1024 * 1024,
-        ) as f:
-            assert f.buffer_size < f.total_tensor_size
-            for _ in f.tensors():
-                pass
-    msgs = [str(x.message) for x in w if issubclass(x.category, UserWarning)]
-    assert any("copy=False" in m for m in msgs), msgs
+def test_copy_false_reuses_storage_after_async_reads(ring_buffer_safetensors):
+    path, expected = ring_buffer_safetensors
+    # Only one tensor fits in b0 and none fit in the shared region.
+    with safe_open(path, "pt", 0, copy=False, device_buffer_size=(8 << 20) + 16) as loader:
+        assert loader.copy is False
+        addresses = set()
+        collected = {}
+        for name, tensor in loader.tensors():
+            addresses.add(tensor.data_ptr())
+            collected[name] = tensor.clone()
+    assert len(addresses) == 1
+    assert collected.keys() == expected.keys()
+    for name, tensor in collected.items():
+        torch.testing.assert_close(tensor.cpu(), expected[name])
 
 
-@pytest.mark.parametrize("copy", [False, True])
-def test_filtered_copy_warning_includes_alignment_padding(small_safetensors, copy):
-    """Tensor bytes fitting in the buffer must not suppress filtered warnings."""
+def test_copy_false_holds_view_until_advance_or_close(small_safetensors, monkeypatch):
     path, expected = small_safetensors
-    selected = ["w[0]", "w2", "w4", "w6"]
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with safe_open(path, "pt", 0, tensor_filter=selected,
-                       tensor_name_match_mode="exact", copy=copy,
-                       chunk_size=4096, io_depth=1, buffer_size=65536) as f:
-            assert f.buffer_size >= f.total_tensor_size
-            loaded = {}
-            for name, tensor in f.tensors():
-                loaded[name] = tensor.cpu()
-    assert set(loaded) == set(selected)
-    for name, tensor in loaded.items():
-        torch.testing.assert_close(tensor, expected[name])
-    messages = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
-    assert any("copy=False" in message for message in messages) is (not copy)
+    released = []
+    stream = torch.cuda.Stream(device=0)
+    with safe_open(path, "pt", 0, copy=False) as loader:
+        native_type = type(loader.loader_handle)
+        release = native_type.release
+
+        def record_release(native, tensor_id):
+            assert stream.query()
+            released.append(tensor_id)
+            release(native, tensor_id)
+
+        monkeypatch.setattr(native_type, "release", record_release)
+        tensors = loader.tensors()
+        with torch.cuda.stream(stream):
+            first_name, first = next(tensors)
+            first_copy = first.clone()
+            assert not released
+            second_name, second = next(tensors)
+            second_copy = second.clone()
+            assert released == [loader.tensor_name_to_index[first_name]]
+        # Exit without advancing again, on a different current stream.
+    assert stream.query()
+    torch.testing.assert_close(first_copy.cpu(), expected[first_name])
+    torch.testing.assert_close(second_copy.cpu(), expected[second_name])
+    with pytest.raises(RuntimeError, match="context exited"):
+        next(tensors)
 
 
 def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):
@@ -118,7 +127,7 @@ def test_copy_true_does_not_warn_with_small_buffer(ring_buffer_safetensors):
         warnings.simplefilter("always")
         with safe_open(
             path, framework="pt", device=0,
-            copy=True, buffer_size=8 * 1024 * 1024,
+            copy=True, buffer_size=8 * 1024 * 1024 + 16,
         ) as f:
             for _ in f.tensors():
                 pass
@@ -148,8 +157,60 @@ def test_copy_true_correct_with_small_ring_buffer(ring_buffer_safetensors):
         warnings.simplefilter("ignore")
         with safe_open(
             path, framework="pt", device=0,
-            copy=True, buffer_size=8 * 1024 * 1024,
+            copy=True, buffer_size=8 * 1024 * 1024 + 16,
         ) as f:
             collected = list(f.tensors())
     for name, tensor in collected:
         torch.testing.assert_close(tensor.cpu(), expected[name])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
+@pytest.mark.parametrize("load_now", [True, False])
+def test_device_restored_at_loader_boundaries(small_safetensors, load_now):
+    path, expected = small_safetensors
+    with torch.cuda.device(0):
+        loader = safe_open(path, "pt", 1, load_now=load_now)
+        assert torch.cuda.current_device() == 0
+        with loader:
+            assert torch.cuda.current_device() == 0
+            for name, tensor in loader.tensors():
+                assert torch.cuda.current_device() == 0
+                assert tensor.device.index == 1
+                torch.testing.assert_close(tensor.cpu(), expected[name])
+            # Close must preserve the caller's latest device selection.
+            if load_now:
+                torch.cuda.set_device(1)
+        assert torch.cuda.current_device() == (1 if load_now else 0)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
+def test_finalizer_closes_on_loader_device(small_safetensors, monkeypatch):
+    path, _ = small_safetensors
+    with torch.cuda.device(0):
+        loader = safe_open(path, "pt", 1)
+        closed_on = []
+        native_type = type(loader.loader_handle)
+        native_close = native_type.close
+
+        def close(native):
+            closed_on.append(torch.cuda.current_device())
+            native_close(native)
+
+        monkeypatch.setattr(native_type, "close", close)
+        del loader
+        assert closed_on == [1]
+        assert torch.cuda.current_device() == 0
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
+def test_native_open_failure_restores_device(small_safetensors):
+    path, _ = small_safetensors
+    with torch.cuda.device(0):
+        loader = safe_open(path, "pt", 1, load_now=False)
+        # Metadata preparation succeeds, but native open sees a truncated file.
+        with open(path, "wb"):
+            pass
+        with pytest.raises(RuntimeError, match="Tensor extends beyond end of file"):
+            with loader:
+                pytest.fail("unexpected successful open")
+        assert torch.cuda.current_device() == 0

@@ -18,7 +18,7 @@ class LayoutTest(unittest.TestCase):
                 root / "csrc/third_party/atomic_queue/include",
             ]
             build = subprocess.run([
-                "g++", "-std=c++17", "-O2", "-pthread", "-ffunction-sections", "-fdata-sections",
+                "g++", "-std=c++20", "-O2", "-pthread", "-ffunction-sections", "-fdata-sections",
                 "-Wl,--gc-sections", *(f"-I{path}" for path in includes),
                 str(root / "tests/cpp/test_layout.cpp"),
                 "-ldl", "-o", str(executable),
@@ -121,9 +121,8 @@ def exercise_gpu(backend, ranks):
                                        tensor_filter=filters,
                                        tensor_name_match_mode=mode,
                                        backend=Backend[backend], chunk_size=4096, io_depth=8,
-                                       concurrency=2 if backend == "MMAP" else 0,
-                                       buffer_size=65536, copy=False) as loader:
-                            assert set(loader.keys()) == set(selected)
+                                       device_buffer_size=131088, copy=True) as loader:
+                            assert set(loader.keys()) == set(expected)
                             assert loader.total_tensor_size == sum(t.numel() * t.element_size() for t in selected.values())
                             loaded = []
                             for name, tensor in loader.tensors():

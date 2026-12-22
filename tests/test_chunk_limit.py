@@ -15,12 +15,11 @@ class ChunkLimitTest(unittest.TestCase):
         loader.device = torch.device("cuda:0")
 
         config = impl.resolve_open_config(
-            buffer_size=None,
             chunk_size=impl.MAX_CHUNK_SIZE + 1,
-            concurrency=1,
             io_depth=1,
             max_free_mem_usage=1.0,
             backend=impl.Backend.URING,
+            buffer_size=None, staging_buffer_size=None, device_buffer_size=None,
         )
 
         with mock.patch.object(impl, "file_in_memory", return_value=False), \

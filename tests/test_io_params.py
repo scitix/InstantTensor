@@ -23,10 +23,11 @@ import instanttensor._internal.loader as impl
 IO_ENV_VARS = [
     "INSTANTTENSOR_BACKEND",
     "INSTANTTENSOR_CHUNK_SIZE",
-    "INSTANTTENSOR_CONCURRENCY",
     "INSTANTTENSOR_IO_DEPTH",
     "INSTANTTENSOR_MAX_FREE_MEM_USAGE",
     "INSTANTTENSOR_BUFFER_SIZE",
+    "INSTANTTENSOR_DEVICE_BUFFER_SIZE",
+    "INSTANTTENSOR_STAGING_BUFFER_SIZE",
 ]
 
 
@@ -100,6 +101,17 @@ class DistributedBackendSelectionTest(unittest.TestCase):
 
 
 class IOParamsTest(unittest.TestCase):
+    def test_default_depth_uses_local_sharing_not_global_group_size(self):
+        for backend, depth in ((Backend.AIO, 256), (Backend.URING, 256),
+                               (Backend.CUFILE, 16), (Backend.FGDS, 8)):
+            with self.subTest(backend=backend):
+                loader = self.determine_io_params(selected_backend=backend, in_memory=False,
+                    world_size=8, max_local_world_size=2)
+                self.assertEqual(loader.io_depth, depth)
+                explicit = self.determine_io_params(selected_backend=backend, in_memory=False,
+                    world_size=8, max_local_world_size=2, io_depth=7)
+                self.assertEqual(explicit.io_depth, 7)
+
     def test_tensor_filter_requires_string_list(self):
         for filters in ("weight", [1], lambda name: True):
             with self.subTest(filters=filters), self.assertRaises(TypeError):
@@ -120,8 +132,8 @@ class IOParamsTest(unittest.TestCase):
         selected_backend,
         in_memory,
         world_size=1,
+        max_local_world_size=None,
         chunk_size=None,
-        concurrency=None,
         io_depth=None,
         buffer_size=None,
         free_bytes=1 << 50,
@@ -137,7 +149,8 @@ class IOParamsTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=in_memory))
             stack.enter_context(mock.patch.object(impl, "select_distributed_backend", return_value=selected_backend))
             stack.enter_context(mock.patch.object(impl, "negotiate_resources",
-                return_value=resources.ResourceBudget(cpus, free_bytes, free_bytes)))
+                return_value=resources.ResourceBudget(cpus, free_bytes, free_bytes,
+                    world_size if max_local_world_size is None else max_local_world_size)))
             stack.enter_context(mock.patch.object(
                 impl.torch.cuda, "get_device_properties", return_value=mock.Mock(is_integrated=False),
             ))
@@ -147,12 +160,11 @@ class IOParamsTest(unittest.TestCase):
                 return_value=(free_bytes, free_bytes),
             ))
             config = impl.resolve_open_config(
-                buffer_size=buffer_size,
                 chunk_size=chunk_size,
-                concurrency=concurrency,
                 io_depth=io_depth,
                 max_free_mem_usage=1.0,
                 backend=selected_backend,
+                buffer_size=None, staging_buffer_size=None, device_buffer_size=None,
             )
             loader._determine_io_params(config)
         return loader
@@ -167,23 +179,16 @@ class IOParamsTest(unittest.TestCase):
             impl._C.MAX_IO_DEPTH,
         )
 
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        self.assertEqual(
-            impl.required_buffer_size_for_io(page_size + 1, 3, 2),
-            2 * page_size * 3 * 2,
-        )
-
-    def test_mmap_default_depth_includes_worker_concurrency(self):
+    def test_mmap_default_depth_matches_cpu_budget(self):
         loader = self.determine_io_params(
             selected_backend=impl.Backend.MMAP,
             in_memory=True,
         )
 
         self.assertEqual(loader.chunk_size, 2 * 1024 * 1024)
-        self.assertEqual(loader.concurrency, 28)
-        self.assertEqual(loader.io_depth, 3 * loader.concurrency)
+        self.assertEqual(loader.io_depth, 32)
 
-    def test_cufile_default_depth_includes_worker_concurrency(self):
+    def test_cufile_default_depth_matches_worker_budget(self):
         loader = self.determine_io_params(
             selected_backend=impl.Backend.CUFILE,
             in_memory=False,
@@ -191,146 +196,44 @@ class IOParamsTest(unittest.TestCase):
         )
 
         self.assertEqual(loader.chunk_size, 8 * 1024 * 1024)
-        self.assertEqual(loader.concurrency, 16)
-        self.assertEqual(loader.io_depth, 2 * loader.concurrency)
+        self.assertEqual(loader.io_depth, 16)
 
     def test_cpu_reservation_is_per_rank_with_minimum_one(self):
-        for cpus, world_size, workers in ((64, 1, 28), (64, 2, 28), (8, 2, 4), (1, 8, 1)):
+        for cpus, world_size, workers in ((64, 1, 32), (64, 2, 32), (32, 1, 28), (8, 2, 4), (1, 8, 1)):
             with self.subTest(cpus=cpus, world_size=world_size):
                 loader = self.determine_io_params(selected_backend=impl.Backend.MMAP,
                     in_memory=False, cpus=cpus, world_size=world_size)
-                self.assertEqual(loader.concurrency, workers)
+                self.assertEqual(loader.io_depth, workers)
 
-    def test_native_async_depth_does_not_depend_on_concurrency(self):
-        with self.assertWarnsRegex(RuntimeWarning, "does not support concurrency"):
-            loader = self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                world_size=2,
-                concurrency=37,
-            )
+    def test_explicit_io_depth_is_preserved_for_every_backend(self):
+        for backend in Backend:
+            for depth in (1, 7, 32):
+                with self.subTest(backend=backend, depth=depth):
+                    loader = self.determine_io_params(selected_backend=backend,
+                        in_memory=False, io_depth=depth)
+                    self.assertEqual(loader.io_depth, depth)
 
-        self.assertEqual(loader.concurrency, 0)
-        self.assertEqual(loader.io_depth, 256)
+    def test_invalid_io_depth_is_rejected_for_every_backend(self):
+        for backend in Backend:
+            for depth in (0, -1, impl.MAX_IO_DEPTH + 1):
+                with self.subTest(backend=backend, depth=depth), self.assertRaisesRegex(ValueError, 'io_depth'):
+                    self.determine_io_params(selected_backend=backend, in_memory=False, io_depth=depth)
 
-    def test_native_async_default_concurrency_is_unused(self):
-        loader = self.determine_io_params(
-            selected_backend=impl.Backend.URING,
-            in_memory=False,
-        )
+    def test_io_depth_environment_uses_the_same_validation(self):
+        for backend in Backend:
+            os.environ['INSTANTTENSOR_IO_DEPTH'] = '5'
+            self.assertEqual(self.determine_io_params(selected_backend=backend, in_memory=False).io_depth, 5)
+            os.environ['INSTANTTENSOR_IO_DEPTH'] = '0'
+            with self.assertRaisesRegex(ValueError, 'io_depth'):
+                self.determine_io_params(selected_backend=backend, in_memory=False)
 
-        self.assertEqual(loader.concurrency, 0)
-        self.assertEqual(loader.io_depth, 512)
-
-    def test_buffered_native_async_default_concurrency_is_unused(self):
-        loader = self.determine_io_params(
-            selected_backend=impl.Backend.URING_BUFFERED,
-            in_memory=True,
-        )
-
-        self.assertEqual(loader.concurrency, 0)
-        self.assertEqual(loader.io_depth, 28)
-        loader.tensor_sizes = [1]
-        loader._finalize_buffer_size(None)
-        self.assertEqual(
-            loader.buffer_size,
-            loader.chunk_size * loader.io_depth * loader.world_size,
-        )
-
-    def test_in_memory_native_async_depth_does_not_depend_on_concurrency(self):
-        with self.assertWarnsRegex(RuntimeWarning, "does not support concurrency"):
-            loader = self.determine_io_params(
-                selected_backend=impl.Backend.URING_BUFFERED,
-                in_memory=True,
-                concurrency=37,
-            )
-
-        self.assertEqual(loader.concurrency, 0)
-        self.assertEqual(loader.io_depth, 28)
-
-    def test_memory_limit_shrinks_depth_not_worker_concurrency(self):
-        chunk_size = 8 * 1024 * 1024
-        with self.assertWarnsRegex(RuntimeWarning, "Shrink io_depth"):
-            loader = self.determine_io_params(
-                selected_backend=impl.Backend.MMAP,
-                in_memory=True,
-                chunk_size=chunk_size,
-                concurrency=4,
-                io_depth=10,
-                free_bytes=chunk_size * 5,
-            )
-
-        self.assertEqual(loader.concurrency, 4)
-        self.assertEqual(loader.io_depth, 5)
-
-    def test_worker_backends_reject_zero_concurrency_before_io_depth(self):
-        for backend in (impl.Backend.MMAP, impl.Backend.CUFILE, impl.Backend.FGDS):
-            for io_depth in (None, 0, 1):
-                with self.subTest(backend=backend.name, io_depth=io_depth):
-                    with self.assertRaisesRegex(ValueError, "concurrency must be greater than zero"):
-                        self.determine_io_params(
-                            selected_backend=backend, in_memory=False,
-                            concurrency=0, io_depth=io_depth,
-                        )
-
-    def test_all_backends_reject_negative_concurrency_before_io_depth(self):
-        for backend in impl.Backend:
-            with self.subTest(backend=backend.name):
-                with self.assertRaisesRegex(ValueError, "concurrency must not be negative"):
-                    self.determine_io_params(
-                        selected_backend=backend, in_memory=False,
-                        concurrency=-1, io_depth=0,
-                    )
-
-    def test_worker_backends_preserve_positive_concurrency(self):
-        for backend, depth_factor in ((impl.Backend.MMAP, 3), (impl.Backend.CUFILE, 2),
-                                      (impl.Backend.FGDS, 8)):
-            with self.subTest(backend=backend.name):
-                with warnings.catch_warnings(record=True) as emitted:
-                    warnings.simplefilter("always")
-                    loader = self.determine_io_params(
-                        selected_backend=backend, in_memory=False, concurrency=5,
-                    )
-                self.assertEqual(loader.concurrency, 5)
-                self.assertEqual(loader.io_depth, depth_factor * 5)
-                self.assertEqual(emitted, [])
-
-    def test_async_backends_warn_and_override_positive_concurrency(self):
-        for backend in (impl.Backend.AIO, impl.Backend.URING,
-                        impl.Backend.AIO_BUFFERED, impl.Backend.URING_BUFFERED):
-            with self.subTest(backend=backend.name):
-                with self.assertWarnsRegex(RuntimeWarning, "concurrency=5 to 0"):
-                    loader = self.determine_io_params(
-                        selected_backend=backend, in_memory=False,
-                        concurrency=5, io_depth=7,
-                    )
-                self.assertEqual(loader.concurrency, 0)
-                self.assertEqual(loader.io_depth, 7)
-
-    def test_async_backends_accept_zero_and_default_without_warning(self):
-        for backend in (impl.Backend.AIO, impl.Backend.URING,
-                        impl.Backend.AIO_BUFFERED, impl.Backend.URING_BUFFERED):
-            for concurrency in (None, 0):
-                with self.subTest(backend=backend.name, concurrency=concurrency):
-                    with warnings.catch_warnings(record=True) as emitted:
-                        warnings.simplefilter("always")
-                        loader = self.determine_io_params(
-                            selected_backend=backend, in_memory=False,
-                            concurrency=concurrency,
-                        )
-                    self.assertEqual(loader.concurrency, 0)
-                    self.assertEqual(emitted, [])
-
-    def test_concurrency_environment_uses_same_validation(self):
-        os.environ["INSTANTTENSOR_CONCURRENCY"] = "0"
-        for backend in (impl.Backend.MMAP, impl.Backend.CUFILE):
-            with self.subTest(backend=backend.name):
-                with self.assertRaisesRegex(ValueError, "concurrency must be greater than zero"):
-                    self.determine_io_params(selected_backend=backend, in_memory=False)
-        os.environ["INSTANTTENSOR_CONCURRENCY"] = "5"
-        with self.assertWarnsRegex(RuntimeWarning, "concurrency=5 to 0"):
-            loader = self.determine_io_params(selected_backend=impl.Backend.AIO, in_memory=False)
-        self.assertEqual(loader.concurrency, 0)
+    def test_io_depth_is_independent_of_device_pool_capacity(self):
+        for budget in (4096, 1 << 30):
+            loader = self.determine_io_params(selected_backend=impl.Backend.URING,
+                in_memory=False, chunk_size=8192, io_depth=32,
+                free_bytes=budget, buffer_size=4096)
+            self.assertEqual(loader.io_depth, 32)
+            self.assertEqual(loader.chunk_size, 8192)
 
     def test_io_depth_cannot_exceed_executor_capacity(self):
         with self.assertRaisesRegex(ValueError, "io_depth must not exceed"):
@@ -340,160 +243,15 @@ class IOParamsTest(unittest.TestCase):
                 io_depth=impl.MAX_IO_DEPTH + 1,
             )
 
-    def test_explicit_buffer_and_depth_must_be_compatible(self):
-        chunk_size = 8 * 1024 * 1024
-        with self.assertRaisesRegex(ValueError, "too small for io_depth=4"):
-            self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                chunk_size=chunk_size,
-                io_depth=4,
-                buffer_size=3 * chunk_size,
-            )
 
-    def test_explicit_buffer_shrinks_default_depth(self):
-        chunk_size = 8 * 1024 * 1024
-        with self.assertWarnsRegex(RuntimeWarning, "to fit buffer_size"):
-            loader = self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                chunk_size=chunk_size,
-                buffer_size=4 * chunk_size,
-            )
 
-        self.assertEqual(loader.io_depth, 4)
 
-    def test_explicit_buffer_must_fit_one_io_operation(self):
-        chunk_size = 8 * 1024 * 1024
-        with self.assertRaisesRegex(ValueError, "too small for one I/O operation"):
-            self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                chunk_size=chunk_size,
-                buffer_size=chunk_size - 1,
-            )
 
-    def test_buffer_limit_uses_page_aligned_chunk_size(self):
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        chunk_size = page_size + 1
-        with self.assertRaisesRegex(ValueError, "too small for io_depth=2"):
-            self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                chunk_size=chunk_size,
-                io_depth=2,
-                buffer_size=3 * page_size,
-            )
 
-    def test_memory_limit_uses_page_aligned_chunk_size(self):
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        chunk_size = page_size + 1
-        with self.assertWarnsRegex(RuntimeWarning, "due to memory limit"):
-            loader = self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                chunk_size=chunk_size,
-                io_depth=2,
-                free_bytes=3 * page_size,
-            )
 
-        self.assertEqual(loader.io_depth, 1)
 
-    def test_memory_limit_must_fit_one_io_operation(self):
-        chunk_size = 8 * 1024 * 1024
-        with self.assertRaisesRegex(
-            RuntimeError, "too small for one I/O operation",
-        ):
-            self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                chunk_size=chunk_size,
-                free_bytes=chunk_size - 1,
-            )
 
-    def test_environment_buffer_and_depth_are_explicit(self):
-        chunk_size = 8 * 1024 * 1024
-        os.environ["INSTANTTENSOR_BUFFER_SIZE"] = str(3 * chunk_size)
-        os.environ["INSTANTTENSOR_IO_DEPTH"] = "4"
 
-        with self.assertRaisesRegex(ValueError, "too small for io_depth=4"):
-            self.determine_io_params(
-                selected_backend=impl.Backend.URING,
-                in_memory=False,
-                chunk_size=chunk_size,
-            )
-
-    def test_explicit_buffer_is_not_shrunk_below_io_requirement(self):
-        chunk_size = 8 * 1024 * 1024
-        loader = self.determine_io_params(
-            selected_backend=impl.Backend.URING,
-            in_memory=False,
-            chunk_size=chunk_size,
-            io_depth=3,
-            buffer_size=4 * chunk_size,
-        )
-        loader.tensor_sizes = [1]
-        loader.total_tensor_size = 1
-
-        with self.assertWarnsRegex(RuntimeWarning, "Shrink buffer size"):
-            loader._finalize_buffer_size(4 * chunk_size)
-
-        self.assertEqual(loader.buffer_size, 3 * chunk_size)
-
-    def test_final_buffer_must_fit_device_memory_budget(self):
-        chunk_size = 8 * 1024 * 1024
-        loader = self.determine_io_params(
-            selected_backend=impl.Backend.URING,
-            in_memory=False,
-            chunk_size=chunk_size,
-            io_depth=1,
-            free_bytes=2 * chunk_size,
-        )
-        loader.tensor_sizes = [3 * chunk_size]
-        loader.total_tensor_size = 3 * chunk_size
-
-        with self.assertRaisesRegex(
-            RuntimeError, "exceeds device memory budget",
-        ):
-            loader._finalize_buffer_size(None)
-
-    def test_buffer_environment_is_resolved_once(self):
-        chunk_size = 8 * 1024 * 1024
-        configured_buffer_size = 4 * chunk_size
-        loader = impl.safe_open.__new__(impl.safe_open)
-        loader.filename = ["model.safetensors"]
-        loader.world_size = 1
-        loader.process_group = None
-        loader.device = torch.device("cuda:0")
-        loader.tensor_sizes = [1]
-        loader.total_tensor_size = 1
-
-        with ExitStack() as stack:
-            env_buffer_size = stack.enter_context(mock.patch.object(
-                impl, "env_buffer_size", return_value=configured_buffer_size,
-            ))
-            stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=False))
-            stack.enter_context(mock.patch.object(
-                impl, "select_distributed_backend", return_value=impl.Backend.URING,
-            ))
-            stack.enter_context(mock.patch.object(
-                impl.torch.cuda,
-                "mem_get_info",
-                return_value=(1 << 50, 1 << 50),
-            ))
-
-            config = impl.resolve_open_config(
-                buffer_size=None,
-                chunk_size=chunk_size,
-                concurrency=0,
-                io_depth=4,
-                max_free_mem_usage=1.0,
-                backend=impl.Backend.URING,
-            )
-            loader._determine_io_params(config)
-            loader._finalize_buffer_size(config.buffer_size)
-
-        env_buffer_size.assert_called_once_with()
 
     def test_uring_requires_linux_5_6(self):
         backend_status = mock.Mock(return_value=(
@@ -593,6 +351,7 @@ def open_metadata(path, *, integrated=False, fraction=0.1,
         return real_open(name, *args, **kwargs)
 
     with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(torch.cuda, "device"))
         stack.enter_context(mock.patch.object(torch.cuda, "get_device_properties",
             return_value=SimpleNamespace(is_integrated=integrated, managed_memory=True, unified_addressing=True)))
         stack.enter_context(mock.patch.object(torch.cuda, "mem_get_info",
@@ -600,7 +359,7 @@ def open_metadata(path, *, integrated=False, fraction=0.1,
             return_value=(cuda_free, cuda_free)))
         stack.enter_context(mock.patch("builtins.open", side_effect=open_file))
         return safe_open(str(path), "pt", device, process_group=group, backend=Backend.MMAP,
-                         concurrency=1, chunk_size=1 << 20, io_depth=1,
+                         chunk_size=1 << 20, io_depth=1,
                          buffer_size=buffer_size, max_free_mem_usage=fraction, load_now=False)
 
 
@@ -620,7 +379,7 @@ class MemoryBudgetTest(unittest.TestCase):
         write_weights(self.path, size)
         for integrated in (True, False):
             with self.subTest(integrated=integrated):
-                options = dict(integrated=integrated, buffer_size=size,
+                options = dict(integrated=integrated, buffer_size=2 * size + 16,
                                host_info="MemAvailable: 1048576 kB\n", cuda_free=64 << 20, fraction=1.0)
                 if integrated:
                     self.assertEqual(open_metadata(self.path, **options).keys(), ["weight"])
@@ -631,7 +390,7 @@ class MemoryBudgetTest(unittest.TestCase):
     def test_original_unified_memory_admission_regression(self):
         size = 1342177280  # 1.25 GiB ring with ~0.96 GiB CUDA free, but 27 GiB MemAvailable.
         write_weights(self.path, size)
-        self.assertEqual(open_metadata(self.path, integrated=True, buffer_size=size).keys(), ["weight"])
+        self.assertEqual(open_metadata(self.path, integrated=True, buffer_size=2 * size + 16, fraction=0.2).keys(), ["weight"])
 
     def test_integrated_gpu_supports_automatic_buffer(self):
         self.assertEqual(open_metadata(self.path, integrated=True, cuda_free=0).keys(), ["weight"])
@@ -640,13 +399,13 @@ class MemoryBudgetTest(unittest.TestCase):
         size = 128 << 20
         write_weights(self.path, size)
         with self.assertRaises((ValueError, RuntimeError)):
-            open_metadata(self.path, integrated=True, buffer_size=size, fraction=1.0,
+            open_metadata(self.path, integrated=True, buffer_size=2 * size + 16, fraction=1.0,
                           host_info="MemAvailable: 65536 kB\nSwapFree: 999999999 kB\n")
 
     def test_fraction_controls_admission(self):
         size = 128 << 20
         write_weights(self.path, size)
-        options = dict(integrated=True, buffer_size=size, host_info="MemAvailable: 524288 kB\n")
+        options = dict(integrated=True, buffer_size=2 * size + 16, host_info="MemAvailable: 1048576 kB\n")
         self.assertEqual(open_metadata(self.path, fraction=0.75, **options).keys(), ["weight"])
         with self.assertRaises((ValueError, RuntimeError)):
             open_metadata(self.path, fraction=0.25, **options)
@@ -662,9 +421,8 @@ class MemoryBudgetTest(unittest.TestCase):
                 open_metadata(self.path, integrated=True, host_info=info)
 
     def test_discrete_gpu_budget_is_not_capped_by_host_memory(self):
-        loader = open_metadata(self.path, host_info="MemAvailable: 0 kB\n")
-        self.assertEqual(loader.host_memory_budget, 0)
-        self.assertGreater(loader.device_memory_budget, 0)
+        with self.assertRaisesRegex(ValueError, "staging_buffer_size"):
+            open_metadata(self.path, host_info="MemAvailable: 0 kB\n")
 
 
 class DistributedMemoryBudgetTest(unittest.TestCase):
@@ -695,8 +453,8 @@ def exercise_distributed():
                 size = (64 if scenario.endswith("_reject") else 16) << 20
                 write_weights(path, size)
                 options = dict(integrated=scenario.startswith("integrated_") or scenario == "unreadable_host",
-                               cuda_free=64 << 20,
-                               host_info="MemAvailable: 262144 kB\n", fraction=0.5)
+                               cuda_free=(64 << 20) + 32,
+                               host_info="MemAvailable: 262145 kB\n", fraction=0.5)
                 if scenario == "mixed_gpu_types":
                     options["integrated"] = rank == 0
                 if rank == 0 and scenario == "different_fractions":
@@ -708,7 +466,7 @@ def exercise_distributed():
                 if rank == 1 and scenario == "cuda_query_error":
                     options["cuda_free"] = RuntimeError("CUDA query failed")
                 try:
-                    open_metadata(path, buffer_size=size, device=f"cuda:{rank}", group=dist.group.WORLD, **options)
+                    open_metadata(path, buffer_size=2 * size + 16, device=f"cuda:{rank}", group=dist.group.WORLD, **options)
                     accepted = True
                 except (OSError, ValueError, RuntimeError) as error:
                     if scenario in ("mixed_gpu_types", "different_fractions"):
@@ -724,17 +482,16 @@ def exercise_distributed():
                 other = Backend.URING_BUFFERED if chosen == Backend.MMAP else Backend.MMAP
                 # Backend preferences differ; resources have already been agreed.
                 candidates = [Backend.URING, chosen, other] if rank == 0 else [other, chosen]
-                with mock.patch.object(impl, "negotiate_resources", return_value=resources.ResourceBudget(8, 1 << 30, 128 << 20)), \
+                with mock.patch.object(impl, "negotiate_resources", return_value=resources.ResourceBudget(8, 1 << 30, 128 << 20, 1)), \
                      mock.patch.object(impl.dist, "all_reduce", wraps=dist.all_reduce) as reduce:
                     loader = safe_open(str(path), "pt", rank, process_group=dist.group.WORLD,
                                        backend=candidates, tensor_filter=["weight"], load_now=False)
-                assert reduce.call_count == 2
+                assert reduce.call_count == 3
                 assert loader.backend == chosen
                 assert loader.device_memory_budget == 128 << 20
-                assert loader.concurrency == (4 if chosen == Backend.MMAP else 0)
-                assert loader.io_depth == (12 if chosen == Backend.MMAP else 4)
-                actual = (loader.chunk_size, loader.io_depth, loader.concurrency,
-                          loader.buffer_size, loader.tensor_offsets, loader.tensor_keep)
+                assert loader.io_depth == 4
+                actual = (loader.chunk_size, loader.io_depth,
+                          loader.buffer_size, loader.tensor_ranges, loader.tensor_keep)
                 outcomes = [None, None]
                 dist.all_gather_object(outcomes, actual)
                 assert outcomes[0] == outcomes[1], outcomes
@@ -751,11 +508,10 @@ def exercise_distributed():
                  mock.patch.object(impl.dist, "all_gather_into_tensor", wraps=dist.all_gather_into_tensor) as gather:
                 loader = safe_open(str(path), "pt", rank, process_group=dist.group.WORLD,
                                    backend=Backend.MMAP, load_now=False)
-            assert reduce.call_count == 3, reduce.call_count
-            # Resource negotiation and final open-parameter validation each gather once.
-            assert gather.call_count == 2, gather.call_count
-            assert loader.concurrency == 3, loader.concurrency
-            assert loader.io_depth == 9, loader.io_depth
+            assert reduce.call_count == 4, reduce.call_count
+            # Resource records, open parameters, and tensor selections each gather once.
+            assert gather.call_count == 3, gather.call_count
+            assert loader.io_depth == 3, loader.io_depth
             assert loader.host_memory_budget == 75 << 19, loader.host_memory_budget
             assert loader.device_memory_budget == 75 << 19, loader.device_memory_budget
 

@@ -16,7 +16,7 @@ class CufileWorkerTest(unittest.TestCase):
                 root / "csrc/third_party/atomic_queue/include",
             ]
             build = subprocess.run([
-                "g++", "-std=c++17", "-pthread", "-ffunction-sections",
+                "g++", "-std=c++20", "-pthread", "-ffunction-sections",
                 "-fdata-sections", "-Wl,--gc-sections",
                 *(f"-I{path}" for path in includes),
                 str(root / "tests/cpp/test_cufile_worker.cpp"),

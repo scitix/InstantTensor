@@ -23,19 +23,35 @@ enum ncclDataType_t {
     ncclInt8 = 0,
 };
 
+// Optional host RMA API. Keep two-sided loading usable with older NCCL and RCCL.
+using ncclWindow_t = void*;
+inline constexpr int NCCL_WIN_COLL_SYMMETRIC = 0x01;
+struct ncclWaitSignalDesc_t { int opCnt, peer, sigIdx, ctx; };
+inline ncclResult_t (*ncclMemAlloc_fn)(void**, size_t) = nullptr;
+inline ncclResult_t (*ncclMemFree_fn)(void*) = nullptr;
+inline ncclResult_t (*ncclCommWindowRegister_fn)(ncclComm_t, void*, size_t, ncclWindow_t*, int) = nullptr;
+inline ncclResult_t (*ncclCommWindowDeregister_fn)(ncclComm_t, ncclWindow_t) = nullptr;
+inline ncclResult_t (*ncclPutSignal_fn)(const void*, size_t, ncclDataType_t, int, ncclWindow_t, size_t,
+                                        int, int, unsigned, ncclComm_t, cudaStream_t) = nullptr;
+inline ncclResult_t (*ncclSignal_fn)(int, int, int, unsigned, ncclComm_t, cudaStream_t) = nullptr;
+inline ncclResult_t (*ncclWaitSignal_fn)(int, ncclWaitSignalDesc_t*, ncclComm_t, cudaStream_t) = nullptr;
+
 inline void* lib_handle = nullptr;
 
 inline ncclResult_t (*ncclAllGather_fn)(const void* sendbuff, void* recvbuff, size_t sendcount,
     ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream) = nullptr;
 inline ncclResult_t (*ncclCommUserRank_fn)(const ncclComm_t comm, int* rank) = nullptr;
 inline ncclResult_t (*ncclCommCount_fn)(const ncclComm_t comm, int* count) = nullptr;
+inline ncclResult_t (*ncclSend_fn)(const void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) = nullptr;
+inline ncclResult_t (*ncclRecv_fn)(void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) = nullptr;
 inline const char* (*ncclGetErrorString_fn)(ncclResult_t result) = nullptr;
 
 template <typename T>
-inline T resolve_nccl(const std::string& name) {
+inline T resolve_nccl(const std::string& name, bool required = true) {
     // Preserve NCCL wrappers that may own the communicator supplied by PyTorch.
-    T symbol = dl_binding_utils::resolve_global<T>(name);
-    return symbol ? symbol : dl_binding_utils::resolve_required<T>(lib_handle, name);
+    if (T symbol = dl_binding_utils::resolve_global<T>(name)) return symbol;
+    return required ? dl_binding_utils::resolve_required<T>(lib_handle, name)
+                    : dl_binding_utils::resolve<T>(lib_handle, name);
 }
 
 inline bool init() {
@@ -64,11 +80,46 @@ inline bool init() {
     ncclAllGather_fn = resolve_nccl<decltype(ncclAllGather_fn)>("ncclAllGather");
     ncclCommUserRank_fn = resolve_nccl<decltype(ncclCommUserRank_fn)>("ncclCommUserRank");
     ncclCommCount_fn = resolve_nccl<decltype(ncclCommCount_fn)>("ncclCommCount");
+    ncclSend_fn = resolve_nccl<decltype(ncclSend_fn)>("ncclSend");
+    ncclRecv_fn = resolve_nccl<decltype(ncclRecv_fn)>("ncclRecv");
     ncclGetErrorString_fn = resolve_nccl<decltype(ncclGetErrorString_fn)>("ncclGetErrorString");
+
+    ncclMemAlloc_fn = resolve_nccl<decltype(ncclMemAlloc_fn)>("ncclMemAlloc", false);
+    ncclMemFree_fn = resolve_nccl<decltype(ncclMemFree_fn)>("ncclMemFree", false);
+    ncclCommWindowRegister_fn = resolve_nccl<decltype(ncclCommWindowRegister_fn)>("ncclCommWindowRegister", false);
+    ncclCommWindowDeregister_fn = resolve_nccl<decltype(ncclCommWindowDeregister_fn)>("ncclCommWindowDeregister", false);
+    ncclPutSignal_fn = resolve_nccl<decltype(ncclPutSignal_fn)>("ncclPutSignal", false);
+    ncclSignal_fn = resolve_nccl<decltype(ncclSignal_fn)>("ncclSignal", false);
+    ncclWaitSignal_fn = resolve_nccl<decltype(ncclWaitSignal_fn)>("ncclWaitSignal", false);
 
     return true;
 }
 
+inline bool has_host_rma_api() {
+    return ncclMemAlloc_fn && ncclMemFree_fn && ncclCommWindowRegister_fn && ncclCommWindowDeregister_fn &&
+           ncclPutSignal_fn && ncclSignal_fn && ncclWaitSignal_fn;
+}
+inline ncclResult_t ncclMemAlloc(void **ptr, size_t size) { return ncclMemAlloc_fn(ptr, size); }
+inline ncclResult_t ncclMemFree(void *ptr) { return ncclMemFree_fn(ptr); }
+inline ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void *ptr, size_t size, ncclWindow_t *window, int flags) {
+    return ncclCommWindowRegister_fn(comm, ptr, size, window, flags);
+}
+inline ncclResult_t ncclCommWindowDeregister(ncclComm_t comm, ncclWindow_t window) {
+    return ncclCommWindowDeregister_fn(comm, window);
+}
+inline ncclResult_t ncclSignal(int peer, ncclComm_t comm, cudaStream_t stream) {
+    return ncclSignal_fn(peer, 0, 0, 0, comm, stream);
+}
+inline ncclResult_t ncclPutSignal(const void *source, size_t size, int peer, ncclWindow_t window,
+                                 size_t offset, ncclComm_t comm, cudaStream_t stream) {
+    // Use one signal and context per peer. Empty tensors still consume a signal.
+    if (!size) return ncclSignal(peer, comm, stream);
+    return ncclPutSignal_fn(source, size, ncclInt8, peer, window, offset, 0, 0, 0, comm, stream);
+}
+inline ncclResult_t ncclWaitSignal(int peer, ncclComm_t comm, cudaStream_t stream) {
+    ncclWaitSignalDesc_t signal{1, peer, 0, 0};
+    return ncclWaitSignal_fn(1, &signal, comm, stream);
+}
 inline ncclResult_t ncclAllGather(const void* sendbuff, void* recvbuff, size_t sendcount,
     ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream) {
     return ncclAllGather_fn(sendbuff, recvbuff, sendcount, datatype, comm, stream);
@@ -78,6 +129,14 @@ inline ncclResult_t ncclCommUserRank(const ncclComm_t comm, int* rank) {
 }
 inline ncclResult_t ncclCommCount(const ncclComm_t comm, int* count) {
     return ncclCommCount_fn(comm, count);
+}
+inline ncclResult_t ncclSend(const void* sendbuff, size_t count, ncclDataType_t datatype,
+    int peer, ncclComm_t comm, cudaStream_t stream) {
+    return ncclSend_fn(sendbuff, count, datatype, peer, comm, stream);
+}
+inline ncclResult_t ncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype,
+    int peer, ncclComm_t comm, cudaStream_t stream) {
+    return ncclRecv_fn(recvbuff, count, datatype, peer, comm, stream);
 }
 inline const char* ncclGetErrorString(ncclResult_t result) {
     return ncclGetErrorString_fn(result);

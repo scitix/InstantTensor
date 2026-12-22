@@ -82,7 +82,7 @@ class BuildExt(build_ext):
 
 def get_ext_modules():
     debug = os.environ.get("DEBUG", "0") == "1"
-    cxx_flags = ["-std=c++17", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]
+    cxx_flags = ["-std=c++20", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]
     cxx_flags += ["-O0", "-g"] if debug else []
 
     return [

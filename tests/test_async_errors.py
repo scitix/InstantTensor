@@ -37,14 +37,14 @@ class AsyncErrorPropagationTest(unittest.TestCase):
                     load_now=False,
                     chunk_size=4096,
                     io_depth=2,
-                    buffer_size=8192,
+                    buffer_size=8208,
                 )
                 # Inject a real read/submit error after metadata validation.
                 # Buffered opens accept directories, but reading them must fail.
                 os.unlink(path)
                 os.mkdir(path)
 
-                with self.assertRaisesRegex(RuntimeError, "read error|Failed to submit aio"):
+                with self.assertRaisesRegex(RuntimeError, "read error|Failed to submit aio|Tensor extends beyond end of file"):
                     with loader as opened:
                         next(opened.tensors())
 

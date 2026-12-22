@@ -1,0 +1,304 @@
+#include <instant_tensor/loader.hpp>
+#include <cassert>
+#include <cstring>
+#include <atomic>
+
+using namespace instanttensor;
+namespace {
+std::atomic<int> active{0}, maximum_active{0}, submissions{0}, aborts{0};
+bool inject_error = false;
+std::atomic<bool> allow_first{false};
+class TestBackend final : public IOBackend {
+    std::vector<int> pending;
+public:
+    using IOBackend::IOBackend;
+    bool needs_host_buffer() const override { return true; }
+    void open_files() override { for (auto &f : this->context.file_info) f.size = 16384; }
+    void close_files() override {}
+    IOSubmitStatus start_read_chunk(chunk_id_t id) override {
+        ++submissions;
+        if (inject_error) throw std::runtime_error("injected read submission failure");
+        assert(++active <= 2);
+        maximum_active = std::max(maximum_active.load(), active.load());
+        this->pending.push_back(id);
+        return IOSubmitStatus::Submitted;
+    }
+    void poll(std::vector<IOCompletion> &completed) override {
+        for (auto it = this->pending.begin(); it != this->pending.end();) {
+            auto &chunk = this->context.chunks[*it];
+            // Hold the first chunk until the smaller tensor has completed IO.
+            if (chunk.file_offset == 0 && (submissions < 4 || !allow_first)) {
+                ++it; continue;
+            }
+            memset((char*)this->context.host_staging_buffer + chunk.io_state.window_offset,
+                   chunk.file_offset >= 12288 ? 22 : 11, chunk.size);
+            completed.push_back({chunk.io_state.io_request_id, {}});
+            --active;
+            it = this->pending.erase(it);
+        }
+    }
+    void abort() override { ++aborts; this->pending.clear(); active = 0; }
+};
+}
+namespace instanttensor {
+std::unique_ptr<IOBackend> make_io_backend(Backend, IOContext &context) {
+    return std::make_unique<TestBackend>(context);
+}
+void cleanup_io_backends() {}
+
+// Drive the coordinator queues without opening TCP connections.
+class MockControlTransport {
+    Loader &loader;
+public:
+    explicit MockControlTransport(Loader &loader) : loader(loader) {}
+
+    RoutedControlMessage pop_outgoing() {
+        RoutedControlMessage message;
+        while (!this->loader.control_send_queue.pop(message)) {
+            this->loader.check_error();
+            std::this_thread::yield();
+        }
+        return message;
+    }
+
+    void push_incoming(ControlMessage message) {
+        this->loader.control_recv_queue.push(message);
+    }
+};
+}
+#include "../../csrc/instant_tensor/loader.cpp"
+
+// Simulate rank 1 receiving enough tensors to reuse the P2P event slots.
+static void test_pipelined_receives() {
+    constexpr int64_t tensor_count = 24;
+    struct MockEvent { int64_t sequence; void *destination; };
+    static int64_t submitted = 0;
+    static void *receive_buffer = nullptr;
+    nccl_binding::lib_handle = reinterpret_cast<void*>(2);
+    ncclRecv_fn = [](void *dst, size_t size, ncclDataType_t, int peer, ncclComm_t, cudaStream_t) {
+        assert(peer == 0 && size == 16);
+        receive_buffer = dst;
+        return ncclSuccess;
+    };
+    cudaEventCreateWithFlags_fn = [](cudaEvent_t *event, unsigned) {
+        *event = new MockEvent{};
+        return cudaSuccess;
+    };
+    cudaEventRecord_fn = [](cudaEvent_t event, cudaStream_t) {
+        auto &pending = *static_cast<MockEvent*>(event);
+        assert(!pending.destination);
+        pending = {++submitted, receive_buffer};
+        return cudaSuccess;
+    };
+    cudaEventQuery_fn = [](cudaEvent_t event) {
+        auto &pending = *static_cast<MockEvent*>(event);
+        // Each receive except the last needs a later submission to complete.
+        if (pending.sequence == submitted && submitted < tensor_count) return cudaErrorNotReady;
+        memset(pending.destination, pending.sequence, 16);
+        pending.destination = nullptr;
+        return cudaSuccess;
+    };
+    cudaEventDestroy_fn = [](cudaEvent_t event) {
+        delete static_cast<MockEvent*>(event);
+        return cudaSuccess;
+    };
+
+    // Rank 1 claims from rank 0 but requests transfer MSNs from rank 2.
+    Loader receiver({"unused"}, 0,1,3,1,4096,4096,16,4096,2,Backend::MMAP,
+                    std::vector<TensorInfo>(tensor_count, {0,0,16,{0,1}}));
+    MockControlTransport transport(receiver);
+    auto claim = transport.pop_outgoing();
+    assert(claim.peer_rank == 0 && claim.message.kind == TENSOR_CLAIM_REQUEST);
+    assert(claim.message.source_rank == 1 && claim.message.destination_rank == 0);
+    transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+    for (int64_t id = 0; id < tensor_count; ++id)
+        transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
+    for (int64_t id = 0; id < tensor_count; ++id) {
+        auto request = transport.pop_outgoing();
+        assert(request.peer_rank == 2 && request.message.kind == TRANSFER_MSN_REQUEST);
+        assert(request.message.tensor_id == id);
+    }
+    // A missing MSN must hold back every later grant.
+    for (int64_t id = tensor_count - 1; id >= 0; --id)
+        transport.push_incoming({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+    for (size_t id = 0; id < tensor_count; ++id) {
+        auto tensor = receiver.next();
+        assert(tensor.tensor_id == id && *static_cast<unsigned char*>(tensor.data) == id + 1);
+        receiver.release(id);
+    }
+    assert(transport.pop_outgoing().message.kind == RANK_DONE);
+    transport.push_incoming({FINISHED});
+    receiver.close();
+}
+
+// Rank 1 receives from rank 0 and forwards to rank 2. Reverse both control
+// streams and hold each pair of GPU events until both slots are in flight.
+static void test_one_sided_forwarding() {
+    constexpr int64_t count = 8;
+    static void *pool = nullptr;
+    static cudaStream_t put_stream = nullptr, wait_stream = nullptr;
+    static std::atomic<int64_t> puts{0}, waits{0}, puts_complete{0}, waits_complete{0};
+    struct Event { bool put; int64_t sequence; };
+    ncclMemAlloc_fn = [](void **ptr, size_t bytes) {
+        *ptr = pool = malloc(bytes);
+        return ncclSuccess;
+    };
+    ncclMemFree_fn = [](void *ptr) {
+        assert(!pool);
+        free(ptr);
+        return ncclSuccess;
+    };
+    ncclCommWindowRegister_fn = [](ncclComm_t, void *ptr, size_t bytes, ncclWindow_t *window, int flags) {
+        assert(ptr == pool && bytes == 4096 && flags == NCCL_WIN_COLL_SYMMETRIC);
+        *window = ptr;
+        return ncclSuccess;
+    };
+    ncclCommWindowDeregister_fn = [](ncclComm_t, ncclWindow_t window) {
+        assert(puts_complete == count && waits_complete == count && window == pool);
+        pool = nullptr;
+        return ncclSuccess;
+    };
+    ncclPutSignal_fn = [](const void *src, size_t size, ncclDataType_t, int peer, ncclWindow_t window,
+                           size_t offset, int signal, int ctx, unsigned flags, ncclComm_t, cudaStream_t stream) {
+        assert(peer == 2 && window == pool && size == 16 && !signal && !ctx && !flags);
+        const int64_t id = count - 1 - puts;
+        assert(offset == 256 + 16 * id && static_cast<char*>(pool) + offset != src);
+        assert(*static_cast<const char*>(src) == id + 1);
+        assert(stream != wait_stream && (!put_stream || put_stream == stream));
+        put_stream = stream;
+        ++puts;
+        assert(puts - puts_complete <= 2);
+        return ncclSuccess;
+    };
+    static cudaStream_t setup_stream = nullptr;
+    ncclSignal_fn = [](int peer, int signal, int ctx, unsigned flags, ncclComm_t, cudaStream_t stream) {
+        assert(peer == 1 && !signal && !ctx && !flags);
+        setup_stream = stream;
+        return ncclSuccess;
+    };
+    ncclWaitSignal_fn = [](int n, ncclWaitSignalDesc_t *desc, ncclComm_t, cudaStream_t stream) {
+        assert(n == 1 && desc->opCnt == 1 && !desc->sigIdx && !desc->ctx);
+        if (desc->peer == 1) {
+            assert(stream == setup_stream);
+            return ncclSuccess;
+        }
+        assert(desc->peer == 0);
+        assert(stream != put_stream && (!wait_stream || wait_stream == stream));
+        wait_stream = stream;
+        ++waits;
+        assert(waits - waits_complete <= 2);
+        return ncclSuccess;
+    };
+    cudaStreamCreateWithFlags_fn = [](cudaStream_t *stream, unsigned) { *stream = new int; return cudaSuccess; };
+    cudaStreamDestroy_fn = [](cudaStream_t stream) { delete static_cast<int*>(stream); return cudaSuccess; };
+    cudaEventCreateWithFlags_fn = [](cudaEvent_t *e, unsigned) { *e = new Event{}; return cudaSuccess; };
+    cudaEventDestroy_fn = [](cudaEvent_t e) { delete static_cast<Event*>(e); return cudaSuccess; };
+    cudaEventRecord_fn = [](cudaEvent_t e, cudaStream_t stream) {
+        auto &event = *static_cast<Event*>(e);
+        assert(!event.sequence);
+        event = {stream == put_stream, stream == put_stream ? puts.load() : waits.load()};
+        return cudaSuccess;
+    };
+    cudaEventQuery_fn = [](cudaEvent_t e) {
+        auto &event = *static_cast<Event*>(e);
+        const auto submitted = event.put ? puts.load() : waits.load();
+        if (event.sequence % 2 && submitted == event.sequence) return cudaErrorNotReady;
+        auto &completed = event.put ? puts_complete : waits_complete;
+        assert(++completed == event.sequence);
+        event.sequence = 0;
+        return cudaSuccess;
+    };
+
+    Loader middle({"unused"}, 0, 1, 3, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
+                  std::vector<TensorInfo>(count, {0,0,16,{0,1,2}}), false, TransferBackend::NCCL_ONE_SIDED);
+    MockControlTransport transport(middle);
+    // The coordinator can queue its first claim before the window is registered.
+    assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
+    middle.register_transfer_window();
+    transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+    for (int64_t id = 0; id < count; ++id)
+        transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
+    for (int64_t id = 0; id < count; ++id) {
+        auto ready = transport.pop_outgoing();
+        assert(ready.peer_rank == 0 && ready.message.kind == TRANSFER_READY);
+        assert(ready.message.tensor_id == id && ready.message.peer_sequence == 0);
+        memset(static_cast<char*>(pool) + ready.message.destination_offset, id + 1, 16);
+    }
+    assert(waits == 0);
+    for (int64_t id = count - 1; id >= 0; --id)
+        transport.push_incoming({TRANSFER_WRITTEN, id, 0, 1, 0, 0, 0, 0, 0, id});
+    for (int64_t id = 0; id < count; ++id) {
+        auto tensor = middle.next();
+        assert(waits_complete > id && tensor.tensor_id == static_cast<size_t>(id));
+        middle.release(id);
+        auto request = transport.pop_outgoing();
+        assert(request.peer_rank == 2 && request.message.kind == TRANSFER_REQUEST && request.message.tensor_id == id);
+    }
+    assert(puts == 0);
+    // READY has no sequence. The sender numbers puts in reverse tensor order here.
+    for (int64_t id = count - 1; id >= 0; --id) {
+        ControlMessage ready{TRANSFER_READY, id, 1, 2};
+        ready.destination_offset = 256 + 16 * id;
+        transport.push_incoming(ready);
+    }
+    for (int64_t sequence = 0; sequence < count; ++sequence) {
+        auto written = transport.pop_outgoing();
+        assert(written.peer_rank == 2 && written.message.kind == TRANSFER_WRITTEN);
+        assert(written.message.tensor_id == count - 1 - sequence);
+        assert(written.message.peer_sequence == sequence && puts_complete > sequence);
+    }
+    assert(transport.pop_outgoing().message.kind == RANK_DONE);
+    transport.push_incoming({FINISHED});
+    middle.close();
+}
+
+int main() {
+    cuda_binding::lib_handle = reinterpret_cast<void*>(2);
+    cudaSetDevice_fn = [](int) { return cudaSuccess; };
+    cudaMalloc_fn = [](void **ptr, size_t size) { *ptr = malloc(size); return cudaSuccess; };
+    cudaFree_fn = [](void *ptr) { assert(active == 0); free(ptr); return cudaSuccess; };
+    cudaHostRegister_fn = [](void*, size_t, unsigned) { return cudaSuccess; };
+    cudaHostUnregister_fn = [](void*) { assert(active == 0); return cudaSuccess; };
+    cudaStreamCreateWithFlags_fn = [](cudaStream_t *stream, unsigned) { *stream = reinterpret_cast<void*>(2); return cudaSuccess; };
+    cudaStreamDestroy_fn = [](cudaStream_t) { return cudaSuccess; };
+    cudaEventCreateWithFlags_fn = [](cudaEvent_t *event, unsigned) { *event = reinterpret_cast<void*>(2); return cudaSuccess; };
+    cudaEventRecord_fn = [](cudaEvent_t,cudaStream_t) { return cudaSuccess; };
+    cudaEventQuery_fn = [](cudaEvent_t) { return cudaSuccess; };
+    cudaEventSynchronize_fn = [](cudaEvent_t) { return cudaSuccess; };
+    cudaEventDestroy_fn = [](cudaEvent_t) { return cudaSuccess; };
+    cudaMemcpyAsync_fn = [](void *dst,const void *src,size_t size,cudaMemcpyKind,cudaStream_t) {
+        memcpy(dst,src,size); return cudaSuccess;
+    };
+    for (bool early_close : {false, true}) {
+        submissions = maximum_active = 0;
+        allow_first = early_close;
+        Loader loader({"unused"}, 0,0,1,0,16384,24592,12288,4096,2,Backend::MMAP,
+                      {{0,0,12288,{0}},{0,12288,4096,{0}}});
+        if (!early_close) {
+            auto first = loader.next();
+            assert(first.tensor_id == 1 && first.size == 4096);
+            for (size_t i=0; i<first.size; ++i) assert(((char*)first.data)[i] == 22);
+            loader.release(first.tensor_id);
+            allow_first = true;
+            auto second = loader.next();
+            assert(second.tensor_id == 0 && second.size == 12288);
+            for (size_t i=0; i<second.size; ++i) assert(((char*)second.data)[i] == 11);
+            loader.release(second.tensor_id);
+        }
+        loader.close();
+        assert(submissions == 4 && maximum_active == 2);
+        assert(loader.storage_reads() == 2);
+    }
+    inject_error = true;
+    Loader loader({"unused"}, 0,0,1,0,16384,24592,12288,4096,2,Backend::MMAP,
+                  {{0,0,12288,{0}}});
+    bool caught = false;
+    try { loader.next(); } catch (const std::runtime_error &e) {
+        caught = std::string(e.what()).find("injected") != std::string::npos;
+    }
+    assert(caught);
+    try { loader.close(); } catch (const std::runtime_error&) {}
+    assert(aborts > 0 && active == 0);
+    test_pipelined_receives();
+    test_one_sided_forwarding();
+}

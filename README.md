@@ -30,8 +30,7 @@ with safe_open("model.safetensors", framework="pt", device=0) as f:
         tensors[name] = tensor
 ```
 
-Yielded tensors own their memory by default (`copy=True`). For zero-copy
-streaming into preallocated storage, see [Zero-copy mode](#zero-copy-mode).
+By default, yielded tensors own their memory (`copy=True`) and arrive in readiness order.
 
 See [Usage](#usage) for multi-file and distributed usage.
 
@@ -47,7 +46,7 @@ See [Usage](#usage) for multi-file and distributed usage.
 - **Selective:** Load only the tensors you need.
 - **Asymmetric [upcoming]:** With model parallelism, each GPU loads a distinct tensor set to avoid redundant I/O.
 - **Flexible:** Support Direct I/O, Buffered I/O, MMAP, and GPUDirect Storage.
-- **Memory-aware:** Reuse configurable staging buffers, with optional zero-copy views.
+- **Memory-aware:** Reuse independently sized staging and GPU pools.
 
 ## When to Use InstantTensor
 
@@ -90,6 +89,21 @@ Performance depends on your hardware and workload; benchmark before choosing.
 
 InstantTensor can use a `torch.distributed` NCCL process group to coordinate loading and achieve higher throughput compared to running `safe_open` independently on each GPU.
 
+Loading exclusively borrows that group's NCCL communicator until the context
+closes. Do not run other communication on the group during loading. Normal close
+preserves the group. A runtime abort makes it unusable.
+
+Control messages use TCP connections opened on demand, one per active
+direction. Workers must share a subnet and allow connections on ephemeral
+ports. Use `NCCL_SOCKET_IFNAME` to restrict the candidate interfaces.
+
+Transfers default to `TransferBackend.NCCL_TWO_SIDED` (send/receive).
+To use one-sided writes, import `TransferBackend` from `instanttensor` and pass
+`transfer_backend=TransferBackend.NCCL_ONE_SIDED` on every rank. This mode
+requires NCCL 2.29 or newer and a communicator with symmetric window and host
+RMA support. An unsupported configuration fails at open. The storage `backend`
+is independent of the transfer backend.
+
 Passing all files in a single `safe_open` call lets the backend plan reads across files and typically provides higher throughput than loading each file separately. This applies to both single-GPU and distributed loading.
 
 ```python
@@ -111,9 +125,9 @@ with safe_open(files, framework="pt", device=torch.cuda.current_device(), proces
 
 ### Selective loading
 
-Use `tensor_filter` to skip tensor payloads before I/O. Buffer sizing,
-`keys()`, and `total_tensor_size` include only selected tensors. Reads may
-include neighboring bytes required for page alignment.
+Use `tensor_filter` to skip tensor payloads before I/O. Buffer sizing and
+`total_tensor_size` include only selected tensors; `keys()` and `offset_keys()`
+always list all tensors. Reads may include neighboring bytes required for page alignment.
 
 ```python
 with safe_open(files, framework="pt", device=0,
@@ -122,9 +136,9 @@ with safe_open(files, framework="pt", device=0,
         tensors[name] = tensor
 ```
 
-Filtering supports distributed loading when all ranks in the process group select
-the same tensors from the same files. Use `process_group=None` for independent
-selections on each GPU.
+Each rank may select different tensors from the same files. A tensor is read
+from storage once and forwarded only to ranks that need it. All other loading
+settings and file metadata must agree across the group.
 Use `tensor_name_match_mode` to choose how all entries in the list are interpreted:
 
 | Mode | Example | Matching |
@@ -137,8 +151,7 @@ Matching is case-sensitive by default and selects a tensor if any pattern matche
 whole name; the mode is never inferred from checkpoint contents. In glob mode,
 `*` can span dots, and names containing wildcard characters need escaping or
 `tensor_name_match_mode="exact"`. `None` selects all tensors and `[]` selects none.
-With `copy=False`, consume each tensor inline
-because alignment padding can cause buffer reuse even when tensor bytes fit.
+`tensors()` yields in readiness order; `keys()` retains static file-offset order.
 
 ### Buffered I/O
 
@@ -152,29 +165,22 @@ the `backend=BackendPolicy.BUFFERED` argument to `safe_open`, or, when
 `backend=None`, by setting the `INSTANTTENSOR_BACKEND=BUFFERED` environment
 variable.
 
-### Zero-copy mode
+### Tensor ownership and early exit
 
-Pass `copy=False` to yield views into the internal ring buffer. Tensors whose
-addresses are unaligned for their dtype fall back to a copy with a warning:
+With `copy=True` (default), tensors own their memory and remain valid after the
+`with` block. With `copy=False`, consume each view before requesting the next
+tensor or leaving the block. Clone the view if you need to keep it.
 
-```python
-with safe_open(files, framework="pt", device=0, copy=False) as f:
-    for name, tensor in f.tensors():
-        model_param[name].copy_(tensor)
-```
+**Treat `copy=False` views as read-only.** Writing to a view while the loader
+forwards it can cause other ranks to receive incorrect data. The loader waits
+for reads on the CUDA stream current at delivery. Finish reads on any other
+streams before advancing or exiting.
 
-Two rules:
+Exiting early discards unconsumed local results, but continues loading and
+forwarding until all ranks finish. Every process-group member must participate,
+including ranks with an empty selection.
 
-1. Consume each tensor before the next is yielded — retaining ring views can
-   silently corrupt data when the buffer is reused. Filtering introduces alignment
-   padding, so tensor bytes fitting in the buffer alone does not guarantee safety.
-2. Do not keep ring views past the `with` block — the buffer is freed on exit.
-
-A `UserWarning` fires when `copy=False` and either `tensor_filter` is specified
-or `buffer_size < total_tensor_size`. Both size attributes are public on the
-`safe_open` object. Fallback copies have independent storage.
-
-See `tests/test.py` for a full benchmark harness (TP/PP grouping, checksums, etc.).
+See `tests/test.py` for a benchmark harness with TP/PP grouping and checksums.
 
 ### Backend selection
 
@@ -256,27 +262,31 @@ argument takes precedence over its corresponding environment variable.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `INSTANTTENSOR_BACKEND` | Comma-separated backend or policy candidates, for example `URING,AIO` or `BUFFERED`. | Automatically select by filesystem type. |
-| `INSTANTTENSOR_BUFFER_SIZE` | Requested logical GPU tensor ring-buffer size in bytes. It constrains `io_depth` but may be enlarged to fit the largest tensor. | Automatically determined from tensor sizes and I/O settings. |
+| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Based on tensor sizes, chunk size and IO depth. The default can exceed `40 GiB // max_local_world_size` to fit the largest tensor within the staging budget. |
+| `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Two maximum-sized tensors plus up to 512 MiB shared capacity. |
+| `INSTANTTENSOR_BUFFER_SIZE` | Deprecated alias for the final GPU pool size. | Unset. |
 | `INSTANTTENSOR_CHUNK_SIZE` | File I/O chunk size in bytes. | Automatically determined for the selected backend. |
-| `INSTANTTENSOR_CONCURRENCY` | Number of worker threads for `MMAP`, `CUFILE`, and `FGDS`; native-async backends override positive values to zero with a warning. | Automatically determined for the selected backend. |
-| `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight. Higher values can increase throughput and staging-memory usage; the maximum is 1024. | Automatically determined for the selected backend. |
-| `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; the device budget limits the logical GPU buffer and I/O depth. | `0.5` |
+| `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight; also sets the worker count for `MMAP`, `CUFILE`, and `FGDS`. The maximum is 1024. | Automatically determined for the selected backend. |
+| `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY` | Rank 0's experimental task policy. `SIZE` and `TARGET_COUNT` disable preassignment and claim eligible tensors by descending size buckets or by ascending target count followed by descending size buckets. Unset or empty uses normal preassignment. | Empty |
+| `INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE` | Set to `1` to disable post-assignment redistribution across files and file interleaving in the preassigned and shared task lists. | `0` |
+| `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; both pools are constrained by their respective budgets. | `0.5` |
 | `INSTANTTENSOR_CACHE_BUFFER` | Set to `1` to cache pinned host staging buffers across loader opens. Cached memory remains pinned until process cleanup. | `0` |
+| `INSTANTTENSOR_TRACE_DIR` | Write one JSON trace per rank into a new session directory on close. | Unset |
 | `INSTANTTENSOR_DEBUG` | Set to `1` to print backend selection, buffer sizes, timing, and throughput diagnostics. | `0` |
 
-Integrated GPUs split the scaled host-memory budget equally between host and
-device. The host budget is currently reported but does not independently cap
-pinned staging allocations.
+Host-staging backends cap staging memory by the negotiated host budget and
+final storage by the device budget. CUFILE/FGDS divide the device budget equally
+between the two pools. Integrated GPUs first split the scaled host-memory
+budget equally between host and device.
 
-The I/O capacity required by a configuration is
-`round_up(chunk_size, page_size) * io_depth * world_size`. When `buffer_size`
-is omitted, InstantTensor chooses the larger of this value and the
-tensor-layout recommendation. When `buffer_size` and `io_depth` are both set,
-they must be compatible. When only `buffer_size` is set, InstantTensor reduces
-the default `io_depth` as needed. The internal device allocation includes a
-small additional alignment guard beyond the logical `buffer_size`. If the
-final logical buffer exceeds the resulting device-memory budget, opening fails
-before the native allocation is attempted.
+Both pools must fit the largest tensor selected anywhere in the group, with
+page padding for storage IO and dtype alignment for GPU storage. The final pool
+reserves space for two such tensors plus at least one shared alignment unit.
+Staging capacity must be a positive multiple of the page size, and device
+capacity a multiple of 16 B. Empty payloads default to one staging page and
+three device alignment units. Explicit
+sizes are never silently enlarged or reduced; unusable configurations fail.
+`buffer_size` is a deprecated alias for `device_buffer_size`.
 
 For example:
 
@@ -285,6 +295,35 @@ INSTANTTENSOR_BACKEND=BUFFERED \
 INSTANTTENSOR_IO_DEPTH=32 \
 INSTANTTENSOR_DEBUG=1 python load_model.py
 ```
+
+### Loading timelines
+
+Set `INSTANTTENSOR_TRACE_DIR` on every rank to record a load. After the loader
+closes, set `SESSION_ID` to the name of the generated subdirectory and render
+the session as a standalone HTML file.
+
+```bash
+INSTANTTENSOR_TRACE_DIR=./traces python load_model.py
+python -m instanttensor.trace ./traces/"$SESSION_ID" -o timeline.html
+```
+
+Each open gets its own session ID. For distributed loads, collect all
+`rank_*.json` files in the same directory. Cross-host alignment relies on
+synchronized system clocks. The report shows rank-local IO, GPU copies, NCCL,
+control messages and user consumption. Tensor claims have a task pool manager
+lane. Two-sided transfers also have an MSN manager lane. One-sided transfers
+show READY and WRITTEN messages between peers. Each control lane shows TX above RX.
+
+Select any combination of ranks and operations to compare them on a shared
+time axis. Use **Only** to isolate one item, then check others to add them.
+The **NCCL** checkbox toggles both directions. Hover over **Staging** or
+**Device slot** to see live tensor counts, payload bytes and allocated bytes
+including padding. Click a tensor to inspect chunks, transfers and the
+physical ranks behind each message.
+
+Tracing adds timing events and retains records until close. Leave it disabled
+for throughput benchmarks. Traces include tensor names, sizes and hostnames,
+but no tensor contents.
 
 ## API reference
 

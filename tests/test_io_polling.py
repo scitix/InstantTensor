@@ -35,7 +35,7 @@ class IOPollingTest(unittest.TestCase):
                             warnings.simplefilter("ignore", UserWarning)
                             with safe_open(str(path), "pt", 0, backend=backend,
                                            chunk_size=65536, io_depth=32,
-                                           buffer_size=4 << 20, copy=False) as loader:
+                                           buffer_size=4 << 20, copy=True) as loader:
                                 if consume_first:
                                     name, tensor = next(loader.tensors())
                                     self.assertTrue(torch.equal(tensor.cpu(), tensors[name]))
@@ -69,7 +69,7 @@ class IOPollingTest(unittest.TestCase):
             ]
             sanitize = os.environ.get("IO_TEST_SANITIZE")
             build = subprocess.run([
-                "g++", "-std=c++17", "-pthread", "-ffunction-sections",
+                "g++", "-std=c++20", "-pthread", "-ffunction-sections",
                 "-fdata-sections", "-Wl,--gc-sections", "-g",
                 *([f"-fsanitize={sanitize}", "-fno-omit-frame-pointer"] if sanitize else []),
                 *(f"-I{path}" for path in includes),

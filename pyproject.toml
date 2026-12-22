@@ -13,6 +13,7 @@ readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.9"
 license = { file = "LICENSE" }
 dependencies = [
+    "psutil",
     "torch>=2.8.0",
 ]
 classifiers = [
@@ -52,3 +53,6 @@ build = "cp310-manylinux_* cp311-manylinux_* cp312-manylinux_* cp313-manylinux_*
 
 before-test = "pip install torch --index-url https://download.pytorch.org/whl/cpu"
 test-command = "python -c \"from instanttensor import safe_open\""
+
+[tool.setuptools.package-data]
+"instanttensor.trace" = ["timeline.template"]
