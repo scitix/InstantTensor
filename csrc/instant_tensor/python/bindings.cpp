@@ -94,7 +94,9 @@ PYBIND11_MODULE(_C, m) {
         .def("register_transfer_window", &Loader::register_transfer_window, py::call_guard<py::gil_scoped_release>())
         .def("cancel_open", &Loader::cancel_open, py::call_guard<py::gil_scoped_release>())
         .def("release", &Loader::release)
-        .def("close", &Loader::close, py::call_guard<py::gil_scoped_release>())
+        .def("request_close", &Loader::request_close)
+        .def("close", &Loader::close, py::arg("communicator_aborted") = false,
+             py::call_guard<py::gil_scoped_release>())
         .def("take_trace", [](Loader &loader) {
             auto recorder = loader.take_trace();
             py::dict result;

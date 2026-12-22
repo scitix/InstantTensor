@@ -881,11 +881,16 @@ class safe_open:
                 self.trace.finish_user()
             load_finished_at = time.perf_counter()
         finally:
-            try:
+            if self.transport is None:
                 self.loader_handle.close()
-            finally:
-                if self.transport is not None:
+            else:
+                # Let the coordinator drain before joining TCP. The worker may
+                # still be aborting NCCL while the native pipeline unwinds.
+                self.loader_handle.request_close()
+                try:
                     self.transport.close()
+                finally:
+                    self.loader_handle.close(self.transport.aborted)
 
         closed_at = time.perf_counter()
         if self.trace is not None:

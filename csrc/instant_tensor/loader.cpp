@@ -290,10 +290,13 @@ unique_ptr<tracing::Recorder> Loader::take_trace() {
     return std::move(this->recorder);
 }
 
-void Loader::close() {
-    this->user_close_requested = true;
+void Loader::close(bool communicator_aborted) {
+    this->request_close();
     if (!this->cleaned) {
         this->destroy_threads();
+        // The TCP worker has joined and no transfer thread can still read
+        // this handle. A completed abort has torn down the registration.
+        if (communicator_aborted) this->transfer_window = nullptr;
         this->destroy_buffer();
         this->close_files();
         this->cleaned = true;
@@ -326,11 +329,13 @@ void Loader::destroy_buffer() {
     }
     if (this->device_allocation) {
         if (this->one_sided()) {
-            // Runtime failure aborts the borrowed communicator. NCCL owns
-            // window teardown on abort and its handle must not be used again.
-            if (this->transfer_window && !this->pipeline_failed)
+            if (this->transfer_window) {
+                // If abort failed, the window may still be targeted by a peer.
+                // Retain the allocation rather than freeing live RMA memory.
+                if (this->pipeline_failed) return;
                 NCCL_CHECK(ncclCommWindowDeregister(this->communicator, this->transfer_window));
-            this->transfer_window = nullptr;
+                this->transfer_window = nullptr;
+            }
             NCCL_CHECK(ncclMemFree(this->device_allocation));
         } else CUDA_CHECK(cudaFree(this->device_allocation));
         this->device_allocation = nullptr;
@@ -631,8 +636,8 @@ void Loader::run_device_manager() {
         auto &tensor_state = device_tensors.at(tensor_id);
         if (this->recorder) this->recorder->device.mark("ready", tensor_id);
         ++delivered_tensor_count;
-        if (this->user_close_requested) tensor_state.user_reference_released = true;
-        else this->user_ready_tensors.push({tensor_id, (char*)this->final_device_buffer + tensor_state.device_offset, this->tensors[tensor_id].size});
+        if (!this->user_close_requested)
+            this->user_ready_tensors.push({tensor_id, (char*)this->final_device_buffer + tensor_state.device_offset, this->tensors[tensor_id].size});
         const auto &target_ranks = this->tensors[tensor_id].target_ranks;
         auto current_rank_position = std::find(target_ranks.begin(), target_ranks.end(), this->rank);
         if (current_rank_position == target_ranks.end()) throw std::logic_error("unsolicited tensor");
@@ -647,10 +652,17 @@ void Loader::run_device_manager() {
     };
     auto release_unused_tensors = [&]() {
         bool made_progress = false;
+        // Close supersedes all user releases. Use one snapshot for both the
+        // queue and reclamation so an erased ID cannot be looked up next pass.
+        const bool closing = this->user_close_requested.load();
+        size_t tensor_id;
+        while (this->user_released_tensors.pop(tensor_id)) {
+            if (!closing) device_tensors.at(tensor_id).user_reference_released = true;
+            made_progress = true;
+        }
         for (auto it = device_tensors.begin(); it != device_tensors.end();) {
             auto &tensor_state = it->second;
-            if (this->user_close_requested) tensor_state.user_reference_released = true;
-            if (tensor_state.user_reference_released && tensor_state.forwarding_reference_released) {
+            if ((closing || tensor_state.user_reference_released) && tensor_state.forwarding_reference_released) {
                 device_pool_allocators[tensor_state.pool_index].release(
                     tensor_state.device_offset - device_pool_offsets[tensor_state.pool_index]);
                 if (this->recorder) this->recorder->device.mark("free", it->first);
@@ -786,12 +798,6 @@ void Loader::run_device_manager() {
 
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
-        size_t tensor_id;
-        // user -> scheduler
-        while (this->user_released_tensors.pop(tensor_id)) {
-            device_tensors.at(tensor_id).user_reference_released = true;
-            made_progress = true;
-        }
         // H2D/D2D thread -> scheduler
         StagingCopyTask copy_task;
         while (this->S2D_completion_queue.pop(copy_task)) {

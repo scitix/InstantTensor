@@ -295,7 +295,10 @@ after both local use and downstream forwarding complete.
 and includes unselected tensors.
 
 Closing early stops user delivery, releases local references to discarded ready
-results, and continues all loading and forwarding. Each rank reports completion
+results, and continues all loading and forwarding. The device manager samples
+the close flag once per reclamation pass. Once closing, it discards queued user
+releases without looking up tensor IDs that may have already been reclaimed.
+Forwarding references still protect the allocation. Each rank reports completion
 only after its staging allocations and final-device allocations are empty.
 After rank zero announces global completion, each sender queues a `SHUTDOWN`
 behind the final record on each of its outgoing streams. It opens no additional
@@ -303,9 +306,12 @@ connections. The worker drains outgoing writes and waits for a terminal record
 on each accepted stream before exiting. Normal close preserves the borrowed
 NCCL backend. Empty-selection ranks still participate in claims and completion.
 
-Construction separates `open_files`, `init_buffer` and `init_threads`. Close
-calls `destroy_threads`, `destroy_buffer` and `close_files`: it drains distributed
-work before stopping workers and releases registrations before their allocations.
+Distributed close first calls `request_close` so the coordinator can drain.
+Python joins the TCP thread before native close joins the pipeline workers,
+releases the buffers and closes the files. This also waits for an in-progress
+communicator abort. A successful abort invalidates the RMA window handle.
+If abort fails, close reports the error and retains the registered allocation
+because the window may still be in use.
 
 Detected runtime failures propagate over existing connections and abort the borrowed NCCL
 backend to stop outstanding transfers. The caller's group is then unusable.

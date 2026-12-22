@@ -35,7 +35,8 @@ public:
     void cancel_open();
     UserReadyTensor next();
     void release(size_t tensor_id);
-    void close();
+    void request_close() { this->user_close_requested = true; }
+    void close(bool communicator_aborted = false);
     vector<int> run_tcp(int listener, int64_t magic, const vector<TCPEndpoint> &endpoints,
                         const std::function<void()> &abort);
     void fail(const string& message);

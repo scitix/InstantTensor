@@ -157,6 +157,7 @@ class Transport:
         self.session_id = struct.pack('!q', self.magic).hex()
         self.connected_peers = []
         self.thread = None
+        self.abort_error = None
         self.aborted = False
         self.error = None
         try:
@@ -170,9 +171,14 @@ class Transport:
 
     def abort(self):
         # Only the TCP thread aborts the borrowed group, on runtime failure.
-        if not self.aborted:
-            self.aborted = True
+        if self.aborted or self.abort_error is not None:
+            return
+        try:
             self.backend.abort()
+        except BaseException as error:
+            self.abort_error = f"NCCL communicator abort failed: {error}"
+        else:
+            self.aborted = True
 
     def start(self, native):
         def run():
@@ -184,6 +190,8 @@ class Transport:
                 native.fail(self.error)
                 self.abort()
             finally:
+                if self.abort_error is not None:
+                    native.fail(self.abort_error)
                 self.listener.close()
 
         self.thread = threading.Thread(target=run, daemon=True)
@@ -193,5 +201,7 @@ class Transport:
         if self.thread:
             self.thread.join()
         self.listener.close()
+        if self.abort_error is not None:
+            raise RuntimeError(self.abort_error)
         if self.error:
             raise RuntimeError(self.error)

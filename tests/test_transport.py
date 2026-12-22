@@ -1,7 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from ipaddress import ip_address, ip_interface, ip_network
 from pathlib import Path
 import socket
 import subprocess
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -127,7 +130,8 @@ def test_port_exchange_after_subnet_selection(monkeypatch, failed_rank):
     listener.bind.assert_called_once_with(('10.0.0.1', 0))
 
 
-def test_borrowed_communicator(monkeypatch):
+@pytest.fixture
+def borrowed_transport(monkeypatch):
     parent = Mock()
     backend = parent._get_backend.return_value
     backend._comm_ptr.return_value = 123
@@ -141,13 +145,64 @@ def test_borrowed_communicator(monkeypatch):
     bootstrap.assert_called_once_with(parent, torch.device('cpu'), 0, 2)
     assert instance.session_id == 'ffffffffffffffff' and instance.listener is listener
     assert instance.communicator == 123
+    return instance
+
+
+def test_borrowed_communicator(borrowed_transport):
+    instance = borrowed_transport
+    backend = instance.backend
     instance.close()
-    listener.close.assert_called_once()
+    instance.listener.close.assert_called_once()
     backend.shutdown.assert_not_called()
     backend.abort.assert_not_called()
     instance.abort()
     instance.abort()
     backend.abort.assert_called_once()
+
+
+@pytest.mark.parametrize('abort_fails', [False, True])
+def test_close_waits_for_communicator_abort(borrowed_transport, monkeypatch, abort_fails):
+    from instanttensor._internal.loader import safe_open
+
+    instance = borrowed_transport
+    native = Mock()
+    loader = Mock(_invalidated=False, loader_handle=native, transport=instance,
+                  borrowed_stream=None, trace=None)
+    monkeypatch.setattr(torch.cuda, 'device', nullcontext)
+    monkeypatch.delenv('INSTANTTENSOR_DEBUG', raising=False)
+    close_requested, abort_started, allow_abort = Event(), Event(), Event()
+    native.request_close.side_effect = close_requested.set
+
+    def run_tcp(listener, magic, endpoints, abort):
+        # Delay processing FAILED until the foreground has entered close.
+        assert close_requested.wait(5)
+        abort()
+
+    def abort_backend():
+        abort_started.set()
+        assert allow_abort.wait(5)
+        if abort_fails:
+            raise RuntimeError('injected abort failure')
+
+    instance.backend.abort.side_effect = abort_backend
+    native.run_tcp.side_effect = run_tcp
+    instance.start(native)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        closing = pool.submit(safe_open._close, loader)
+        try:
+            assert abort_started.wait(5)
+            assert not instance.aborted
+            native.close.assert_not_called()
+        finally:
+            allow_abort.set()
+        if abort_fails:
+            with pytest.raises(RuntimeError, match='injected abort failure'):
+                closing.result(timeout=5)
+            native.fail.assert_called_once()
+        else:
+            closing.result(timeout=5)
+    native.close.assert_called_once_with(not abort_fails)
+    instance.backend.abort.assert_called_once()
 
 
 def test_native_tcp_transport(tmp_path):

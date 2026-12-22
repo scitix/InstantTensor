@@ -131,6 +131,35 @@ static void test_pipelined_receives() {
     receiver.close();
 }
 
+// Reserve both phase-0 slots. The third request can advance only after close
+// has reclaimed tensor 0, making its delayed release deterministically stale.
+static void test_release_after_close_reclaims_slot() {
+    cudaEventRecord_fn = [](cudaEvent_t, cudaStream_t) { return cudaSuccess; };
+    cudaEventQuery_fn = [](cudaEvent_t) { return cudaSuccess; };
+    Loader receiver({"unused"}, 0, 1, 3, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                    std::vector<TensorInfo>(3, {0, 0, 16, {0, 1}}));
+    MockControlTransport transport(receiver);
+    assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
+    transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+    for (int id = 0; id < 3; ++id) transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
+    for (int id = 0; id < 2; ++id) {
+        auto request = transport.pop_outgoing().message;
+        assert(request.kind == TRANSFER_MSN_REQUEST && request.tensor_id == id);
+    }
+    transport.push_incoming({TRANSFER_MSN_GRANT, 0, 0, 1, 0, 0, 0, 0, 0});
+    auto first = receiver.next();
+    assert(first.tensor_id == 0);
+    receiver.request_close();
+    auto third = transport.pop_outgoing().message;
+    assert(third.kind == TRANSFER_MSN_REQUEST && third.tensor_id == 2);
+    receiver.release(first.tensor_id);
+    for (int id = 1; id < 3; ++id)
+        transport.push_incoming({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+    assert(transport.pop_outgoing().message.kind == RANK_DONE);
+    transport.push_incoming({FINISHED});
+    receiver.close();
+}
+
 // Rank 1 receives from rank 0 and forwards to rank 2. Reverse both control
 // streams and hold each pair of GPU events until both slots are in flight.
 static void test_one_sided_forwarding() {
@@ -252,6 +281,64 @@ static void test_one_sided_forwarding() {
     middle.close();
 }
 
+// Keep a real pipeline WaitSignal event pending across an injected failure.
+// A failed abort must leave the window allocation untouched, even on destruction.
+static void test_failed_rma_teardown(bool abort_succeeds) {
+    static std::atomic<bool> wait_pending;
+    static void *allocation;
+    static int frees;
+    wait_pending = false;
+    frees = 0;
+    ncclMemAlloc_fn = [](void **ptr, size_t bytes) {
+        *ptr = allocation = malloc(bytes);
+        return ncclSuccess;
+    };
+    ncclMemFree_fn = [](void *ptr) {
+        assert(!wait_pending && ptr == allocation);
+        ++frees;
+        free(ptr);
+        return ncclSuccess;
+    };
+    ncclCommWindowRegister_fn = [](ncclComm_t, void *ptr, size_t, ncclWindow_t *window, int) {
+        *window = ptr;
+        return ncclSuccess;
+    };
+    ncclCommWindowDeregister_fn = [](ncclComm_t, ncclWindow_t) {
+        assert(false && "cannot deregister a window after abort");
+        return ncclSuccess;
+    };
+    ncclSignal_fn = [](int, int, int, unsigned, ncclComm_t, cudaStream_t) { return ncclSuccess; };
+    ncclWaitSignal_fn = [](int, ncclWaitSignalDesc_t *desc, ncclComm_t, cudaStream_t) {
+        if (desc->peer == 0) wait_pending = true;
+        return ncclSuccess;
+    };
+    cudaEventRecord_fn = [](cudaEvent_t, cudaStream_t) { return cudaSuccess; };
+    cudaEventQuery_fn = [](cudaEvent_t) { return cudaErrorNotReady; };
+    {
+        Loader receiver({"unused"}, 0, 1, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                        {{0, 0, 16, {0, 1}}}, false, TransferBackend::NCCL_ONE_SIDED);
+        MockControlTransport transport(receiver);
+        receiver.register_transfer_window();
+        assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
+        transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+        transport.push_incoming({TRANSFER_REQUEST, 0, 0, 1});
+        assert(transport.pop_outgoing().message.kind == TRANSFER_READY);
+        transport.push_incoming({TRANSFER_WRITTEN, 0, 0, 1});
+        while (!wait_pending) std::this_thread::yield();
+        receiver.fail("injected RMA failure");
+        receiver.request_close();
+        if (abort_succeeds) wait_pending = false;
+        try {
+            receiver.close(abort_succeeds);
+            assert(false);
+        } catch (const std::runtime_error &error) {
+            assert(std::string(error.what()) == "injected RMA failure");
+        }
+    }
+    assert(frees == int(abort_succeeds));
+    if (!abort_succeeds) free(allocation);  // Release the mock's backing store.
+}
+
 int main() {
     cuda_binding::lib_handle = reinterpret_cast<void*>(2);
     cudaSetDevice_fn = [](int) { return cudaSuccess; };
@@ -300,5 +387,8 @@ int main() {
     try { loader.close(); } catch (const std::runtime_error&) {}
     assert(aborts > 0 && active == 0);
     test_pipelined_receives();
+    test_release_after_close_reclaims_slot();
     test_one_sided_forwarding();
+    test_failed_rma_teardown(true);
+    test_failed_rma_teardown(false);
 }
