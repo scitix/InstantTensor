@@ -12,13 +12,13 @@ using namespace instanttensor;
 
 namespace {
 struct Read {
-    chunk_id_t id;
+    int slot_id;
     size_t offset;
     size_t size;
     void* buffer;
     unsigned flags;
 };
-std::deque<std::pair<chunk_id_t, int>> events;
+std::deque<std::pair<int, int>> events;
 std::deque<int> read_results;
 std::deque<int> submit_results;
 std::vector<Read> reads;
@@ -47,7 +47,7 @@ int submit(Read read) {
         }
         if (result == 1) {
             assert(!read_results.empty());
-            events.emplace_back(read.id, read_results.front());
+            events.emplace_back(read.slot_id, read_results.front());
             read_results.pop_front();
         }
     }
@@ -59,7 +59,7 @@ int submit(Read read) {
 int mock_io_submit(io_context_t, long count, iocb** blocks) {
     assert(count == 1);
     auto& cb = *blocks[0];
-    return submit({static_cast<chunk_id_t>(reinterpret_cast<uintptr_t>(cb.data)),
+    return submit({static_cast<int>(reinterpret_cast<uintptr_t>(cb.data)),
                    static_cast<size_t>(cb.u.c.offset), static_cast<size_t>(cb.u.c.nbytes),
                    cb.u.c.buf, 0});
 }
@@ -82,7 +82,7 @@ int mock_io_setup(unsigned, io_context_t*) { return 0; }
 int mock_io_destroy(io_context_t) { ++destroys; events.clear(); return 0; }
 io_uring_sqe* mock_get_sqe(io_uring*) { ++sqes; sqe = {}; return &sqe; }
 int mock_uring_submit(io_uring*) {
-    return submit({static_cast<chunk_id_t>(sqe.user_data), sqe.off, sqe.len,
+    return submit({static_cast<int>(sqe.user_data), sqe.off, sqe.len,
                    reinterpret_cast<void*>(sqe.addr), sqe.flags});
 }
 int mock_peek(io_uring*, io_uring_cqe** output) {
@@ -159,16 +159,16 @@ void check_read(bool aio, std::deque<int> results, size_t logical,
     reset(); read_results = std::move(results); submit_results = std::move(submissions);
     IOContext context;
     context.backend = aio ? Backend::AIO : Backend::URING;
-    context.io_depth = 4; context.chunk_size = 16384; context.io_alignment = 4096;
-    std::vector<char> memory(65536);
-    context.host_staging_buffer = memory.data();
-    context.file_info.push_back({"unused", -1, 65536});
+    context.io_depth = 4; context.chunk_size = 4 * PAGE_SIZE;
+    std::vector<char> memory(16 * PAGE_SIZE);
+    context.host_staging_buffer_entry = {memory.data(), memory.size()};
+    context.file_info.push_back({"unused", -1, static_cast<off_t>(memory.size())});
     context.chunks.resize(4);
     auto &chunk = context.chunks[2];
-    chunk.file_offset = chunk.io_state.rank_file_offset = 16384;
-    chunk.io_state.rank_size = logical;
-    chunk.io_state.window_offset = 32768;
-    chunk.io_state.io_request_id = 2;
+    chunk.file_offset = 4 * PAGE_SIZE;
+    chunk.aligned_size = ROUND_UP(logical, PAGE_SIZE);
+    chunk.logical_size = logical;
+    chunk.staging_buffer_offset = 8 * PAGE_SIZE;
     if (aio) {
         auto backend = std::make_unique<AIOBackend>(context);
         backend->aio_context_initialized = true;
@@ -184,9 +184,11 @@ void check_read(bool aio, std::deque<int> results, size_t logical,
         context.io_backend = std::move(backend);
     }
     check_submission = [&](const Read &read) {
-        assert(read.id == 2 && read.offset % 4096 == 0 && read.size % 4096 == 0);
-        size_t tail = ROUND_DOWN(chunk.io_state.bytes_completed, size_t(4096));
-        assert(read.offset == 16384 + tail && read.buffer == memory.data() + 32768 + tail);
+        assert(read.slot_id == 2 && read.offset % PAGE_SIZE == 0 && read.size % PAGE_SIZE == 0);
+        size_t tail = ROUND_DOWN(chunk.bytes_completed, PAGE_SIZE);
+        assert(read.size == chunk.aligned_size - tail);
+        if (!aio) assert(bool(read.flags & IOSQE_ASYNC) == (logical % PAGE_SIZE != 0));
+        assert(read.offset == 4 * PAGE_SIZE + tail && read.buffer == memory.data() + 8 * PAGE_SIZE + tail);
     };
     bool retry = true, done = false, failed = false;
     while (!done) {
@@ -198,7 +200,7 @@ void check_read(bool aio, std::deque<int> results, size_t logical,
         std::vector<IOCompletion> completed;
         context.io_backend->poll(completed);
         for (const auto &completion : completed) {
-            assert(completion.request_id == 2);
+            assert(completion.slot_id == 2);
             retry = completion.retry;
             failed = bool(completion.error);
             done = !retry;
@@ -210,7 +212,7 @@ void check_read(bool aio, std::deque<int> results, size_t logical,
     assert(failed == expect_error);
     assert(read_results.empty() && submit_results.empty());
     assert(events.empty());
-    if (!failed) assert(chunk.io_state.bytes_completed >= logical);
+    if (!failed) assert(chunk.bytes_completed == logical);
 }
 
 void check_worker_poll_and_drain() {
@@ -228,13 +230,13 @@ void check_worker_poll_and_drain() {
     backend.worker_threads->submit(1, [] { throw std::runtime_error("injected"); });
     std::vector<IOCompletion> completed;
     while (completed.empty()) backend.poll(completed);
-    assert(completed.size() == 1 && completed[0].request_id == 1 && completed[0].error);
+    assert(completed.size() == 1 && completed[0].slot_id == 1 && completed[0].error);
     std::thread drain([&] { backend.abort(); assert(finished); });
     assert(!finished);
     release = true;
     drain.join();
     completed.clear(); backend.poll(completed);
-    assert(completed.size() == 1 && completed[0].request_id == 0);
+    assert(completed.size() == 1 && completed[0].slot_id == 0);
 }
 }
 
@@ -245,17 +247,20 @@ int main() {
     check_backend_factory();
     check_worker_poll_and_drain();
     check_fgds_backend();
+    const int page = static_cast<int>(PAGE_SIZE);
     for (bool aio : {true, false}) {
-        check_read(aio, {8192}, 8192);
-        check_read(aio, {4096,4096}, 8192);
-        check_read(aio, {5000,4096}, 8192);
-        check_read(aio, {-EAGAIN,-EINTR,8192}, 8192);
-        check_read(aio, {8192}, 8192, false, {0,-EAGAIN,-EINTR,1});
-        check_read(aio, {17}, 17, false, {0,-EAGAIN,-EINTR,1});
-        check_read(aio, {4096,17}, 4113);
-        check_read(aio, {5000,100,4096}, 8192);
-        check_read(aio, {5000,0}, 8192, true);
-        check_read(aio, {0}, 8192, true);
+        check_read(aio, {2 * page}, 2 * page);
+        check_read(aio, {page, page}, 2 * page);
+        check_read(aio, {page + 904, page}, 2 * page);
+        check_read(aio, {-EAGAIN, -EINTR, 2 * page}, 2 * page);
+        check_read(aio, {2 * page}, 2 * page, false, {0, -EAGAIN, -EINTR, 1});
+        check_read(aio, {17}, 17, false, {0, -EAGAIN, -EINTR, 1});
+        check_read(aio, {page, 17}, page + 17);
+        check_read(aio, {page + 3, 17}, page + 17);
+        check_read(aio, {page}, 17); // The aligned final page can exceed the logical range.
+        check_read(aio, {page + 904, 100, page}, 2 * page);
+        check_read(aio, {page + 904, 0}, 2 * page, true);
+        check_read(aio, {0}, 2 * page, true);
         check_read(aio, {-EIO}, 17, true);
         check_read(aio, {}, 0);
     }

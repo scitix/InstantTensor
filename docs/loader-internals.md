@@ -129,7 +129,7 @@ inside the runtime even though their APIs submit asynchronous work.
 | `run_p2p_transfer` | NCCL send/receive or put/wait between ranks |
 
 Channels name their producer, consumer and payload, such as
-`staging_copy_to_io_buffer_releases` and
+`staging_released_io_buffers` and
 `transfer_completion_queue`. `user_ready_tensors` delivers
 completed tensors to Python.
 
@@ -216,16 +216,25 @@ Empty tensors keep zero read and transfer sizes.
 
 Each tensor receives the full interval from `align_down(file_offset, page_size)`
 to `align_up(file_offset + tensor_bytes, page_size)` in staging. Adjacent tensors
-are not merged. IO slices are at most `chunk_size`, and all starts and requested
-lengths are page aligned. The final physical page may extend beyond EOF; only
-the existing logical bytes must be returned.
+are not merged. Each `Chunk` stores two lengths. `aligned_size` is the
+page-aligned staging extent, at most `chunk_size`. `logical_size` is that
+extent clipped at EOF. Both start at the same page-aligned file offset.
+AIO, io_uring and FGDS request the aligned extent. MMAP and cuFile use
+the logical length. All backends require only `logical_size` bytes to
+complete the read.
 
 `io_depth` bounds occupied native read slots, independent of device pool size.
-Slots return only after complete logical reads. Submission is followed immediately
-by wildcard completion polling, preventing a series of slow submissions from
-starving completions. AIO retains the last-page helper. io_uring owns SQ and CQ
-on the same thread and uses batch CQ polling. Worker backends report completion
-through their executor result queue.
+Each slot holds one `Chunk` with both lengths, file index, file offset,
+staging offset and read progress. Submissions and completions use
+the same `slot_id` through retries. Reusing a slot after a complete logical
+read resets its progress to zero.
+
+The IO thread polls for any completion immediately after each submission
+so a series of slow submissions cannot starve completions. AIO tracks its
+last-page helper tasks separately because a kernel read can complete before
+the helper returns. The io_uring worker owns both queues and polls completions
+in batches. Worker backends report completion through their executor result
+queue.
 
 For MMAP/CUFILE/FGDS, the worker pool also has exactly `io_depth` threads.
 There is no independent concurrency parameter or end-to-end task-depth limit;

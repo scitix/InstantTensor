@@ -53,22 +53,21 @@ void check(vector<ssize_t> results, const string &expected_error = "", bool empt
     backend.worker_threads = std::make_unique<ThreadPoolTaskExecutor>(1);
     char buffer[64] = {};
     loader.aligned_device_staging_buffer = buffer;
-    loader.chunks.resize(1);
+    loader.chunks.resize(2);
     Chunk chunk{};
     chunk.file_offset = 4096;
     chunk.staging_buffer_offset = 16;
-    chunk.io_state.rank_file_offset = 4096;
-    chunk.io_state.rank_size = empty ? 0 : 10;
-    FileInfo file{};
+    chunk.logical_size = empty ? 0 : 10;
+    chunk.aligned_size = empty ? 0 : PAGE_SIZE;
     chunk.file_index = 1;
     backend.file_handles = {nullptr, &test};
-    loader.chunks[0] = chunk;
-    loader.chunks[0].io_state.io_request_id = 0;
-    auto status = backend.start_read_chunk(0);
+    loader.chunks[1] = chunk;
+    auto status = backend.start_read_chunk(1);
     string error;
     if (status == IOSubmitStatus::Submitted) {
         std::vector<IOCompletion> completed;
         while (completed.empty()) backend.poll(completed);
+        assert(completed[0].slot_id == 1);
         if (completed[0].error) {
             try { std::rethrow_exception(completed[0].error); }
             catch (const std::runtime_error &e) { error = e.what(); }

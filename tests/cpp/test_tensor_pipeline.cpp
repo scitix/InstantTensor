@@ -15,12 +15,16 @@ public:
     bool needs_host_buffer() const override { return true; }
     void open_files() override { for (auto &f : this->context.file_info) f.size = 16384; }
     void close_files() override {}
-    IOSubmitStatus start_read_chunk(chunk_id_t id) override {
+    IOSubmitStatus start_read_chunk(int slot_id) override {
+        const auto &chunk = this->context.chunks[slot_id];
+        assert(chunk.bytes_completed == 0);
+        assert(chunk.aligned_size == ROUND_UP(chunk.logical_size, PAGE_SIZE));
+        assert(chunk.staging_buffer_offset + chunk.aligned_size <= this->context.staging_size);
         ++submissions;
         if (inject_error) throw std::runtime_error("injected read submission failure");
         assert(++active <= 2);
         maximum_active = std::max(maximum_active.load(), active.load());
-        this->pending.push_back(id);
+        this->pending.push_back(slot_id);
         return IOSubmitStatus::Submitted;
     }
     void poll(std::vector<IOCompletion> &completed) override {
@@ -30,9 +34,10 @@ public:
             if (chunk.file_offset == 0 && (submissions < 4 || !allow_first)) {
                 ++it; continue;
             }
-            memset((char*)this->context.host_staging_buffer + chunk.io_state.window_offset,
-                   chunk.file_offset >= 12288 ? 22 : 11, chunk.size);
-            completed.push_back({chunk.io_state.io_request_id, {}});
+            memset((char*)this->context.host_staging_buffer_entry.ptr + chunk.staging_buffer_offset,
+                   chunk.file_offset >= 12288 ? 22 : 11, chunk.logical_size);
+            chunk.bytes_completed = chunk.logical_size;
+            completed.push_back({*it, {}});
             --active;
             it = this->pending.erase(it);
         }

@@ -76,7 +76,6 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
     vector<TensorInfo> tensors, bool trace_enabled, TransferBackend transfer_backend)
     : tensors(std::move(tensors)), rank(rank), world_size(world_size),
       communicator(reinterpret_cast<ncclComm_t>(communicator)), transfer_backend(transfer_backend),
-      staging_size(staging_size),
       device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size),
       control_send_queue(world_size > 1) {
     if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
@@ -90,7 +89,7 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
         !this->aligned_maximum_tensor_size || this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT)
         throw std::invalid_argument("invalid tensor pipeline configuration");
-    if (!this->staging_size || this->staging_size % PAGE_SIZE)
+    if (!staging_size || staging_size % PAGE_SIZE)
         throw std::invalid_argument("staging_size must be positive and page aligned");
     if (this->device_buffer_size < TENSOR_ALIGNMENT || this->device_buffer_size % TENSOR_ALIGNMENT ||
         this->aligned_maximum_tensor_size > (this->device_buffer_size - TENSOR_ALIGNMENT) / 2)
@@ -105,16 +104,15 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         for (int peer_rank : target_ranks) if (peer_rank < 0 || peer_rank >= this->world_size)
             throw std::invalid_argument("invalid tensor target rank");
         if (!target_ranks.empty() && (tensor.size > this->aligned_maximum_tensor_size ||
-                                     tensor.staging_bytes() > this->staging_size))
+                                     tensor.staging_bytes() > staging_size))
             throw std::invalid_argument("buffer cannot hold largest tensor");
     }
     auto &context = this->io_context;
     context.device_idx = device;
     context.backend = static_cast<Backend>(backend);
-    context.io_alignment = PAGE_SIZE;
     context.chunk_size = chunk_size;
     context.io_depth = io_depth;
-    context.staging_size = this->staging_size;
+    context.staging_size = staging_size;
     context.chunks.resize(io_depth);
     if (trace_enabled) {
         this->recorder = std::make_unique<tracing::Recorder>(io_depth);
@@ -160,20 +158,19 @@ void Loader::init_buffer() {
     else CUDA_CHECK(cudaMalloc(&this->device_allocation, this->device_buffer_size));
     this->final_device_buffer = this->device_allocation;
     if (this->uses_host_staging) {
-        context.host_staging_buffer_entry = host_buffer_cache->get(this->staging_size);
+        context.host_staging_buffer_entry = host_buffer_cache->get(context.staging_size);
         if (!context.host_staging_buffer_entry.ptr) {
-            if (posix_memalign(&this->staging_allocation, PAGE_SIZE, this->staging_size)) throw std::bad_alloc();
-            CUDA_CHECK(cudaHostRegister(this->staging_allocation, this->staging_size, 0));
-            context.host_staging_buffer_entry = {this->staging_allocation, this->staging_size, [](void *pointer) {
+            if (posix_memalign(&this->staging_allocation, PAGE_SIZE, context.staging_size)) throw std::bad_alloc();
+            CUDA_CHECK(cudaHostRegister(this->staging_allocation, context.staging_size, 0));
+            context.host_staging_buffer_entry = {this->staging_allocation, context.staging_size, [](void *pointer) {
                 CUDA_CHECK(cudaHostUnregister(pointer));
                 free(pointer);
             }};
         }
         this->host_staging_registered = true;
         this->staging_allocation = context.host_staging_buffer_entry.ptr;
-        context.host_staging_buffer = this->staging_allocation;
     } else {
-        CUDA_CHECK(cudaMalloc(&this->staging_allocation, this->staging_size + PAGE_SIZE - 1));
+        CUDA_CHECK(cudaMalloc(&this->staging_allocation, context.staging_size + PAGE_SIZE - 1));
         context.aligned_device_staging_buffer = aligned_pointer(this->staging_allocation, PAGE_SIZE);
     }
     context.io_backend->init_buffer();
@@ -279,7 +276,7 @@ vector<int> Loader::run_tcp(int listener, int64_t magic, const vector<TCPEndpoin
                             const std::function<void()> &abort) {
     if (endpoints.size() != size_t(this->world_size)) throw std::invalid_argument("Invalid TCP peer count");
     // Every allocation, including an empty tensor, occupies at least one page.
-    size_t max_claim_count = std::min(this->tensors.size(), this->staging_size / PAGE_SIZE);
+    size_t max_claim_count = std::min(this->tensors.size(), this->io_context.staging_size / PAGE_SIZE);
     TCPTransport transport(this->rank, listener, magic, endpoints,
                            this->recorder ? &this->recorder->control : nullptr, max_claim_count);
     return transport.run(this->control_send_queue, this->control_recv_queue, abort, this->tensor_claim_rank());
@@ -345,8 +342,9 @@ void Loader::destroy_buffer() {
 
 void Loader::run_storage_io() {
     struct TensorReadState { size_t staging_offset, padded_read_size, submitted_read_bytes = 0, pending_chunk_count = 0; };
-    BufferAllocator staging_allocator(this->staging_size, PAGE_SIZE);
-    std::map<size_t, TensorReadState> tensor_reads;
+    auto &context = this->io_context;
+    BufferAllocator staging_allocator(context.staging_size, PAGE_SIZE);
+    std::map<size_t, TensorReadState> tensor_read_states;
     std::deque<size_t> tensors_awaiting_read_submission;
     vector<int64_t> claim_batch;
     size_t next_claim_index = 0;
@@ -354,26 +352,26 @@ void Loader::run_storage_io() {
     auto request_batch = [&]() {
         this->io_to_coordinator_claim_requests.push(staging_allocator.available_bytes());
     };
-    auto &context = this->io_context;
-    vector<size_t> free_read_slots;
-    vector<size_t> tensor_by_read_slot(context.io_depth);
-    std::deque<size_t> read_slots_to_retry;
-    for (size_t i = context.io_depth; i > 0; --i) free_read_slots.push_back(i - 1);
-    auto finish_read_slot = [&](size_t read_slot) {
-        size_t tensor_id = tensor_by_read_slot[read_slot];
-        auto &tensor_read = tensor_reads.at(tensor_id);
+    vector<int> free_slot_ids;
+    vector<size_t> tensor_id_by_slot_id(context.io_depth);
+    std::deque<int> slot_ids_to_retry;
+    for (int slot_id = static_cast<int>(context.io_depth) - 1; slot_id >= 0; --slot_id)
+        free_slot_ids.push_back(slot_id);
+    auto finish_slot = [&](int slot_id) {
+        size_t tensor_id = tensor_id_by_slot_id[slot_id];
+        auto &tensor_read_state = tensor_read_states.at(tensor_id);
         if (this->recorder) {
-            const auto &read_timing = this->recorder->read_timings[read_slot];
-            const auto &chunk = context.chunks[read_slot];
+            const auto &read_timing = this->recorder->read_timings[slot_id];
+            const auto &chunk = context.chunks[slot_id];
             this->recorder->io.span("read", tensor_id, read_timing.submitted, tracing::now(),
-                                  chunk.file_offset, chunk.size);
+                                  chunk.file_offset, chunk.logical_size);
             if (read_timing.finished)
                 this->recorder->io.span("worker", tensor_id, read_timing.started, read_timing.finished, chunk.file_offset);
         }
-        --tensor_read.pending_chunk_count;
-        free_read_slots.push_back(read_slot);
-        if (!tensor_read.pending_chunk_count && tensor_read.submitted_read_bytes == tensor_read.padded_read_size) {
-            this->io_completion_queue.push({tensor_id, tensor_read.staging_offset, 0});
+        --tensor_read_state.pending_chunk_count;
+        free_slot_ids.push_back(slot_id);
+        if (!tensor_read_state.pending_chunk_count && tensor_read_state.submitted_read_bytes == tensor_read_state.padded_read_size) {
+            this->io_completion_queue.push({tensor_id, tensor_read_state.staging_offset, 0});
         }
     };
     try {
@@ -381,11 +379,11 @@ void Loader::run_storage_io() {
         while (!this->worker_stop_requested && !this->pipeline_failed) {
             bool made_progress = false;
             size_t tensor_id;
-            while (this->staging_copy_to_io_buffer_releases.pop(tensor_id)) {
-                auto tensor_read = tensor_reads.at(tensor_id);
-                staging_allocator.release(tensor_read.staging_offset);
+            while (this->staging_released_io_buffers.pop(tensor_id)) {
+                auto tensor_read_state = tensor_read_states.at(tensor_id);
+                staging_allocator.release(tensor_read_state.staging_offset);
                 if (this->recorder) this->recorder->io.mark("stage_free", tensor_id);
-                tensor_reads.erase(tensor_id);
+                tensor_read_states.erase(tensor_id);
                 made_progress = true;
             }
             if (!claims_exhausted && claim_batch.empty() && this->coordinator_to_io_claim_batches.pop(claim_batch)) {
@@ -400,7 +398,7 @@ void Loader::run_storage_io() {
                 // head until a contiguous allocation succeeds.
                 if (auto staging_offset = staging_allocator.allocate(padded_read_size)) {
                     if (this->recorder) this->recorder->io.mark("stage", tensor_id, *staging_offset, padded_read_size);
-                    tensor_reads.emplace(tensor_id, TensorReadState{*staging_offset, padded_read_size});
+                    tensor_read_states.emplace(tensor_id, TensorReadState{*staging_offset, padded_read_size});
                     if (padded_read_size) tensors_awaiting_read_submission.push_back(tensor_id);
                     else this->io_completion_queue.push({tensor_id, *staging_offset, 0});
                     if (++next_claim_index == claim_batch.size()) {
@@ -410,41 +408,38 @@ void Loader::run_storage_io() {
                     made_progress = true;
                 }
             }
-            std::optional<size_t> read_slot;
-            if (!read_slots_to_retry.empty()) {
-                read_slot = read_slots_to_retry.front();
-                read_slots_to_retry.pop_front();
-            } else if (!free_read_slots.empty() && !tensors_awaiting_read_submission.empty()) {
+            std::optional<int> slot_id;
+            if (!slot_ids_to_retry.empty()) {
+                slot_id = slot_ids_to_retry.front();
+                slot_ids_to_retry.pop_front();
+            } else if (!free_slot_ids.empty() && !tensors_awaiting_read_submission.empty()) {
                 tensor_id = tensors_awaiting_read_submission.front();
-                auto &tensor_read = tensor_reads.at(tensor_id);
+                auto &tensor_read_state = tensor_read_states.at(tensor_id);
                 const auto &tensor = this->tensors[tensor_id];
-                read_slot = free_read_slots.back();
-                free_read_slots.pop_back();
-                size_t aligned_file_offset = ROUND_DOWN(tensor.file_offset, PAGE_SIZE) + tensor_read.submitted_read_bytes;
-                size_t physical_read_size = std::min(context.chunk_size, tensor_read.padded_read_size - tensor_read.submitted_read_bytes);
-                // The final physical page can extend past EOF, but its logical
-                // bytes must exist. Native read retries stop at that logical end.
-                size_t logical_read_size = std::min(physical_read_size, static_cast<size_t>(context.file_info[tensor.file_index].size) - aligned_file_offset);
-                Chunk chunk{};
-                chunk.file_index = tensor.file_index;
-                chunk.file_offset = aligned_file_offset;
-                chunk.size = logical_read_size;
-                chunk.staging_buffer_offset = tensor_read.staging_offset + tensor_read.submitted_read_bytes;
-                chunk.io_state.rank_size = logical_read_size;
-                chunk.io_state.rank_file_offset = aligned_file_offset;
-                chunk.io_state.window_offset = tensor_read.staging_offset + tensor_read.submitted_read_bytes;
-                chunk.io_state.io_request_id = static_cast<int>(*read_slot);
-                context.chunks[*read_slot] = chunk;
-                if (this->recorder) this->recorder->read_timings[*read_slot] = {tracing::now()};
-                tensor_by_read_slot[*read_slot] = tensor_id;
-                tensor_read.submitted_read_bytes += physical_read_size;
-                ++tensor_read.pending_chunk_count;
-                if (tensor_read.submitted_read_bytes == tensor_read.padded_read_size) tensors_awaiting_read_submission.pop_front();
+                slot_id = free_slot_ids.back();
+                free_slot_ids.pop_back();
+                size_t aligned_file_offset = ROUND_DOWN(tensor.file_offset, PAGE_SIZE) + tensor_read_state.submitted_read_bytes;
+                size_t aligned_chunk_size = std::min(context.chunk_size,
+                    tensor_read_state.padded_read_size - tensor_read_state.submitted_read_bytes);
+                size_t file_size = static_cast<size_t>(context.file_info[tensor.file_index].size);
+                size_t logical_chunk_size = std::min(aligned_chunk_size, file_size - aligned_file_offset);
+                context.chunks[*slot_id] = Chunk{
+                    .aligned_size = aligned_chunk_size,
+                    .logical_size = logical_chunk_size,
+                    .file_index = tensor.file_index,
+                    .file_offset = aligned_file_offset,
+                    .staging_buffer_offset = tensor_read_state.staging_offset + tensor_read_state.submitted_read_bytes,
+                };
+                if (this->recorder) this->recorder->read_timings[*slot_id] = {tracing::now()};
+                tensor_id_by_slot_id[*slot_id] = tensor_id;
+                tensor_read_state.submitted_read_bytes += aligned_chunk_size;
+                ++tensor_read_state.pending_chunk_count;
+                if (tensor_read_state.submitted_read_bytes == tensor_read_state.padded_read_size) tensors_awaiting_read_submission.pop_front();
             }
-            if (read_slot) {
-                auto result = context.io_backend->start_read_chunk(*read_slot);
-                if (result == IOSubmitStatus::Retry) read_slots_to_retry.push_front(*read_slot);
-                else if (result == IOSubmitStatus::Completed) finish_read_slot(*read_slot);
+            if (slot_id) {
+                auto result = context.io_backend->start_read_chunk(*slot_id);
+                if (result == IOSubmitStatus::Retry) slot_ids_to_retry.push_front(*slot_id);
+                else if (result == IOSubmitStatus::Completed) finish_slot(*slot_id);
                 made_progress = true;
             }
             // Poll after every submission: io_submit/io_uring_submit can block.
@@ -452,12 +447,12 @@ void Loader::run_storage_io() {
             context.io_backend->poll(completions);
             for (auto &completion : completions) {
                 if (completion.error) std::rethrow_exception(completion.error);
-                if (completion.retry) read_slots_to_retry.push_back(completion.request_id);
-                else finish_read_slot(completion.request_id);
+                if (completion.retry) slot_ids_to_retry.push_back(completion.slot_id);
+                else finish_slot(completion.slot_id);
                 made_progress = true;
             }
-            if (_env_debug()) this->io_statistics.observe({context.io_depth - free_read_slots.size()});
-            if (claims_exhausted && tensor_reads.empty()) {
+            if (_env_debug()) this->io_statistics.observe({context.io_depth - free_slot_ids.size()});
+            if (claims_exhausted && tensor_read_states.empty()) {
                 this->storage_io_drained = true;
                 return;
             }
@@ -488,7 +483,7 @@ void Loader::run_staging_to_device_copy() {
             in_flight_copy_slices.pop_front();
             if (gpu_recorder) gpu_recorder->complete(copy_slice.event_slot);
             if (copy_slice.is_final_slice) {
-                this->staging_copy_to_io_buffer_releases.push(copy_slice.copy_task.tensor_id);
+                this->staging_released_io_buffers.push(copy_slice.copy_task.tensor_id);
                 this->S2D_completion_queue.push(copy_slice.copy_task);
             }
             made_progress = true;
@@ -501,7 +496,7 @@ void Loader::run_staging_to_device_copy() {
         if (active_copy && in_flight_copy_slices.size() < this->copy_depth) {
             const auto &tensor = this->tensors[active_copy->tensor_id];
             size_t copy_size = std::min(this->copy_slice_size, tensor.size - submitted_copy_bytes);
-            void *staging_base = this->uses_host_staging ? this->io_context.host_staging_buffer : this->io_context.aligned_device_staging_buffer;
+            void *staging_base = this->uses_host_staging ? this->io_context.host_staging_buffer_entry.ptr : this->io_context.aligned_device_staging_buffer;
             size_t event_slot = next_event_index++ % this->copy_depth;
             if (gpu_recorder)
                 gpu_recorder->begin(event_slot, active_copy->tensor_id, submitted_copy_bytes, copy_size);
@@ -888,7 +883,7 @@ void Loader::run_coordinator() {
                 case TENSOR_CLAIM_REQUEST: {
                     if (this->rank != claim_rank) throw std::logic_error("tensor claim sent to the wrong rank");
                     int requester = control_message.source_rank;
-                    if (size_t(control_message.claim_bytes) > this->staging_size)
+                    if (size_t(control_message.claim_bytes) > this->io_context.staging_size)
                         throw std::logic_error("invalid claim staging budget");
                     auto ids = global_tensor_tasks->claim_batch(requester, control_message.claim_bytes);
                     route_control_message(requester, ControlMessage::claim_response(claim_rank, requester, std::move(ids)));

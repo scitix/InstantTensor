@@ -18,9 +18,9 @@ public:
     void init_buffer() override;
     void destroy_buffer() override;
     void abort() override;
-    IOSubmitStatus start_read_chunk(chunk_id_t id) override { return this->submit_read(id); }
+    IOSubmitStatus start_read_chunk(int slot_id) override { return this->submit_read(slot_id); }
     void poll(std::vector<IOCompletion> &completed) override;
-    IOSubmitStatus submit_read(chunk_id_t id);
+    IOSubmitStatus submit_read(int slot_id);
 
     bool uring_context_initialized = false;
     bool uring_register_file = true;
@@ -287,17 +287,16 @@ void UringBackend::destroy_buffer() {
 
 // ─── chunk read ──────────────────────────────────────────────────────────────
 
-IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
-    Chunk &chunk = this->context.chunks[id];
-    const ChunkIOState &state = chunk.io_state;
-    if (state.bytes_completed >= state.rank_size) {
+IOSubmitStatus UringBackend::submit_read(int slot_id) {
+    const auto &chunk = this->context.chunks[slot_id];
+    if (chunk.bytes_completed >= chunk.logical_size) {
         return IOSubmitStatus::Completed;
     }
-    size_t aligned_retry_offset = ROUND_DOWN(state.bytes_completed, this->context.io_alignment);
-    size_t remaining_size = state.rank_size - aligned_retry_offset;
-    size_t aligned_read_size = ROUND_UP(remaining_size, this->context.io_alignment);
-    bool unaligned_last_page = remaining_size != aligned_read_size;
-    void *buf = (char*)this->context.host_staging_buffer + state.window_offset + aligned_retry_offset;
+    size_t aligned_retry_offset = ROUND_DOWN(chunk.bytes_completed, PAGE_SIZE);
+    size_t remaining_aligned_size = chunk.aligned_size - aligned_retry_offset;
+    bool unaligned_last_page = chunk.logical_size != chunk.aligned_size;
+    size_t buffer_offset = chunk.staging_buffer_offset + aligned_retry_offset;
+    void *buf = (char*)this->context.host_staging_buffer_entry.ptr + buffer_offset;
     struct io_uring_sqe *sqe = io_uring_get_sqe(&this->uring_ring);
     if (!sqe) {
         throw std::runtime_error("io_uring SQ full");
@@ -307,22 +306,20 @@ IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
         : this->context.file_info[chunk.file_index].fd;
     int buffer_index = -1;
     if (this->uring_register_buffer) {
-        size_t left = ((char*)buf - (char*)this->context.host_staging_buffer_entry.ptr) /
-            IO_URING_REGISTER_BUFFER_SIZE;
-        size_t right = ((char*)buf + aligned_read_size - 1 -
-            (char*)this->context.host_staging_buffer_entry.ptr) / IO_URING_REGISTER_BUFFER_SIZE;
+        size_t left = buffer_offset / IO_URING_REGISTER_BUFFER_SIZE;
+        size_t right = (buffer_offset + remaining_aligned_size - 1) / IO_URING_REGISTER_BUFFER_SIZE;
         if (left == right) {
             buffer_index = static_cast<int>(left);
         }
     }
     if (buffer_index != -1) {
         io_uring_prep_read_fixed(sqe, file_handle, buf,
-            static_cast<unsigned>(aligned_read_size),
-            state.rank_file_offset + aligned_retry_offset, buffer_index);
+            static_cast<unsigned>(remaining_aligned_size),
+            chunk.file_offset + aligned_retry_offset, buffer_index);
     } else {
         io_uring_prep_read(sqe, file_handle, buf,
-            static_cast<unsigned>(aligned_read_size),
-            state.rank_file_offset + aligned_retry_offset);
+            static_cast<unsigned>(remaining_aligned_size),
+            chunk.file_offset + aligned_retry_offset);
     }
     if (this->uring_register_file) {
         sqe->flags |= IOSQE_FIXED_FILE;
@@ -330,7 +327,7 @@ IOSubmitStatus UringBackend::submit_read(chunk_id_t id) {
     if (this->context.backend == Backend::URING_BUFFERED || unaligned_last_page) {
         sqe->flags |= IOSQE_ASYNC;
     }
-    io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(id));
+    io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(slot_id));
     // submit() may already have flushed the SQE; retry without preparing another.
     while (true) {
         int ret = io_uring_submit(&this->uring_ring);
@@ -362,8 +359,8 @@ void UringBackend::poll(std::vector<IOCompletion> &completed) {
     }
     completed.reserve(completed.size() + count);
     for (unsigned i = 0; i < count; ++i) {
-        chunk_id_t id = static_cast<chunk_id_t>(io_uring_cqe_get_data64(cqes[i]));
-        completed.push_back(this->process_read_result(id, cqes[i]->res));
+        int slot_id = static_cast<int>(io_uring_cqe_get_data64(cqes[i]));
+        completed.push_back(this->process_read_result(slot_id, cqes[i]->res));
     }
     io_uring_cq_advance(&this->uring_ring, count);
     this->uring_reads_pending -= count;

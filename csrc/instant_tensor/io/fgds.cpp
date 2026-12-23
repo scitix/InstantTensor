@@ -14,14 +14,13 @@ public:
     void close_files() override;
     void init_buffer() override;
     void destroy_buffer() override;
-    IOSubmitStatus start_read_chunk(chunk_id_t id) override;
+    IOSubmitStatus start_read_chunk(int slot_id) override;
     void init_worker() override {
         CUDA_CHECK(cudaSetDevice(this->context.device_idx));
     }
 
     bool context_initialized = false;
     void *device_staging_buffer = nullptr;
-    size_t device_staging_buffer_size = 0;
     void *fgds_target_addr = nullptr;
 };
 
@@ -71,34 +70,33 @@ void FGDSBackend::close_files() {
 // pipeline performs D2D only after the tensor's entire storage IO has completed.
 void FGDSBackend::init_buffer() {
     this->device_staging_buffer = this->context.aligned_device_staging_buffer;
-    this->device_staging_buffer_size = this->context.staging_size;
     int result = fgds_regmem(this->context.device_idx, this->device_staging_buffer,
-                            this->device_staging_buffer_size, &this->fgds_target_addr);
+                            this->context.staging_size, &this->fgds_target_addr);
     if (result < 0) throw std::runtime_error("fgds_regmem failed: " + std::to_string(result));
 }
 
 void FGDSBackend::destroy_buffer() {
     if (this->fgds_target_addr) {
         fgds_deregmem(this->context.device_idx, this->device_staging_buffer,
-                     this->device_staging_buffer_size);
+                     this->context.staging_size);
         this->fgds_target_addr = nullptr;
     }
 }
 
-IOSubmitStatus FGDSBackend::start_read_chunk(chunk_id_t id) {
-    const auto &chunk = this->context.chunks[id];
-    const auto &state = chunk.io_state;
-    if (!state.rank_size) return IOSubmitStatus::Completed;
-    size_t size = state.rank_size, offset = state.window_offset, file_offset = state.rank_file_offset;
+IOSubmitStatus FGDSBackend::start_read_chunk(int slot_id) {
+    const auto &chunk = this->context.chunks[slot_id];
+    if (!chunk.logical_size) return IOSubmitStatus::Completed;
+    size_t aligned_size = chunk.aligned_size, logical_size = chunk.logical_size;
+    size_t staging_offset = chunk.staging_buffer_offset, file_offset = chunk.file_offset;
     fgds_fileid_t file;
     file.fd = this->context.file_info[chunk.file_index].fd;
     file.deviceID = this->context.device_idx;
-    this->submit_read(state.io_request_id, [=, this]() {
+    this->submit_read(slot_id, [=, this]() {
         size_t completed = 0;
-        while (completed < size) {
-            size_t aligned_retry_offset = ROUND_DOWN(completed, this->context.io_alignment);
-            ssize_t result = fgds_read(file, this->device_staging_buffer, offset + aligned_retry_offset,
-                ROUND_UP(size - aligned_retry_offset, this->context.io_alignment), file_offset + aligned_retry_offset);
+        while (completed < logical_size) {
+            size_t aligned_retry_offset = ROUND_DOWN(completed, PAGE_SIZE);
+            ssize_t result = fgds_read(file, this->device_staging_buffer, staging_offset + aligned_retry_offset,
+                aligned_size - aligned_retry_offset, file_offset + aligned_retry_offset);
             if (result < 0) throw std::runtime_error("fgds_read failed: " + std::string(FGDS_ERRSTR((int)result)));
             if (result == 0)
                 throw std::runtime_error("Unexpected fgds short read before tensor end");

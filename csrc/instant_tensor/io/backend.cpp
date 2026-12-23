@@ -53,10 +53,9 @@ void WorkerIOBackend::abort() {
     this->destroy_threads();
 }
 
-IOCompletion IOBackend::process_read_result(chunk_id_t id, ssize_t result) {
-    Chunk &chunk = this->context.chunks[id];
-    ChunkIOState &state = chunk.io_state;
-    IOCompletion completion{state.io_request_id, {}};
+IOCompletion IOBackend::process_read_result(int slot_id, ssize_t result) {
+    Chunk &chunk = this->context.chunks[slot_id];
+    IOCompletion completion{slot_id, {}};
     try {
         if (result == -EAGAIN || result == -EINTR) {
             completion.retry = true;
@@ -64,14 +63,14 @@ IOCompletion IOBackend::process_read_result(chunk_id_t id, ssize_t result) {
         }
         std::string name = backend_to_string(this->context.backend);
         if (result < 0) {
-            throw std::runtime_error(name + " read error for chunk id: " +
-                std::to_string(id) + ", error: " + strerror(-result));
+            throw std::runtime_error(name + " read error for slot id: " +
+                std::to_string(slot_id) + ", error: " + strerror(-result));
         }
-        size_t aligned_retry_offset = ROUND_DOWN(state.bytes_completed, this->context.io_alignment);
+        size_t aligned_retry_offset = ROUND_DOWN(chunk.bytes_completed, PAGE_SIZE);
         size_t covered = aligned_retry_offset + static_cast<size_t>(result);
-        state.bytes_completed = std::min(state.rank_size,
-            std::max(state.bytes_completed, covered));
-        if (state.bytes_completed >= state.rank_size) {
+        chunk.bytes_completed = std::min(chunk.logical_size,
+            std::max(chunk.bytes_completed, covered));
+        if (chunk.bytes_completed >= chunk.logical_size) {
             return completion;
         }
         if (result == 0) {

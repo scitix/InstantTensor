@@ -54,7 +54,7 @@ public:
     void close_files() override;
     void init_buffer() override;
     void destroy_buffer() override;
-    IOSubmitStatus start_read_chunk(chunk_id_t id) override;
+    IOSubmitStatus start_read_chunk(int slot_id) override;
     void init_worker() override {
         CUDA_CHECK(cudaSetDevice(this->context.device_idx));
     }
@@ -101,15 +101,14 @@ void CuFileBackend::destroy_buffer() {
     CUFILE_CHECK(cuFileBufDeregister(this->context.aligned_device_staging_buffer));
 }
 
-IOSubmitStatus CuFileBackend::start_read_chunk(chunk_id_t id) {
-    const auto &chunk = this->context.chunks[id];
-    const auto &state = chunk.io_state;
-    if (!state.rank_size) return IOSubmitStatus::Completed;
+IOSubmitStatus CuFileBackend::start_read_chunk(int slot_id) {
+    const auto &chunk = this->context.chunks[slot_id];
+    if (!chunk.logical_size) return IOSubmitStatus::Completed;
     auto handle = this->file_handles[chunk.file_index];
-    size_t file_offset = state.rank_file_offset;
-    size_t device_offset = chunk.staging_buffer_offset + (file_offset - chunk.file_offset);
-    size_t logical_size = state.rank_size;
-    this->submit_read(state.io_request_id, [=, this]() {
+    size_t file_offset = chunk.file_offset;
+    size_t device_offset = chunk.staging_buffer_offset;
+    size_t logical_size = chunk.logical_size;
+    this->submit_read(slot_id, [=, this]() {
         size_t completed = 0;
         while (completed < logical_size) {
             // cuFile supports unaligned ranges on O_DIRECT files, including retry tails.

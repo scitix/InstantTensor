@@ -14,13 +14,11 @@ namespace instanttensor {
 using namespace cuda_binding;
 using namespace nccl_binding;
 
-using chunk_id_t = ssize_t;
-
 using SingleThreadTaskExecutor = SingleWorkerFunctionExecutor<MAX_IO_DEPTH, MAX_IO_DEPTH>;
 using ThreadPoolTaskExecutor = MultiWorkerFunctionExecutor<MAX_IO_DEPTH, MAX_IO_DEPTH>;
 
 struct IOCompletion {
-    int request_id;
+    int slot_id;
     std::exception_ptr error;
     bool retry = false;
 };
@@ -67,22 +65,13 @@ inline string backend_to_string(Backend backend) {
     return "UNKNOWN";
 }
 
-struct ChunkIOState {
-    int io_request_id;
-    // Rank-local read range and staging window, fixed before submission and across retries.
-    size_t rank_size;
-    size_t rank_file_offset;
-    size_t window_offset;
-    size_t bytes_completed;
-
-};
-
 struct Chunk {
-    size_t size; // size of the chunk in bytes
+    size_t aligned_size; // Page-aligned extent reserved in staging.
+    size_t logical_size; // Bytes required from the file, clipped at EOF.
     size_t file_index;
     size_t file_offset;
     size_t staging_buffer_offset;
-    ChunkIOState io_state;
+    size_t bytes_completed = 0;
 };
 
 struct HostBufferCacheEntry {

@@ -18,10 +18,10 @@ public:
     void init_threads() override;
     void destroy_threads() override;
     void abort() override;
-    IOSubmitStatus start_read_chunk(chunk_id_t id) override { return this->schedule_read(id); }
+    IOSubmitStatus start_read_chunk(int slot_id) override { return this->schedule_read(slot_id); }
     void poll(std::vector<IOCompletion> &completed) override;
-    IOSubmitStatus submit_read(chunk_id_t id);
-    IOSubmitStatus schedule_read(chunk_id_t id);
+    IOSubmitStatus submit_read(int slot_id);
+    IOSubmitStatus schedule_read(int slot_id);
     void drain_submissions();
     int next_io_worker_task_id();
 
@@ -30,7 +30,7 @@ public:
     vector<struct iocb> aio_iocbs;
     vector<struct iocb*> aio_iocb_ptrs;
     vector<struct io_event> aio_events;
-    std::unordered_map<int, chunk_id_t> aio_last_page_submissions;
+    std::unordered_map<int, int> aio_last_page_submissions; // Helper request ID -> IO slot ID.
     int io_worker_task_id = 0;
     unique_ptr<SingleThreadTaskExecutor> last_page_reader_thread;
 private:
@@ -112,19 +112,16 @@ void AIOBackend::destroy_context() {
     this->aio_context_initialized = false;
 }
 
-IOSubmitStatus AIOBackend::submit_read(chunk_id_t id) {
-    Chunk &chunk = this->context.chunks[id];
-    const ChunkIOState &state = chunk.io_state;
-    size_t aligned_retry_offset = ROUND_DOWN(state.bytes_completed, this->context.io_alignment);
-    size_t remaining_size = state.rank_size - aligned_retry_offset;
-    size_t window_idx = id % this->context.io_depth;
-    struct iocb *iocb = this->aio_iocb_ptrs[window_idx];
+IOSubmitStatus AIOBackend::submit_read(int slot_id) {
+    const auto &chunk = this->context.chunks[slot_id];
+    size_t aligned_retry_offset = ROUND_DOWN(chunk.bytes_completed, PAGE_SIZE);
+    struct iocb *iocb = this->aio_iocb_ptrs[slot_id];
     io_prep_pread(iocb, this->context.file_info[chunk.file_index].fd,
-        (char*)this->context.host_staging_buffer + state.window_offset + aligned_retry_offset,
-        ROUND_UP(remaining_size, this->context.io_alignment),
-        state.rank_file_offset + aligned_retry_offset);
-    iocb->data = reinterpret_cast<void*>(static_cast<uintptr_t>(id));
-    int ret = io_submit(this->aio_ctx, 1, this->aio_iocb_ptrs.data() + window_idx);
+        (char*)this->context.host_staging_buffer_entry.ptr + chunk.staging_buffer_offset + aligned_retry_offset,
+        chunk.aligned_size - aligned_retry_offset,
+        chunk.file_offset + aligned_retry_offset);
+    iocb->data = reinterpret_cast<void*>(static_cast<uintptr_t>(slot_id));
+    int ret = io_submit(this->aio_ctx, 1, this->aio_iocb_ptrs.data() + slot_id);
     if (ret == -EAGAIN || ret == -EINTR || ret == 0) {
         return IOSubmitStatus::Retry;
     }
@@ -134,18 +131,17 @@ IOSubmitStatus AIOBackend::submit_read(chunk_id_t id) {
     return IOSubmitStatus::Submitted;
 }
 
-IOSubmitStatus AIOBackend::schedule_read(chunk_id_t id) {
-    Chunk &chunk = this->context.chunks[id];
-    ChunkIOState &state = chunk.io_state;
-    if (state.bytes_completed >= state.rank_size) {
+IOSubmitStatus AIOBackend::schedule_read(int slot_id) {
+    const auto &chunk = this->context.chunks[slot_id];
+    if (chunk.bytes_completed >= chunk.logical_size) {
         return IOSubmitStatus::Completed;
-    } else if (state.rank_size % this->context.io_alignment != 0) {
+    } else if (chunk.logical_size != chunk.aligned_size) {
         int worker_request_id = this->next_io_worker_task_id();
         this->last_page_reader_thread->submit(worker_request_id,
-            [this, id]() { return this->submit_read(id); });
-        this->aio_last_page_submissions.emplace(worker_request_id, id);
+            [this, slot_id]() { return this->submit_read(slot_id); });
+        this->aio_last_page_submissions.emplace(worker_request_id, slot_id);
     } else {
-        return this->submit_read(id);
+        return this->submit_read(slot_id);
     }
     return IOSubmitStatus::Submitted;
 }
@@ -153,14 +149,12 @@ IOSubmitStatus AIOBackend::schedule_read(chunk_id_t id) {
 void AIOBackend::poll(std::vector<IOCompletion> &completed) {
     SingleThreadTaskExecutor::ResultItem result;
     while (this->last_page_reader_thread->try_reap_any(result)) {
-        chunk_id_t id = this->aio_last_page_submissions.at(result.request_id);
+        int slot_id = this->aio_last_page_submissions.at(result.request_id);
         this->aio_last_page_submissions.erase(result.request_id);
-        ChunkIOState &state = this->context.chunks[id].io_state;
         if (result.value.type() == typeid(std::exception_ptr)) {
-            completed.push_back({state.io_request_id,
-                std::any_cast<std::exception_ptr>(result.value)});
+            completed.push_back({slot_id, std::any_cast<std::exception_ptr>(result.value)});
         } else if (std::any_cast<IOSubmitStatus>(result.value) == IOSubmitStatus::Retry) {
-            completed.push_back({state.io_request_id, {}, true});
+            completed.push_back({slot_id, {}, true});
         }
     }
     timespec timeout{0, 0};
@@ -171,10 +165,10 @@ void AIOBackend::poll(std::vector<IOCompletion> &completed) {
     }
     for (int i = 0; i < got; ++i) {
         const auto& event = this->aio_events[i];
-        chunk_id_t id = static_cast<chunk_id_t>(reinterpret_cast<uintptr_t>(event.data));
+        int slot_id = static_cast<int>(reinterpret_cast<uintptr_t>(event.data));
         // libaio declares res unsigned on some architectures; kernel errors are signed.
         ssize_t result = static_cast<ssize_t>(event.res);
-        completed.push_back(this->process_read_result(id, result));
+        completed.push_back(this->process_read_result(slot_id, result));
     }
 }
 

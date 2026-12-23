@@ -92,11 +92,11 @@ void check_backend_factory() {
 
 void check_fgds_backend() {
     IOContext context;
-    context.device_idx = 7; context.io_depth = 1; context.staging_size = 16384;
+    context.device_idx = 7; context.io_depth = 1; context.staging_size = 4 * PAGE_SIZE;
     void *memory = aligned_alloc(PAGE_SIZE, context.staging_size);
     context.aligned_device_staging_buffer = memory;
     fgds_binding::fgds_regmem_fn = [](int device, const void *ptr, size_t size, void **target) {
-        assert(device == 7 && size == 16384);
+        assert(device == 7 && size == 4 * PAGE_SIZE);
         *target = const_cast<void*>(ptr); return 0;
     };
     fgds_binding::fgds_deregmem_fn = [](int, const void*, size_t) { return 0; };
@@ -107,21 +107,29 @@ void check_fgds_backend() {
     fgds_binding::fgds_read_fn = [](fgds_binding::fgds_fileid_t file, void *ptr,
                                   off_t offset, ssize_t size, off_t file_offset) -> ssize_t {
         assert(file.fd == 123 && file.deviceID == 7);
-        assert(offset == 4096 && size == 8192 && file_offset == 8192);
-        memset((char*)ptr + offset, 42, 4097); return 4097;
+        // A short first read leaves one byte in the last page.
+        const bool first = offset == PAGE_SIZE;
+        assert(offset == (first ? PAGE_SIZE : 2 * PAGE_SIZE));
+        assert(file_offset == offset + PAGE_SIZE);
+        assert(size == (first ? 2 * PAGE_SIZE : PAGE_SIZE));
+        size_t bytes = first ? PAGE_SIZE : 1;
+        memset((char*)ptr + offset, 42, bytes);
+        return bytes;
     };
     auto backend = make_fgds_backend(context);
-    context.file_info.push_back({"unused",123,20000});
+    context.file_info.push_back({"unused", 123, static_cast<off_t>(3 * PAGE_SIZE + 1)});
     context.chunks.resize(1);
-    auto &state = context.chunks[0].io_state;
-    state.rank_size = 4097; state.rank_file_offset = 8192; state.window_offset = 4096;
-    state.io_request_id = 0;
+    auto &chunk = context.chunks[0];
+    chunk.aligned_size = 2 * PAGE_SIZE;
+    chunk.logical_size = PAGE_SIZE + 1;
+    chunk.file_offset = 2 * PAGE_SIZE;
+    chunk.staging_buffer_offset = PAGE_SIZE;
     backend->init_buffer(); backend->init_threads();
     assert(backend->start_read_chunk(0) == IOSubmitStatus::Submitted);
     std::vector<IOCompletion> completed;
     while (completed.empty()) backend->poll(completed);
     assert(!completed[0].error);
-    for (size_t i = 4096; i < 8193; ++i) assert(((char*)memory)[i] == 42);
+    for (size_t i = PAGE_SIZE; i < 2 * PAGE_SIZE + 1; ++i) assert(((char*)memory)[i] == 42);
     backend->destroy_threads(); backend->destroy_buffer();
     free(memory);
 }

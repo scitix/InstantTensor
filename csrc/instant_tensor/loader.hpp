@@ -62,7 +62,7 @@ private:
     bool one_sided() const {
         return this->world_size > 1 && this->transfer_backend == TransferBackend::NCCL_ONE_SIDED;
     }
-    size_t staging_size, device_buffer_size, aligned_maximum_tensor_size;
+    size_t device_buffer_size, aligned_maximum_tensor_size;
     void *staging_allocation = nullptr, *device_allocation = nullptr, *final_device_buffer = nullptr;
     bool uses_host_staging = true;
     bool cleaned = false;
@@ -81,7 +81,7 @@ private:
     Channel<ControlMessage> loader_to_device_manager_control;
     Channel<size_t> io_to_coordinator_claim_requests;
     Channel<vector<int64_t>> coordinator_to_io_claim_batches;
-    Channel<size_t> staging_copy_to_io_buffer_releases;
+    Channel<size_t> staging_released_io_buffers;
     Channel<size_t> user_released_tensors;
     Channel<StagingCopyTask> io_completion_queue;
     Channel<StagingCopyTask> S2D_submission_queue;

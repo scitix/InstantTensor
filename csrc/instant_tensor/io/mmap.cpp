@@ -43,7 +43,7 @@ public:
     bool needs_host_buffer() const override { return true; }
     void open_files() override;
     void close_files() override;
-    IOSubmitStatus start_read_chunk(chunk_id_t id) override;
+    IOSubmitStatus start_read_chunk(int slot_id) override;
 };
 
 void MmapBackend::open_files() {
@@ -75,15 +75,13 @@ void MmapBackend::close_files() {
     }
 }
 
-IOSubmitStatus MmapBackend::start_read_chunk(chunk_id_t id) {
-    const auto &chunk = this->context.chunks[id];
-    const auto &state = chunk.io_state;
-    if (!state.rank_size) return IOSubmitStatus::Completed;
-    void *source = (char*)this->file_mappings[chunk.file_index] + state.rank_file_offset;
-    void *destination = (char*)this->context.host_staging_buffer + state.window_offset;
-    size_t size = state.rank_size;
-    this->submit_read(state.io_request_id,
-        [source, destination, size]() { memcpy(destination, source, size); });
+IOSubmitStatus MmapBackend::start_read_chunk(int slot_id) {
+    const auto &chunk = this->context.chunks[slot_id];
+    if (!chunk.logical_size) return IOSubmitStatus::Completed;
+    void *source = (char*)this->file_mappings[chunk.file_index] + chunk.file_offset;
+    void *destination = (char*)this->context.host_staging_buffer_entry.ptr + chunk.staging_buffer_offset;
+    this->submit_read(slot_id,
+        [source, destination, logical_size = chunk.logical_size]() { memcpy(destination, source, logical_size); });
     return IOSubmitStatus::Submitted;
 }
 

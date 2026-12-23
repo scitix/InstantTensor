@@ -25,13 +25,13 @@ public:
 
     // Submission, polling and abort all run on the IO thread.
     // abort must finish accepted IO before publishing errors and releasing buffers.
-    virtual IOSubmitStatus start_read_chunk(chunk_id_t id) = 0;
+    virtual IOSubmitStatus start_read_chunk(int slot_id) = 0;
     virtual void poll(std::vector<IOCompletion> &completed) = 0;
     virtual void abort() = 0;
 
 protected:
     // Advance read progress and report logical completion, retry, or error.
-    IOCompletion process_read_result(chunk_id_t id, ssize_t result);
+    IOCompletion process_read_result(int slot_id, ssize_t result);
     IOContext &context;
 };
 
@@ -48,7 +48,7 @@ public:
 
 protected:
     template<class F>
-    void submit_read(int request_id, F read);
+    void submit_read(int slot_id, F read);
 
     // CPU-only workers need no CUDA context; device backends override this.
     virtual void init_worker() {}
