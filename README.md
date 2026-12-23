@@ -94,8 +94,10 @@ closes. Do not run other communication on the group during loading. Normal close
 preserves the group. A runtime abort makes it unusable.
 
 Control messages use TCP connections opened on demand, one per active
-direction. Workers must share a subnet and allow connections on ephemeral
-ports. Use `NCCL_SOCKET_IFNAME` to restrict the candidate interfaces.
+direction. Allow connections on ephemeral ports between workers. Workers can
+use different subnets if each rank has exactly one eligible IP and all use
+the same address family. Otherwise, workers need a common subnet. Use
+`NCCL_SOCKET_IFNAME` and `NCCL_SOCKET_FAMILY` to narrow the candidates.
 
 Transfers default to `TransferBackend.NCCL_TWO_SIDED` (send/receive).
 To use one-sided writes, import `TransferBackend` from `instanttensor` and pass

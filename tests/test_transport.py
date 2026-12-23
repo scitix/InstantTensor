@@ -91,6 +91,44 @@ def test_disjoint_subnets_and_duplicate_host_addresses():
     assert transport.select_subnet([1, 1], candidates) == lo
 
 
+@pytest.mark.parametrize('pattern,peer_ips,same_host,error', [
+    ('bond1', ['10.0.2.1'], False, None),
+    ('=bond1', ['10.0.1.1'], True, None),
+    ('bond1', ['10.0.1.1'], False, 'same TCP address'),
+    ('bond1', ['fd00::1'], False, 'same IP family'),
+    ('', ['10.0.2.1'], False, None),
+    ('^lo', ['10.0.2.1'], False, None),
+    # Two addresses on the same subnet still count as two candidates.
+    ('bond1', ['10.0.2.1', '10.0.2.2'], False, 'No common TCP subnet'),
+    ('bond1', ['10.0.2.1', '10.0.1.2'], False, None),
+])
+def test_single_candidate_address_exchange(monkeypatch, pattern, peer_ips, same_host, error):
+    monkeypatch.delenv('NCCL_SOCKET_FAMILY', raising=False)
+    rows = []
+
+    def gather(record, group, device):
+        rows.insert(0, record)
+        return rows
+
+    def exchange(rank, host, ifname, ips):
+        monkeypatch.setenv('NCCL_SOCKET_IFNAME', ifname)
+        monkeypatch.setattr(transport, 'get_host_boot_id', lambda: str(host) * 32)
+        monkeypatch.setattr(transport, 'network_interfaces', lambda: [
+            ('bond1', ip, 'ffff:ffff:ffff:ffff::' if ':' in ip else '255.255.255.0') for ip in ips])
+        return transport.exchange_addresses(None, None, rank)
+
+    # Rank 0 must account for the peer's candidate count even though its
+    # own IP is unambiguous.
+    monkeypatch.setattr(transport, 'gather_records', gather)
+    exchange(1, 0 if same_host else 1, pattern, peer_ips)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            exchange(0, 0, '', ['10.0.1.1'])
+    else:
+        _, chosen = exchange(0, 0, '', ['10.0.1.1'])
+        assert list(map(str, chosen)) == ['10.0.1.1', peer_ips[-1]]
+
+
 def test_address_exchange_reports_missing_rank(monkeypatch):
     monkeypatch.setattr(transport, 'local_addresses', Mock(side_effect=OSError))
     monkeypatch.setattr(transport, 'gather_records', lambda record, *_: [record])

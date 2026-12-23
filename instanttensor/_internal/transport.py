@@ -70,18 +70,19 @@ def local_addresses():
     return addresses
 
 
+def unique_ip_owners(hosts, ips):
+    # Ranks on one host can share an IP. Different hosts may advertise
+    # identical loopback or bridge addresses.
+    owners = {}
+    return all(owners.setdefault(ip, host) == host for host, ip in zip(hosts, ips))
+
+
 def select_subnet(hosts, candidates):
     # Dict insertion order preserves rank 0's interface preference.
     for network in candidates[0]:
         if not all(network in options for options in candidates):
             continue
-        # Different hosts may advertise the same loopback or bridge address.
-        owners = {}
-        for host, options in zip(hosts, candidates):
-            ip = options[network]
-            if owners.setdefault(ip, host) != host:
-                break
-        else:
+        if unique_ip_owners(hosts, (options[network] for options in candidates)):
             return network
     raise RuntimeError("No common TCP subnet across ranks. Check NCCL_SOCKET_IFNAME and NCCL_SOCKET_FAMILY")
 
@@ -90,22 +91,27 @@ def exchange_addresses(group, device, rank):
     # Exchange one candidate IP per subnet before opening any sockets.
     candidates = {}
     try:
-        for address in local_addresses():
+        local = local_addresses()
+        # Count before collapsing multiple IPs on the same subnet.
+        single_candidate = len(local) == 1
+        for address in local:
             candidates.setdefault(address.network, address.ip)
         magic = int.from_bytes(os.urandom(8), 'big', signed=True) if rank == 0 else 0
         host = uuid.UUID(get_host_boot_id()).bytes
-        record = [magic, *struct.unpack('!qq', host), len(candidates)]
+        record = [magic, *struct.unpack('!qq', host), len(candidates), int(single_candidate)]
         for network, ip in candidates.items():
             record.extend((network.version, *struct.unpack('!qq', ip.packed.rjust(16, b'\0')), network.prefixlen))
     except (OSError, RuntimeError, ValueError):
-        record = [0, 0, 0, 0]  # All ranks must still enter the collective.
+        record = [0, 0, 0, 0, 0]  # All ranks must still enter the collective.
 
     rows = gather_records(record, group, device)
     hosts, addresses = [], []
-    for peer, (_, host_hi, host_lo, count, *values) in enumerate(rows):
+    all_single_candidate = True
+    for peer, (_, host_hi, host_lo, count, single_candidate, *values) in enumerate(rows):
         if not count:
             raise RuntimeError(f"No usable TCP address on rank {peer}. Check NCCL_SOCKET_IFNAME and NCCL_SOCKET_FAMILY")
         hosts.append((host_hi, host_lo))
+        all_single_candidate = all_single_candidate and single_candidate
         options = {}
         for offset in range(0, count * 4, 4):
             version, high, low, prefix = values[offset:offset + 4]
@@ -113,6 +119,13 @@ def exchange_addresses(group, device, rank):
             ip = IPv4Address(packed[-4:]) if version == 4 else IPv6Address(packed)
             options[ip_interface((ip, prefix)).network] = ip
         addresses.append(options)
+    if all_single_candidate:
+        ips = [next(iter(options.values())) for options in addresses]
+        if len({ip.version for ip in ips}) != 1:
+            raise RuntimeError("TCP addresses must use the same IP family across ranks. Check NCCL_SOCKET_FAMILY")
+        if not unique_ip_owners(hosts, ips):
+            raise RuntimeError("Different hosts selected the same TCP address. Check NCCL_SOCKET_IFNAME")
+        return rows[0][0], ips
     network = select_subnet(hosts, addresses)
     return rows[0][0], [options[network] for options in addresses]
 
