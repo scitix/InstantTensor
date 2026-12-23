@@ -75,9 +75,13 @@ struct Chunk {
 };
 
 struct HostBufferCacheEntry {
-    void *ptr;
-    size_t size;
-    std::function<void(void*)> deleter;
+    static constexpr size_t registration_chunk_size = 128ULL << 20;
+    void *ptr = nullptr;
+    size_t size = 0;
+    size_t registered_bytes = 0;
+
+    void register_next_chunk();
+    void release();
 };
 
 struct FileInfo {

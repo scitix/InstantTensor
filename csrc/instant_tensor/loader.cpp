@@ -4,6 +4,24 @@
 #include <set>
 
 namespace instanttensor {
+
+void HostBufferCacheEntry::register_next_chunk() {
+    // Keep registration boundaries stable even when a smaller loader reuses this allocation.
+    size_t bytes = std::min(this->registration_chunk_size, this->size - this->registered_bytes);
+    CUDA_CHECK(cudaHostRegister((char*)this->ptr + this->registered_bytes, bytes, 0));
+    this->registered_bytes += bytes;
+}
+
+void HostBufferCacheEntry::release() {
+    while (this->registered_bytes) {
+        size_t offset = ROUND_DOWN(this->registered_bytes - 1, this->registration_chunk_size);
+        CUDA_CHECK(cudaHostUnregister((char*)this->ptr + offset));
+        this->registered_bytes = offset;
+    }
+    free(this->ptr);
+    this->ptr = nullptr;
+}
+
 namespace {
 
 class HostBufferCache {// NOTE: do not cache too many entries since get() is O(n)
@@ -13,7 +31,7 @@ public:
     ~HostBufferCache() {
         std::lock_guard<std::mutex> lock(this->mutex);
         for(auto& entry : this->cached_host_buffers) {
-            entry.deleter(entry.ptr);
+            entry.release();
         }
     }
     void put(HostBufferCacheEntry entry) {
@@ -29,7 +47,7 @@ public:
                 return entry;
             }
         }
-        return HostBufferCacheEntry{NULL, 0, nullptr};
+        return {};
     }
 };
 
@@ -158,20 +176,15 @@ void Loader::init_buffer() {
     else CUDA_CHECK(cudaMalloc(&this->device_allocation, this->device_buffer_size));
     this->final_device_buffer = this->device_allocation;
     if (this->uses_host_staging) {
-        context.host_staging_buffer_entry = host_buffer_cache->get(context.staging_size);
-        if (!context.host_staging_buffer_entry.ptr) {
-            if (posix_memalign(&this->staging_allocation, PAGE_SIZE, context.staging_size)) throw std::bad_alloc();
-            CUDA_CHECK(cudaHostRegister(this->staging_allocation, context.staging_size, 0));
-            context.host_staging_buffer_entry = {this->staging_allocation, context.staging_size, [](void *pointer) {
-                CUDA_CHECK(cudaHostUnregister(pointer));
-                free(pointer);
-            }};
+        auto &buffer = context.host_staging_buffer_entry;
+        buffer = host_buffer_cache->get(context.staging_size);
+        if (!buffer.ptr) {
+            if (posix_memalign(&buffer.ptr, PAGE_SIZE, context.staging_size)) throw std::bad_alloc();
+            buffer.size = context.staging_size;
         }
-        this->host_staging_registered = true;
-        this->staging_allocation = context.host_staging_buffer_entry.ptr;
     } else {
-        CUDA_CHECK(cudaMalloc(&this->staging_allocation, context.staging_size + PAGE_SIZE - 1));
-        context.aligned_device_staging_buffer = aligned_pointer(this->staging_allocation, PAGE_SIZE);
+        CUDA_CHECK(cudaMalloc(&this->device_staging_allocation, context.staging_size + PAGE_SIZE - 1));
+        context.aligned_device_staging_buffer = aligned_pointer(this->device_staging_allocation, PAGE_SIZE);
     }
     context.io_backend->init_buffer();
     this->backend_buffer_initialized = true;
@@ -314,16 +327,15 @@ void Loader::destroy_buffer() {
         context.io_backend->destroy_buffer();
         this->backend_buffer_initialized = false;
     }
-    if (this->staging_allocation) {
-        if (this->uses_host_staging) {
-            if (this->host_staging_registered) {
-                if (_env_cache_buffer()) host_buffer_cache->put(std::move(context.host_staging_buffer_entry));
-                else context.host_staging_buffer_entry.deleter(this->staging_allocation);
-                context.host_staging_buffer_entry = {nullptr, 0, nullptr};
-                this->host_staging_registered = false;
-            } else free(this->staging_allocation);
-        } else CUDA_CHECK(cudaFree(this->staging_allocation));
-        this->staging_allocation = nullptr;
+    auto &buffer = context.host_staging_buffer_entry;
+    if (buffer.ptr) {
+        if (_env_cache_buffer() && !this->pipeline_failed) host_buffer_cache->put(std::move(buffer));
+        else buffer.release();
+        buffer = {};
+    }
+    if (this->device_staging_allocation) {
+        CUDA_CHECK(cudaFree(this->device_staging_allocation));
+        this->device_staging_allocation = nullptr;
     }
     if (this->device_allocation) {
         if (this->one_sided()) {
@@ -341,7 +353,10 @@ void Loader::destroy_buffer() {
 }
 
 void Loader::run_storage_io() {
-    struct TensorReadState { size_t staging_offset, padded_read_size, submitted_read_bytes = 0, pending_chunk_count = 0; };
+    struct TensorReadState {
+        size_t aligned_staging_offset, padded_read_size;
+        size_t submitted_read_bytes = 0, pending_chunk_count = 0;
+    };
     auto &context = this->io_context;
     BufferAllocator staging_allocator(context.staging_size, PAGE_SIZE);
     std::map<size_t, TensorReadState> tensor_read_states;
@@ -352,11 +367,18 @@ void Loader::run_storage_io() {
     auto request_batch = [&]() {
         this->io_to_coordinator_claim_requests.push(staging_allocator.available_bytes());
     };
+    // Start from the cached prefix. Only the copy worker updates registered_bytes
+    // after the first request, so IO tracks subsequent requests locally.
+    size_t requested_registration_end = context.host_staging_buffer_entry.registered_bytes;
     vector<int> free_slot_ids;
     vector<size_t> tensor_id_by_slot_id(context.io_depth);
     std::deque<int> slot_ids_to_retry;
     for (int slot_id = static_cast<int>(context.io_depth) - 1; slot_id >= 0; --slot_id)
         free_slot_ids.push_back(slot_id);
+    auto publish_io_completion = [&](size_t tensor_id, size_t aligned_staging_offset) {
+        size_t logical_staging_offset = aligned_staging_offset + this->tensors[tensor_id].file_offset % PAGE_SIZE;
+        this->io_completion_queue.push({tensor_id, logical_staging_offset, 0});
+    };
     auto finish_slot = [&](int slot_id) {
         size_t tensor_id = tensor_id_by_slot_id[slot_id];
         auto &tensor_read_state = tensor_read_states.at(tensor_id);
@@ -371,7 +393,7 @@ void Loader::run_storage_io() {
         --tensor_read_state.pending_chunk_count;
         free_slot_ids.push_back(slot_id);
         if (!tensor_read_state.pending_chunk_count && tensor_read_state.submitted_read_bytes == tensor_read_state.padded_read_size) {
-            this->io_completion_queue.push({tensor_id, tensor_read_state.staging_offset, 0});
+            publish_io_completion(tensor_id, tensor_read_state.aligned_staging_offset);
         }
     };
     try {
@@ -381,7 +403,7 @@ void Loader::run_storage_io() {
             size_t tensor_id;
             while (this->staging_released_io_buffers.pop(tensor_id)) {
                 auto tensor_read_state = tensor_read_states.at(tensor_id);
-                staging_allocator.release(tensor_read_state.staging_offset);
+                staging_allocator.release(tensor_read_state.aligned_staging_offset);
                 if (this->recorder) this->recorder->io.mark("stage_free", tensor_id);
                 tensor_read_states.erase(tensor_id);
                 made_progress = true;
@@ -396,11 +418,16 @@ void Loader::run_storage_io() {
                 size_t padded_read_size = this->tensors[tensor_id].padded_read_size();
                 // Free bytes may be fragmented. Keep the current ID at the
                 // head until a contiguous allocation succeeds.
-                if (auto staging_offset = staging_allocator.allocate(padded_read_size)) {
-                    if (this->recorder) this->recorder->io.mark("stage", tensor_id, *staging_offset, padded_read_size);
-                    tensor_read_states.emplace(tensor_id, TensorReadState{*staging_offset, padded_read_size});
+                if (auto aligned_staging_offset = staging_allocator.allocate(padded_read_size)) {
+                    if (this->recorder) this->recorder->io.mark("stage", tensor_id, *aligned_staging_offset, padded_read_size);
+                    size_t staging_end = *aligned_staging_offset + padded_read_size;
+                    if (this->uses_host_staging && padded_read_size && staging_end > requested_registration_end) {
+                        requested_registration_end = staging_end;
+                        this->io_to_h2d_registration_requests.push(staging_end);
+                    }
+                    tensor_read_states.emplace(tensor_id, TensorReadState{*aligned_staging_offset, padded_read_size});
                     if (padded_read_size) tensors_awaiting_read_submission.push_back(tensor_id);
-                    else this->io_completion_queue.push({tensor_id, *staging_offset, 0});
+                    else publish_io_completion(tensor_id, *aligned_staging_offset);
                     if (++next_claim_index == claim_batch.size()) {
                         claim_batch.clear();
                         request_batch();
@@ -428,7 +455,7 @@ void Loader::run_storage_io() {
                     .logical_size = logical_chunk_size,
                     .file_index = tensor.file_index,
                     .file_offset = aligned_file_offset,
-                    .staging_buffer_offset = tensor_read_state.staging_offset + tensor_read_state.submitted_read_bytes,
+                    .staging_buffer_offset = tensor_read_state.aligned_staging_offset + tensor_read_state.submitted_read_bytes,
                 };
                 if (this->recorder) this->recorder->read_timings[*slot_id] = {tracing::now()};
                 tensor_id_by_slot_id[*slot_id] = tensor_id;
@@ -475,7 +502,10 @@ void Loader::run_staging_to_device_copy() {
     struct CopySliceCompletion { size_t event_slot; bool is_final_slice; StagingCopyTask copy_task; };
     std::deque<CopySliceCompletion> in_flight_copy_slices;
     std::optional<StagingCopyTask> active_copy;
-    size_t submitted_copy_bytes = 0, next_event_index = 0;
+    auto &host_buffer = this->io_context.host_staging_buffer_entry;
+    void *staging_base = this->uses_host_staging ? host_buffer.ptr : this->io_context.aligned_device_staging_buffer;
+    size_t registration_target = host_buffer.registered_bytes;
+    size_t slice_staging_offset = 0, submitted_copy_bytes = 0, next_event_index = 0;
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
         if (!in_flight_copy_slices.empty() && copy_events[in_flight_copy_slices.front().event_slot].is_complete()) {
@@ -491,26 +521,45 @@ void Loader::run_staging_to_device_copy() {
         StagingCopyTask queued_copy;
         if (!active_copy && this->S2D_submission_queue.pop(queued_copy)) {
             active_copy = queued_copy;
+            slice_staging_offset = queued_copy.logical_staging_offset;
             submitted_copy_bytes = 0;
         }
-        if (active_copy && in_flight_copy_slices.size() < this->copy_depth) {
+        if (active_copy && in_flight_copy_slices.size() < this->copy_depth &&
+            (!this->uses_host_staging || slice_staging_offset < host_buffer.registered_bytes ||
+             !this->tensors[active_copy->tensor_id].size)) {
             const auto &tensor = this->tensors[active_copy->tensor_id];
             size_t copy_size = std::min(this->copy_slice_size, tensor.size - submitted_copy_bytes);
-            void *staging_base = this->uses_host_staging ? this->io_context.host_staging_buffer_entry.ptr : this->io_context.aligned_device_staging_buffer;
+            if (this->uses_host_staging) {
+                // One H2D operation must stay within a single cudaHostRegister range,
+                // even when both adjacent ranges are already registered.
+                size_t chunk_size = host_buffer.registration_chunk_size;
+                copy_size = std::min(copy_size, chunk_size - slice_staging_offset % chunk_size);
+            }
             size_t event_slot = next_event_index++ % this->copy_depth;
             if (gpu_recorder)
                 gpu_recorder->begin(event_slot, active_copy->tensor_id, submitted_copy_bytes, copy_size);
             if (copy_size) CUDA_CHECK(cudaMemcpyAsync(
                 (char*)this->final_device_buffer + active_copy->device_offset + submitted_copy_bytes,
-                (char*)staging_base + active_copy->staging_offset + tensor.file_offset % PAGE_SIZE + submitted_copy_bytes,
+                (char*)staging_base + slice_staging_offset,
                 copy_size, this->uses_host_staging ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, copy_stream.stream));
             if (gpu_recorder) gpu_recorder->end(event_slot);
             CUDA_CHECK(cudaEventRecord(copy_events[event_slot].event, copy_stream.stream));
+            slice_staging_offset += copy_size;
             submitted_copy_bytes += copy_size;
             bool is_final_slice = submitted_copy_bytes == tensor.size;
             in_flight_copy_slices.push_back({event_slot, is_final_slice, *active_copy});
             if (is_final_slice) active_copy.reset();
             made_progress = true;
+        }
+        if (!made_progress && this->uses_host_staging && in_flight_copy_slices.empty()) {
+            // One registration can cover several requests. Check each target
+            // against the registered prefix before pinning another chunk.
+            if (host_buffer.registered_bytes >= registration_target)
+                made_progress = this->io_to_h2d_registration_requests.pop(registration_target);
+            if (host_buffer.registered_bytes < registration_target) {
+                host_buffer.register_next_chunk();
+                made_progress = true;
+            }
         }
         if (!made_progress) std::this_thread::yield();
     }

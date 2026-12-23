@@ -13,7 +13,7 @@ enum class TransferBackend { NCCL_TWO_SIDED = 1, NCCL_ONE_SIDED };
 
 struct UserReadyTensor { size_t tensor_id; void *data; size_t size; };
 // Staging is host memory for ordinary IO, device memory for cuFile/FGDS.
-struct StagingCopyTask { size_t tensor_id; size_t staging_offset; size_t device_offset; };
+struct StagingCopyTask { size_t tensor_id; size_t logical_staging_offset; size_t device_offset; };
 struct RankTransferTask {
     size_t tensor_id, device_offset;
     int peer_rank;
@@ -63,12 +63,12 @@ private:
         return this->world_size > 1 && this->transfer_backend == TransferBackend::NCCL_ONE_SIDED;
     }
     size_t device_buffer_size, aligned_maximum_tensor_size;
-    void *staging_allocation = nullptr, *device_allocation = nullptr, *final_device_buffer = nullptr;
+    void *device_staging_allocation = nullptr, *device_allocation = nullptr, *final_device_buffer = nullptr;
     bool uses_host_staging = true;
     bool cleaned = false;
     QueueStatistics<1> io_statistics;
     QueueStatistics<2> cuda_statistics;
-    bool host_staging_registered = false, backend_buffer_initialized = false, files_open = false;
+    bool backend_buffer_initialized = false, files_open = false;
     std::thread coordinator_thread, storage_io_thread, device_manager_thread, staging_to_device_copy_thread, p2p_transfer_thread;
     std::atomic<bool> user_close_requested{false}, pipeline_failed{false}, distributed_loading_finished{false}, worker_stop_requested{false};
     std::atomic<bool> storage_io_drained{false}, device_tensors_drained{false};
@@ -81,6 +81,7 @@ private:
     Channel<ControlMessage> loader_to_device_manager_control;
     Channel<size_t> io_to_coordinator_claim_requests;
     Channel<vector<int64_t>> coordinator_to_io_claim_batches;
+    Channel<size_t> io_to_h2d_registration_requests;
     Channel<size_t> staging_released_io_buffers;
     Channel<size_t> user_released_tensors;
     Channel<StagingCopyTask> io_completion_queue;

@@ -200,3 +200,32 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
         usage, = [e for e in row['events'] if e[1] == 'user']
         assert usage[2] <= usage[3] and (usage[4] is None) == early
     assert len(list(root.glob('*/rank_0.json'))) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_h2d_registration_boundary(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    chunk = 128 << 20
+    values = torch.arange(chunk, dtype=torch.uint8)
+    path = tmp_path / 'boundary.safetensors'
+    save_file({'weight': values}, str(path))
+    prefix = (path.stat().st_size - values.nbytes) % os.sysconf('SC_PAGE_SIZE')
+    assert prefix
+    monkeypatch.setenv('INSTANTTENSOR_TRACE_DIR', str(tmp_path))
+    # A cached pool must still split at the original registration boundary.
+    for cache in ('1', '0'):
+        monkeypatch.setenv('INSTANTTENSOR_CACHE_BUFFER', cache)
+        with safe_open(str(path), 'pt', 0, backend=Backend.MMAP, copy=False, io_depth=4,
+                       staging_buffer_size=chunk + os.sysconf('SC_PAGE_SIZE'),
+                       device_buffer_size=3 * chunk) as loader:
+            for _, tensor in loader.tensors():
+                assert torch.equal(tensor.cpu(), values)
+        row, = collect(tmp_path / loader.trace.session)['rows']
+        offset = 0
+        for copy in row['gpu']:
+            assert copy['kind'] == 'h2d' and copy['offset'] == offset
+            start = prefix + offset
+            assert start // chunk == (start + copy['size'] - 1) // chunk
+            offset += copy['size']
+        assert offset == values.nbytes

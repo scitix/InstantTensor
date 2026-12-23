@@ -13,7 +13,9 @@ class TestBackend final : public IOBackend {
 public:
     using IOBackend::IOBackend;
     bool needs_host_buffer() const override { return true; }
-    void open_files() override { for (auto &f : this->context.file_info) f.size = 16384; }
+    void open_files() override {
+        for (auto &f : this->context.file_info) f.size = std::max<size_t>(16384, this->context.staging_size);
+    }
     void close_files() override {}
     IOSubmitStatus start_read_chunk(int slot_id) override {
         const auto &chunk = this->context.chunks[slot_id];
@@ -366,6 +368,67 @@ static void test_failed_rma_teardown(bool abort_succeeds) {
     if (!abort_succeeds) free(allocation);  // Release the mock's backing store.
 }
 
+static void test_demand_host_registration() {
+    auto original_register = cudaHostRegister_fn;
+    auto original_unregister = cudaHostUnregister_fn;
+    auto original_error_string = cudaGetErrorString_fn;
+    static const auto caller = std::this_thread::get_id();
+    static void *first = nullptr;
+    static int registrations = 0, releases = 0;
+    constexpr size_t chunk = HostBufferCacheEntry::registration_chunk_size;
+    const size_t capacity = chunk + PAGE_SIZE;
+    cudaHostRegister_fn = [](void *ptr, size_t bytes, unsigned) {
+        assert(std::this_thread::get_id() != caller);
+        if (++registrations == 1) {
+            assert(bytes == chunk);
+            first = ptr;
+            return cudaSuccess;
+        }
+        assert(ptr == (char*)first + chunk && bytes == PAGE_SIZE);
+        return static_cast<cudaError_t>(1);
+    };
+    cudaGetErrorString_fn = [](cudaError_t) { return "injected registration error"; };
+    cudaHostUnregister_fn = [](void *ptr) {
+        assert(ptr == first);
+        ++releases;
+        return cudaSuccess;
+    };
+    setenv("INSTANTTENSOR_CACHE_BUFFER", "1", 1);
+    // Two distinct end offsets in the same chunk need only one registration.
+    // Reopening the cached pool must also leave the unused tail untouched.
+    for (int i = 0; i < 2; ++i) {
+        Loader loader({"unused"}, 0, 0, 1, 0, capacity, 64, 16, 4096, 2, Backend::MMAP,
+                      {{0, 4096, 16, {0}}, {0, 8192, 16, {0}}});
+        loader.release(loader.next().tensor_id);
+        loader.release(loader.next().tensor_id);
+        loader.close();
+        assert(registrations == 1 && releases == 0);
+    }
+
+    // Reusing this larger allocation must not inflate the 16 KiB claim budget.
+    test_staging_claims();
+    assert(registrations == 1 && releases == 0);
+
+    // Hold the read pending. Its allocation alone must trigger the tail
+    // registration and propagate its failure before any copy is submitted.
+    allow_first = false;
+    submissions = 0;
+    Loader loader({"unused"}, 0, 0, 1, 0, capacity, 2 * capacity + 16, capacity, capacity, 2,
+                  Backend::MMAP, {{0, 0, capacity, {0}}});
+    try {
+        loader.next();
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(std::string(error.what()).find("injected registration error") != std::string::npos);
+    }
+    try { loader.close(); } catch (const std::runtime_error&) {}
+    assert(registrations == 2 && releases == 1);
+    unsetenv("INSTANTTENSOR_CACHE_BUFFER");
+    cudaHostRegister_fn = original_register;
+    cudaHostUnregister_fn = original_unregister;
+    cudaGetErrorString_fn = original_error_string;
+}
+
 int main() {
     cuda_binding::lib_handle = reinterpret_cast<void*>(2);
     cudaSetDevice_fn = [](int) { return cudaSuccess; };
@@ -404,6 +467,7 @@ int main() {
         assert(loader.storage_reads() == 2);
     }
     test_staging_claims();
+    test_demand_host_registration();
     inject_error = true;
     Loader loader({"unused"}, 0,0,1,0,16384,24592,12288,4096,2,Backend::MMAP,
                   {{0,0,12288,{0}}});

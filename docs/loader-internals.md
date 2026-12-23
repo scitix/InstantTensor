@@ -102,6 +102,7 @@ flowchart LR
     Loader -->|batch of tensor IDs| IO
     IO -->|whole tensor read| CUDA[CUDA manager]
     CUDA -->|copy job| H2D[H2D / D2D worker]
+    IO -->|host registration request| H2D
     H2D -->|staging release| IO
     H2D -->|GPU completion| CUDA
     CUDA -->|send / receive or put / wait| NCCL[NCCL worker]
@@ -125,7 +126,7 @@ inside the runtime even though their APIs submit asynchronous work.
 | `run_coordinator` | Claims, control-message routing, MSN allocation and distributed completion |
 | `run_storage_io` | Storage reads and staging allocation/reclamation |
 | `run_device_manager` | Final-device allocation, user delivery and forwarding dependencies |
-| `run_staging_to_device_copy` | Local H2D or D2D copies from staging to final tensor storage |
+| `run_staging_to_device_copy` | Host staging registration and local H2D or D2D copies |
 | `run_p2p_transfer` | NCCL send/receive or put/wait between ranks |
 
 Channels name their producer, consumer and payload, such as
@@ -177,9 +178,25 @@ block a producer on an unconsumed result, so releases and close can keep moving.
 
 ## Independent memory pools
 
-The staging pool is pinned host memory for MMAP/AIO/io_uring and GPU memory for
-CUFILE/FGDS. Registration covers a large allocation once; tensors dynamically
-suballocate ranges. Host allocations can retain the existing process-level cache.
+MMAP, AIO and io_uring use a page-aligned host staging pool. The IO worker
+starts with the cached registered prefix and tracks the largest staging end
+offset requested so far. When a nonempty allocation extends past that end,
+IO sends the allocation's end offset to the copy worker before submitting
+reads. Reusing space within the requested prefix sends no additional message.
+
+The copy worker compares each requested end with the prefix already registered
+by `cudaHostRegister`. One 128 MiB registration can cover several requests.
+For a request spanning multiple chunks, the worker registers one chunk per
+iteration and checks the current copy task between registrations. It waits
+for in-flight copies to finish before starting another registration.
+Registration failures propagate through the worker error path.
+
+The optional host buffer cache preserves the registered prefix across opens.
+Reusing a larger allocation keeps its original registration boundaries.
+The staging allocator and claim budget use the current loader's
+`IOContext.staging_size`, even when the cached allocation is larger.
+Releasing the allocation unregisters only the chunks that succeeded.
+CUFILE and FGDS use GPU staging memory and skip host registration.
 
 The final GPU pool consists of b0, b1, and shared capacity. Each reserved region
 fits the largest selected tensor, rounded up to 16 bytes. Best-fit allocation
@@ -248,10 +265,16 @@ rereading that page's prefix. No-progress EOF and negative permanent results
 become errors. Temporary completion failures retry the same slot. cuFile's
 synchronous worker handles partial reads; FGDS similarly retries aligned tails.
 
-Only whole-tensor storage completion enables H2D/D2D. The copy worker slices
-payloads into 16 MiB operations, with two in flight. It reports completion to
-the CUDA manager and returns staging memory to IO only after a CUDA event
-confirms the last copy has finished reading it.
+The IO worker retains `aligned_staging_offset` for reads and reclamation.
+After the whole tensor is ready, it adds the tensor's offset within the first
+file page and passes the result as `StagingCopyTask::logical_staging_offset`.
+
+The copy worker starts H2D/D2D at that offset and slices the payload into
+operations of at most 16 MiB, with up to two in flight. An H2D slice also
+ends at the next host registration boundary, even when both sides are pinned.
+The worker reports completion to the CUDA manager and returns
+staging memory to IO only after a CUDA event confirms the last copy has
+finished reading it.
 
 ## Forwarding and transfer backends
 
