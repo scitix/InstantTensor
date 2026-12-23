@@ -56,7 +56,7 @@ static void test_lazy_connections() {
     Channel<ControlMessage> inbox;
     TCPTransport transport(0, local.fd, magic, endpoints, nullptr, 32768);
     std::vector<int> destinations;
-    std::thread worker([&] { destinations = transport.run(outbox, inbox, [] { assert(false); }, 0); });
+    std::thread worker([&] { destinations = transport.run(outbox, inbox, [](int) { assert(false); }, 0); });
 
     // The first peer delays its handshake. Its FIFO must not stall the second.
     constexpr int count = 4096;
@@ -108,7 +108,7 @@ static void test_claim_frames() {
     std::vector<int64_t> ids(32768);
     std::iota(ids.begin(), ids.end(), 0);
     TCPTransport transport(0, local.fd, magic, endpoints, nullptr, ids.size());
-    std::thread worker([&] { transport.run(outbox, inbox, [] { assert(false); }, 0); });
+    std::thread worker([&] { transport.run(outbox, inbox, [](int) { assert(false); }, 0); });
 
     int sender = local.dial();
     write_record(sender, Hello{magic, 1});
@@ -159,6 +159,27 @@ static void test_claim_frames() {
     }
 }
 
+static void test_remote_failure() {
+    Listener local, remote;
+    std::vector<TCPEndpoint> endpoints{local.endpoint(), remote.endpoint()};
+    ControlOutbox outbox(true);
+    Channel<ControlMessage> inbox;
+    TCPTransport transport(0, local.fd, magic, endpoints, nullptr, 0);
+    int sender = local.dial();
+    write_record(sender, Hello{magic, 1});
+    write_record(sender, ControlMessage{FAILED, 0, 1}.pack());
+
+    // No coordinator consumes the inbox. The TCP worker must report the
+    // failed peer immediately, before the local terminal record is queued.
+    std::vector<int> failures;
+    transport.run(outbox, inbox, [&](int rank) {
+        failures.push_back(rank);
+        if (rank == 1) outbox.push({-1, {FAILED, 0, 0}});
+    }, 0);
+    assert((failures == std::vector<int>{1, 0}));
+    close(sender);
+}
+
 static void test_disconnect() {
     Listener local, remote;
     std::vector<TCPEndpoint> endpoints{local.endpoint(), remote.endpoint()};
@@ -172,7 +193,7 @@ static void test_disconnect() {
         close(fd);
     });
     try {
-        transport.run(outbox, inbox, [] {}, 0);
+        transport.run(outbox, inbox, [](int) {}, 0);
         assert(false);
     } catch (const std::runtime_error &error) {
         assert(std::string(error.what()).find("disconnected") != std::string::npos);
@@ -183,5 +204,6 @@ static void test_disconnect() {
 int main() {
     test_lazy_connections();
     test_claim_frames();
+    test_remote_failure();
     test_disconnect();
 }

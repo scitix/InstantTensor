@@ -3,6 +3,7 @@
 #include <instant_tensor/common.hpp>
 
 #include <instant_tensor/dl_binding/dl_binding_utils.hpp>
+#include <mutex>
 
 #define cudaStreamDefault 0x00
 #define cudaStreamLegacy ((cudaStream_t)0x1)
@@ -61,28 +62,7 @@ inline cudaError_t (*cudaHostRegister_fn)(void* ptr, size_t size, unsigned int f
 inline cudaError_t (*cudaHostUnregister_fn)(void* ptr) = nullptr;
 inline const char* (*cudaGetErrorString_fn)(cudaError_t error) = nullptr;
 
-inline bool init() {
-    if (lib_handle != nullptr) {
-        if (lib_handle == (void*)0x1) return false;
-        return true;
-    }
-
-    // Try CUDA runtime first
-    lib_handle = dl_binding_utils::find_loaded_so("cudart");
-
-    // If CUDA runtime not found, try HIP runtime (for AMD GPUs)
-    if (lib_handle == nullptr) {
-        lib_handle = dl_binding_utils::find_loaded_so("amdhip64");
-        if (lib_handle != nullptr) {
-            is_rocm = true;
-        }
-    }
-
-    if (lib_handle == nullptr) {
-        lib_handle = (void*)0x1;
-        return false;
-    }
-
+inline void resolve_symbols() {
     using dl_binding_utils::resolve_required;
 
     // Try CUDA function names first (cuda* prefix), then HIP names (hip* prefix) as fallback
@@ -103,7 +83,31 @@ inline bool init() {
     cudaHostRegister_fn = resolve_required<decltype(cudaHostRegister_fn)>(lib_handle, {"cudaHostRegister", "hipHostRegister"});
     cudaHostUnregister_fn = resolve_required<decltype(cudaHostUnregister_fn)>(lib_handle, {"cudaHostUnregister", "hipHostUnregister"});
     cudaGetErrorString_fn = resolve_required<decltype(cudaGetErrorString_fn)>(lib_handle, {"cudaGetErrorString", "hipGetErrorString"});
+}
 
+inline bool init() {
+    static std::mutex init_mutex;
+    std::lock_guard lock(init_mutex);
+    if (lib_handle != nullptr) return lib_handle != (void*)0x1;
+
+    lib_handle = dl_binding_utils::find_loaded_so("cudart");
+    if (!lib_handle) {
+        lib_handle = dl_binding_utils::find_loaded_so("amdhip64");
+        is_rocm = lib_handle != nullptr;
+    }
+    if (!lib_handle) {
+        lib_handle = (void*)0x1;
+        return false;
+    }
+
+    try {
+        resolve_symbols();
+    } catch (...) {
+        dlclose(lib_handle);
+        lib_handle = nullptr;
+        is_rocm = false;
+        throw;
+    }
     return true;
 }
 

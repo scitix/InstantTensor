@@ -292,7 +292,14 @@ vector<int> Loader::run_tcp(int listener, int64_t magic, const vector<TCPEndpoin
     size_t max_claim_count = std::min(this->tensors.size(), this->io_context.staging_size / PAGE_SIZE);
     TCPTransport transport(this->rank, listener, magic, endpoints,
                            this->recorder ? &this->recorder->control : nullptr, max_claim_count);
-    return transport.run(this->control_send_queue, this->control_recv_queue, abort, this->tensor_claim_rank());
+    auto on_failure = [this, &abort](int failed_rank) {
+        if (!this->pipeline_failed)
+            this->fail("Distributed tensor loading failed on rank " + std::to_string(failed_rank));
+        // Abort is best effort. Joining the P2P thread here could hang inside a
+        // blocking NCCL call. The borrowed communicator cannot be reused.
+        abort();
+    };
+    return transport.run(this->control_send_queue, this->control_recv_queue, on_failure, this->tensor_claim_rank());
 }
 
 unique_ptr<tracing::Recorder> Loader::take_trace() {
@@ -614,6 +621,9 @@ void Loader::run_p2p_transfer() {
         void *source = static_cast<char*>(this->final_device_buffer) + task.device_offset;
         size_t size = this->tensors[task.tensor_id].size;
         if (queue.recorder) queue.recorder->begin(index, task.tensor_id, task.peer_rank, task.operation_id);
+        // Failure can arrive during polling or tracing. This check narrows the
+        // race with abort but cannot interrupt an NCCL call already in progress.
+        if (this->pipeline_failed) return false;
         if (this->one_sided()) {
             if (task.is_send) NCCL_CHECK(ncclPutSignal(source, size, task.peer_rank, this->transfer_window,
                                                       task.destination_offset, this->communicator, stream));
@@ -971,9 +981,6 @@ void Loader::run_coordinator() {
                 case FINISHED:
                     this->finish_control();
                     return;
-                case FAILED:
-                    this->fail("Distributed tensor loading failed on rank " + std::to_string(control_message.source_rank));
-                    break;
                 default: throw std::logic_error("unknown loader control message");
             }
             made_progress = true;

@@ -5,6 +5,7 @@
 #include <instant_tensor/dl_binding/dl_binding_utils.hpp>
 #include <instant_tensor/dl_binding/cuda_binding.hpp>
 #include <cstddef>
+#include <mutex>
 
 namespace instanttensor {
 namespace nccl_binding {
@@ -54,28 +55,7 @@ inline T resolve_nccl(const std::string& name, bool required = true) {
                     : dl_binding_utils::resolve<T>(lib_handle, name);
 }
 
-inline bool init() {
-    if (lib_handle != nullptr) {
-        if (lib_handle == (void*)0x1) return false;
-        return true;
-    }
-
-    // Try NCCL first (NVIDIA)
-    lib_handle = dl_binding_utils::find_loaded_so("nccl");
-
-    // If NCCL not found, try RCCL (AMD's NCCL for ROCm)
-    if (lib_handle == nullptr) {
-        lib_handle = dl_binding_utils::find_loaded_so("rccl");
-        if (lib_handle != nullptr) {
-            is_rocm = true;
-        }
-    }
-
-    if (lib_handle == nullptr) {
-        lib_handle = (void*)0x1;
-        return false;
-    }
-
+inline void resolve_symbols() {
     // RCCL provides NCCL-compatible API (same function names and signatures), thus we don't need things like "rcclAllGather"
     ncclAllGather_fn = resolve_nccl<decltype(ncclAllGather_fn)>("ncclAllGather");
     ncclCommUserRank_fn = resolve_nccl<decltype(ncclCommUserRank_fn)>("ncclCommUserRank");
@@ -91,7 +71,31 @@ inline bool init() {
     ncclPutSignal_fn = resolve_nccl<decltype(ncclPutSignal_fn)>("ncclPutSignal", false);
     ncclSignal_fn = resolve_nccl<decltype(ncclSignal_fn)>("ncclSignal", false);
     ncclWaitSignal_fn = resolve_nccl<decltype(ncclWaitSignal_fn)>("ncclWaitSignal", false);
+}
 
+inline bool init() {
+    static std::mutex init_mutex;
+    std::lock_guard lock(init_mutex);
+    if (lib_handle != nullptr) return lib_handle != (void*)0x1;
+
+    lib_handle = dl_binding_utils::find_loaded_so("nccl");
+    if (!lib_handle) {
+        lib_handle = dl_binding_utils::find_loaded_so("rccl");
+        is_rocm = lib_handle != nullptr;
+    }
+    if (!lib_handle) {
+        lib_handle = (void*)0x1;
+        return false;
+    }
+
+    try {
+        resolve_symbols();
+    } catch (...) {
+        dlclose(lib_handle);
+        lib_handle = nullptr;
+        is_rocm = false;
+        throw;
+    }
     return true;
 }
 

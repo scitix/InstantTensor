@@ -247,7 +247,7 @@ class TCPTransport {
         if (conn.phase == Phase::SEND && conn.pending.size() == 1) this->flush(conn, false);
     }
 
-    void receive(Connection &conn, Channel<ControlMessage> &inbox, const std::function<void()> &abort) {
+    void receive(Connection &conn, Channel<ControlMessage> &inbox, const std::function<void(int)> &on_failure) {
         // Return to epoll periodically even when a single peer stays readable.
         for (int i = 0; i < 64; ++i) {
             if (!conn.incoming) {
@@ -258,10 +258,7 @@ class TCPTransport {
             auto &ids = message.claimed_tensor_ids;
             if (ids.size() > 1 && !progress(conn, std::span(ids).subspan(1), false)) return;
             if (message.kind == SHUTDOWN || message.kind == FAILED) {
-                if (message.kind == FAILED) {
-                    inbox.push(message);
-                    abort();
-                }
+                if (message.kind == FAILED) on_failure(conn.peer);
                 this->connections.erase(conn.fd);
                 return;
             }
@@ -271,7 +268,7 @@ class TCPTransport {
         }
     }
 
-    void drain(ControlOutbox &outbox, const std::function<void()> &abort) {
+    void drain(ControlOutbox &outbox, const std::function<void(int)> &on_failure) {
         outbox.acknowledge();
         RoutedControlMessage item;
         while (outbox.pop(item)) {
@@ -286,7 +283,7 @@ class TCPTransport {
             this->watch(EPOLL_CTL_DEL, this->listener, 0);
             for (int peer : this->destinations)
                 this->enqueue(this->connections.at(this->outgoing.at(peer)), item.message);
-            if (this->failed) abort();
+            if (this->failed) on_failure(this->rank);
             return;
         }
     }
@@ -302,7 +299,7 @@ public:
     ~TCPTransport() { ::close(this->poll_fd); }
 
     std::vector<int> run(ControlOutbox &outbox, Channel<ControlMessage> &inbox,
-                         const std::function<void()> &abort, int claim_rank) {
+                         const std::function<void(int)> &on_failure, int claim_rank) {
         this->watch(EPOLL_CTL_ADD, outbox.fd(), EPOLLIN);
         this->watch(EPOLL_CTL_ADD, this->listener, EPOLLIN);
         // Every non-root coordinator issues an initial claim. Catch ranks
@@ -320,7 +317,7 @@ public:
             }
             for (int i = 0; i < count; ++i) {
                 int fd = events[i].data.fd;
-                if (fd == outbox.fd()) this->drain(outbox, abort);
+                if (fd == outbox.fd()) this->drain(outbox, on_failure);
                 else if (fd == this->listener) {
                     if (!this->closing) this->accept_connections();
                 } else {
@@ -336,7 +333,7 @@ public:
                             --this->handshakes;
                             this->connections.erase(it);
                         }
-                    } else if (!conn.outgoing) this->receive(conn, inbox, abort);
+                    } else if (!conn.outgoing) this->receive(conn, inbox, on_failure);
                     else if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLIN))
                         throw std::runtime_error("TCP receiver disconnected on rank " + std::to_string(conn.peer));
                     else this->flush(conn, true);

@@ -367,8 +367,11 @@ communicator abort. A successful abort invalidates the RMA window handle.
 If abort fails, close reports the error and retains the registered allocation
 because the window may still be in use.
 
-Detected runtime failures propagate over existing connections and abort the borrowed NCCL
-backend to stop outstanding transfers. The caller's group is then unusable.
+Runtime failures propagate over existing connections. The TCP thread marks the
+pipeline failed before attempting to abort the borrowed NCCL backend. It does
+not wait for the P2P thread, which could be blocked inside NCCL. The P2P
+thread checks for failure before each submission, but abort can still race
+with a call. Treat the process group as unusable after a runtime failure.
 Accepted storage operations are drained before releasing registered memory.
 A socket error or EOF before the terminal record fails the loader. Connection
 setup has a 10-second timeout. The tensor claim rank expects all initial

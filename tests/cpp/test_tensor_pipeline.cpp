@@ -189,6 +189,45 @@ static void test_release_after_close_reclaims_slot() {
     receiver.close();
 }
 
+// Pause polling the first receive. A failure that becomes visible during
+// the poll must prevent submission of the already queued second receive.
+static void test_failure_during_transfer_poll() {
+    static std::atomic<bool> polling{false}, aborted{false};
+    static int receives = 0;
+    ncclRecv_fn = [](void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) {
+        ++receives;
+        return ncclSuccess;
+    };
+    cudaEventQuery_fn = [](cudaEvent_t) {
+        polling = true;
+        while (!aborted) std::this_thread::yield();
+        return cudaErrorNotReady;
+    };
+    Loader receiver({"unused"}, 0, 1, 3, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
+                    std::vector<TensorInfo>(3, {0, 0, 16, {0, 1}}));
+    MockControlTransport transport(receiver);
+    assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
+    transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+    for (int id = 0; id < 2; ++id) {
+        transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
+        assert(transport.pop_outgoing().message.kind == TRANSFER_MSN_REQUEST);
+        transport.push_incoming({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+    }
+    // The device manager handles this request after enqueuing both grants.
+    transport.push_incoming({TRANSFER_REQUEST, 2, 0, 1});
+    assert(transport.pop_outgoing().message.tensor_id == 2);
+    while (!polling) std::this_thread::yield();
+    receiver.fail("injected P2P failure");
+    aborted = true;
+    try {
+        receiver.close(true);
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(std::string(error.what()) == "injected P2P failure");
+    }
+    assert(receives == 1);
+}
+
 // Rank 1 receives from rank 0 and forwards to rank 2. Reverse both control
 // streams and hold each pair of GPU events until both slots are in flight.
 static void test_one_sided_forwarding() {
@@ -480,6 +519,7 @@ int main() {
     assert(aborts > 0 && active == 0);
     test_pipelined_receives();
     test_release_after_close_reclaims_slot();
+    test_failure_during_transfer_poll();
     test_one_sided_forwarding();
     test_failed_rma_teardown(true);
     test_failed_rma_teardown(false);
