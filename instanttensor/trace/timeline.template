@@ -56,14 +56,14 @@ input { width:165px }
 #pagination button,#page { min-height:27px; padding:3px 6px }
 #window { font-size:12px; color:#086e71; background:#e7f5f4; border-radius:5px; padding:5px 8px }
 #brush { fill:#099b9133; stroke:#006e69; stroke-width:2; pointer-events:none }
+#rowBrush { position:absolute; inset-block:0; background:#099b9133; border-inline:2px solid #006e69; pointer-events:none }
 .dot { display:inline-block; width:9px; height:9px; margin-right:4px; border-radius:2px }
 #count { background:#ecf5f6; color:#086e71; border-radius:6px; padding:4px 8px; font-size:12px }
 svg { display:block; width:100%; min-width:0; overflow:hidden }
 svg text { font:11px system-ui; fill:#50697d }
-#overview,#overviewTicks { touch-action:pan-y; cursor:crosshair }
+#overview,#overviewTicks,#axis,.item svg { touch-action:pan-y; cursor:crosshair; user-select:none }
 #overviewData :is(path,rect) { vector-effect:non-scaling-stroke }
 #overviewTicks { height:28px }
-#axis { touch-action:none; cursor:crosshair }
 #scale,.item { display:grid; grid-template-columns:var(--column) minmax(0,1fr); align-items:center }
 #scale { position:relative; background:#f4f8fa; padding:0; border-top:1px solid var(--line) }
 #scale span { padding-left:14px }
@@ -133,16 +133,18 @@ footer { margin:18px 0 36px; overflow-wrap:anywhere }
 <main>
 <section class="panel">
 <div class="row between pad"><h2 id="summary"></h2><span id="stats" class="note"></span></div>
-<div id="overviewScroll"><svg id="overview" aria-label="Timeline overview. Pinch or drag to zoom."></svg></div>
+<div id="overviewScroll"><svg id="overview" aria-label="Timeline overview. Scroll horizontally to pan. Pinch or drag to zoom."></svg></div>
 <svg id="overviewTicks" aria-label="Visible time in milliseconds"></svg>
-<div class="row between pad note"><span id="hint"></span><span>Pinch or drag to zoom · Double-click to reset</span></div>
+<div class="row between pad note"><span id="hint"></span><span>Swipe sideways to pan · Pinch or drag to zoom · Double-click to reset</span></div>
 </section>
 <details class="panel pad note"><summary>Configuration and timing details</summary>
 <div id="config"></div>
 <p>Times are in milliseconds relative to the earliest trace start, after metadata preparation and communicator setup.
-With all operations selected, the overview counts local tensors from staging allocation and remote tensors from receive allocation until device slot release.
-Staging and Device slot count only live allocations in the selected pool. Payload sums tensor sizes. Allocated includes alignment padding and the minimum allocation for empty tensors.
-IO spans run from first chunk submission to final completion observation, including retries. Synchronous backends also show worker execution.</p>
+With all operations selected, the overview counts local tensors from staging allocation and remote tensors from receive allocation until the loader releases device memory.
+<b>In staging</b> and <b>On device</b> track buffer space from allocation to release. <b>Ready</b> marks when the tensor can be used.
+Payload sums tensor sizes. Allocated includes alignment padding and the minimum allocation for empty tensors.</p>
+<p>IO depth counts in-flight chunks on each rank from first submission until the loader observes completion, including retries.
+The bars below the curve show each tensor's full IO span. Synchronous backends also show worker execution in the chunk details.</p>
 <p>GPU intervals use timing events on the operation stream. Their position on the host clock is estimated from submission and completion bounds.
 NCCL intervals include waits for peers. Control timestamps mark the send interval and complete record reception, or local routing and dispatch.
 The task pool manager assigns tensors on rank 0. Two-sided transfers use the last rank as the MSN manager.
@@ -175,8 +177,8 @@ With copy=True the loader can release its buffer before user consumption. Shaded
 <div class="divider" id="splitter" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Tensor column width"
      title="Drag to resize the tensor column. Double-click to reset."></div></div>
 </div>
-<div id="body"><div id="rows"></div><div class="divider" aria-hidden="true"></div></div>
-<div class="pad"><small>Click a tensor to inspect its events.</small></div>
+<div id="body"><div id="rows"></div><div id="rowBrush" hidden></div><div class="divider" aria-hidden="true"></div></div>
+<div class="pad"><small>Click a tensor to inspect its events. Both timelines use the same pan and zoom gestures.</small></div>
 </section>
 <footer id="session" class="note"></footer>
 </main>
@@ -209,10 +211,11 @@ function metric(label, value) {
 const oneSided=data.ranks[0].transfer_backend==='NCCL_ONE_SIDED';
 if(oneSided)$('sort').querySelector('[value="msn"]').remove();
 const kinds = {
-    stage:['Staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
+    stage:['In staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
     send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
     put:['NCCL PutSignal','#7345b6'],wait:['NCCL WaitSignal','#9a5ace'],
-    ready:['Ready','#455787'],user:['User consumption','#df6226'],device:['Device slot','#99aebe'],
+    ready:['Ready','#455787'],user:['User consumption','#df6226'],device:['On device','#ad91db'],
+    worker:['IO worker','#004e47'],
     tx:['Control TX','#c18700'],rx:['Control RX','#d34376']
 };
 const managers = {
@@ -313,7 +316,7 @@ $('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')
 $('metrics').innerHTML = metric('Unique payload', bytes(data.rows.reduce((n,t)=>n+t.size,0)))+
     metric('Transfers',data.rows.reduce((n,t)=>n+t.gpu.filter(op=>op.kind==='send'||op.kind==='put').length,0))+
     metric('Session span',fmt(maxTime,2)+' ms');
-$('config').innerHTML = table(['Rank','Host','Device','IO backend','Transfer backend','IO depth','Chunk','Staging','Device pool','Copy','Open to close (ms)'],
+$('config').innerHTML = table(['Rank','Host','Device','IO backend','Transfer backend','IO depth','Chunk','Staging pool','Device pool','Copy','Open to close (ms)'],
     data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.transfer_backend??"NCCL_TWO_SIDED",r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
         bytes(r.device_buffer_size),r.copy,fmt(r.stop-r.start)]));
 if (data.rows.some(row=>row.owner===0&&!row.messages.some(m=>m.sender==='pool'))) {
@@ -398,6 +401,11 @@ function stepPlot(track,key,bottom,peak,color) {
 let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,current=-1;
 let filtered=[],visible=[],overviewTracks=[];
 const isMemory=op=>op==='stage'||op==='device';
+const hasUsage=op=>isMemory(op)||op==='io';
+function ioDepth(rank,count) {
+    const limit=data.ranks[rank].io_depth;
+    return limit==null?String(count):count+' / '+limit;
+}
 const allOps=()=>selectedOps.size===operationOptions.size;
 const pageSize=100;
 function selectRows() {
@@ -454,6 +462,13 @@ function buildOverviewTracks() {
         if(!track.op)continue;
         const {rank,op,items}=track;
         const config=data.ranks[rank];
+        if(op==='io') {
+            // Each tensor contributes one IO bar, but each outstanding chunk
+            // occupies its own slot, including time spent waiting to retry.
+            const chunks=items.flatMap(([row])=>row.reads.map(([,,a,b])=>[a,b]));
+            Object.assign(track,channelStats(chunks));
+            continue;
+        }
         const alignment=op==='stage'?config?.page_size:config?.tensor_alignment;
         const intervals=items.map(([row,[,,a,b]])=>{
             if(!isMemory(op))return [a,b];
@@ -478,10 +493,14 @@ function overviewLabel() {
     const title=oneOp?channelNames.get(first.op):allOps()?'All operations':'Selected operations';
     $('summary').textContent=(selectedRanks.size===1?laneName(first.rank)+' · ':'')+title;
     const memory=overviewTracks.filter(t=>isMemory(t.op));
-    $('hint').textContent=memory.length?'Hover for live tensor counts and byte totals. '+(memory.every(t=>t.hasAllocation)?
-        'Allocated bytes include padding.':'Older traces without alignment data show payload bytes.'):
-        'Each bar is an event. Click to inspect a tensor.';
-    if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length?'Session peaks and coverage':'Session coverage per lane');
+    const showIO=overviewTracks.some(t=>t.op==='io');
+    const metrics=[];
+    if(showIO)metrics.push('IO depth');
+    if(memory.length)metrics.push('live tensor counts and bytes');
+    let hint=metrics.length?'Hover for '+metrics.join(', ')+'.':'Each bar is an event. Click to inspect a tensor.';
+    if(memory.length)hint+=memory.every(t=>t.hasAllocation)?' Allocated bytes include padding.':' Older traces without alignment data show payload bytes.';
+    $('hint').textContent=hint;
+    if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length||showIO?'Session peaks and coverage':'Session coverage per lane');
     else if(!first.peak)$('stats').textContent=first.items.length?first.items.length+' markers':'No events';
     else $('stats').textContent=fmt(first.covered)+' ms covered · '+fmt(100*first.covered/maxTime,1)+'% of session · peak '+first.peak;
 }
@@ -495,7 +514,7 @@ function renderOverview() {
     for(const track of overviewTracks) {
         const {op}=track;
         track.top=height;
-        height+=isMemory(op)?104:op?48:43;
+        height+=isMemory(op)?104:op==='io'?64:op?48:43;
         track.bottom=height;
         if(!scales.has(op))scales.set(op,{count:1,bytes:1});
         const scale=scales.get(op);
@@ -524,31 +543,36 @@ function renderOverview() {
             plots+=stepPlot(local,'count',y+38,scale.count,'#008778')+stepPlot(remote,'count',y+38,scale.count,'#7345b6');
             continue;
         }
-        const memory=isMemory(op);
+        const memory=isMemory(op),usage=hasUsage(op);
+        if(usage) {
+            const peak=memory?'Peak '+track.peak+' tensors':'Peak depth '+ioDepth(track.rank,track.peak);
+            svg+=svgText(12,y+16,label+' · '+channelNames.get(op))+svgText(12,y+32,peak);
+            svg+=svgLine(labelWidth,y+37,labelWidth+w,y+37,'#dde6ed');
+            plots+=stepPlot(track,'count',y+37,scale.count,op==='device'?kinds.send[1]:kinds.io[1]);
+        }
         if(memory) {
             const peakBytes=track.hasAllocation?track.peakAllocated:track.peakPayload;
-            svg+=svgText(12,y+16,label+' · '+channelNames.get(op))+svgText(12,y+32,'Peak '+track.peak+' tensors');
             svg+=svgText(12,y+56,track.hasAllocation?'Allocated bytes':'Payload bytes')+svgText(12,y+72,'Peak '+bytes(peakBytes));
-            svg+=svgLine(labelWidth,y+37,labelWidth+w,y+37,'#dde6ed')+svgLine(labelWidth,y+77,labelWidth+w,y+77,'#dde6ed');
-            plots+=stepPlot(track,'count',y+37,scale.count,'#008778');
+            svg+=svgLine(labelWidth,y+77,labelWidth+w,y+77,'#dde6ed');
             plots+=stepPlot(track,track.hasAllocation?'allocated':'payload',y+77,scale.bytes,'#2074cf');
         }
         const coverage=!track.items.length?'No events':track.peak?fmt(100*track.covered/maxTime,1)+'% covered':track.items.length+' markers';
-        if(!memory)svg+=svgText(12,y+18,managers[track.rank]?label:label+' · '+channelNames.get(op));
-        svg+=svgText(12,y+(memory?96:34),coverage);
+        if(!usage)svg+=svgText(12,y+18,managers[track.rank]?label:label+' · '+channelNames.get(op));
+        svg+=svgText(12,track.bottom-(usage?8:14),coverage);
+        const barTop=usage?track.bottom-21:y+9;
         for(const [row,e] of track.items) {
             const [,k,a,b]=e;
-            const [dy,h]=eventBand(k,memory?14:30);
+            const [dy,h]=eventBand(k,usage?14:30);
             // Keep markers and very short events visible at every zoom level.
             const color=kinds[k][1];
-            plots+='<rect x="'+a+'" y="'+(y+(memory?83:9)+dy+.75)+'" width="'+Math.max(b-a,.000001)+
+            plots+='<rect x="'+a+'" y="'+(barTop+dy+.75)+'" width="'+Math.max(b-a,.000001)+
                 '" height="'+(h-1.5)+'" fill="'+color+'" stroke="'+color+'" stroke-width="1.5" data-id="'+row.id+
                 '" data-tip="'+escapeHTML(row.name+'\n'+eventTip(e))+'"/>';
         }
     }
     svg+='<clipPath id="plotClip"><rect x="'+labelWidth+'" width="'+w+'" height="'+height+'"/></clipPath>'+
          '<g clip-path="url(#plotClip)"><g id="overviewData">'+plots+'</g></g>';
-    if(scales.has('stage')||scales.has('device'))
+    if(overviewTracks.some(t=>hasUsage(t.op)))
         svg+='<line id="usageCursor" y1="0" y2="'+height+'" stroke="#173f60" visibility="hidden" pointer-events="none"/>';
     el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="1" height="'+(height-2)+'"/>';
 }
@@ -556,6 +580,7 @@ function renderOverview() {
 function eventBand(kind,height) {
     if(kind==='tx')return [0,height/2];
     if(kind==='rx')return [height/2,height/2];
+    if(kind==='worker')return [height/4,height/2];
     return [0,height];
 }
 function messageLinks(messages,x,top,height) {
@@ -663,7 +688,7 @@ function diagram(lanes,messages=[]) {
         for(const [k,a,b,tip] of events) {
             const [dy,h]=eventBand(k,14);
             svg+=rect(scale(Math.min(a,b)),y+4+dy,Math.abs(scale(b)-scale(a)),h,kinds[k][1],
-                tip ?? name+'\n'+fmt(a,5)+' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
+                tip ?? name+' · '+kinds[k][0]+'\n'+fmt(a,5)+' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
         }
     });
     svg+=messageLinks(messages,scale,r=>controlY.get(r),14);
@@ -747,17 +772,18 @@ function inspect(index) {
             return ['R'+r,...[dev[2],event('ready')[2],user[2],user[4],user[3],dev[3]].map(v=>fmt(v,5))];
         }));
     if(row.reads.length) {
-        html+='<h3>IO chunks</h3><p class="note">Gray shows submission to completion. Green shows synchronous worker time when available.</p>';
-        html+=diagram(row.reads.map(([,n,a,b,c,d],i)=>['#'+i+' · '+bytes(n),c==null?[['device',a,b]]:[['device',a,b],['io',c,d]]]));
+        html+='<h3>IO chunks</h3><p class="note">Each bar spans submission to observed completion. A darker stripe shows synchronous worker time when available.</p>';
+        html+=diagram(row.reads.map(([,n,a,b,c,d],i)=>['#'+i+' · '+bytes(n),c==null?[['io',a,b]]:[['io',a,b],['worker',c,d]]]));
         html+='<details><summary class="pad">Chunk timestamps</summary>'+table(
             ['File offset (B)','Bytes','Submitted','Worker start','Worker stop','Completion','Elapsed (μs)'],
             row.reads.map(([offset,n,a,b,c,d])=>[offset,n,fmt(a,5),fmt(c,5),fmt(d,5),fmt(b,5),fmt(1000*(b-a),2)]))+'</details>';
     }
     $('detail').innerHTML=html;
 }
-let zoomFrame;
+let zoomFrame,pendingInspect;
 const clampSpan=span=>Math.min(maxTime,Math.max(.001,span));
 function range(a,b,animate=false) {
+    clearTimeout(pendingInspect);
     const span=clampSpan(b-a);
     lo=Math.max(0,Math.min(a,maxTime-span));
     hi=lo+span;
@@ -782,18 +808,10 @@ function openRow(id) {
     if(id==null)return;
     inspect(visible.findIndex(t=>t.row.id===+id));
 }
-$('rows').onmousemove=e=>{
-    const row=e.target.closest('.item');
-    if(!row)return hide();
-    const x=e.clientX-$('axis').getBoundingClientRect().left;
-    if(x<0)return hide();
-    const cursor=$('cursor');
-    cursor.hidden=false;
-    cursor.style.left=(labelWidth+x)+'px';
-    hint(e,row.querySelector('b').textContent+' · '+fmt(lo+(hi-lo)*x/width,4)+' ms\n'+(e.target.dataset.tip||'Click to inspect'));
+// Names and keyboard activation open immediately. Plot clicks also support double-click to reset.
+$('rows').onclick=e=>{
+    if(!e.detail||!e.target.closest('svg'))openRow(e.target.closest('.item')?.dataset.id);
 };
-$('rows').onmouseleave=hide;
-$('rows').onclick=e=>openRow(e.target.closest('.item')?.dataset.id);
 $('rows').onkeydown=e=>{
     if(e.key==='Enter'||e.key===' '){e.preventDefault();e.target.click()}
 };
@@ -843,10 +861,25 @@ $('splitter').onkeydown=e=>{
         setColumnWidth(labelWidth+(e.key==='ArrowRight'?10:-10));
     }
 };
-for(const id of ['overview','overviewTicks','axis']) {
+function showSelection(left,right) {
+    const w=$('overview').clientWidth-labelWidth;
+    const brush=$('brush'),rows=$('rowBrush');
+    brush.setAttribute('x',labelWidth+w*left);
+    brush.setAttribute('width',w*(right-left));
+    brush.setAttribute('visibility','visible');
+    rows.style.left=(labelWidth+width*left)+'px';
+    rows.style.width=width*(right-left)+'px';
+    rows.hidden=false;
+}
+function clearSelection() {
+    $('brush').setAttribute('visibility','hidden');
+    $('rowBrush').hidden=true;
+    hide();
+}
+for(const id of ['overview','overviewTicks','axis','rows']) {
     const el=$(id);
     let start=null,target=null,gestureScale=null;
-    const span=()=>id==='axis'?width:$('overview').clientWidth-labelWidth;
+    const span=()=>(id==='axis'||id==='rows')?width:$('overview').clientWidth-labelWidth;
     const pos=e=>Math.max(0,Math.min(span(),e.clientX-$('axis').getBoundingClientRect().left));
     const time=x=>lo+x/span()*(hi-lo);
     function zoomAt(e,factor) {
@@ -855,14 +888,18 @@ for(const id of ['overview','overviewTicks','axis']) {
         const left=lo+fraction*(hi-lo-next);
         range(left,left+next,true);
     }
-    // Trackpad pinch arrives as Ctrl+wheel in Chromium/Firefox. Leave
-    // ordinary two-finger scrolling available for navigating long overviews.
+    // Trackpad pinch arrives as Ctrl+wheel in Chromium/Firefox. Only consume
+    // predominantly horizontal scrolls so vertical scrolling remains native.
     el.addEventListener('wheel',e=>{
-        if(!e.ctrlKey)return;
+        if(!e.ctrlKey&&Math.abs(e.deltaX)<=Math.abs(e.deltaY))return;
         e.preventDefault();
         if(gestureScale!==null||start!==null)return;
-        const unit=e.deltaMode===1?16:e.deltaMode===2?el.clientHeight:1;
-        zoomAt(e,Math.exp(e.deltaY*unit*.01));
+        const unit=e.deltaMode===1?16:e.deltaMode===2?span():1;
+        if(e.ctrlKey)zoomAt(e,Math.exp(e.deltaY*unit*.01));
+        else {
+            const shift=(hi-lo)*e.deltaX*unit/span();
+            if(shift>0?hi<maxTime:lo>0)range(lo+shift,hi+shift,true);
+        }
     },{passive:false});
     // Safari reports a cumulative scale for the current gesture.
     el.addEventListener('gesturestart',e=>{e.preventDefault();gestureScale=1});
@@ -875,30 +912,37 @@ for(const id of ['overview','overviewTicks','axis']) {
     el.addEventListener('gestureend',e=>{e.preventDefault();gestureScale=null});
     el.onpointerdown=e=>{
         if(e.button!==0||!e.isPrimary)return;
+        clearTimeout(pendingInspect);
+        if(id==='rows'&&e.clientX<$('axis').getBoundingClientRect().left)return;
         start=pos(e);
-        target=e.target.dataset.id;
+        target=e.target.closest('[data-id]')?.dataset.id;
         el.setPointerCapture(e.pointerId);
+        hide();
     };
     el.onpointermove=e=>{
         const x=pos(e),t=time(x);
         if(start!=null) {
-            const a=time(Math.min(start,x)),b=time(Math.max(start,x));
-            const scale=($('overview').clientWidth-labelWidth)/(hi-lo);
-            $('brush').setAttribute('x',labelWidth+scale*(a-lo));
-            $('brush').setAttribute('width',scale*(b-a));
-            $('brush').setAttribute('visibility','visible');
-            hint(e,fmt(a)+' → '+fmt(b)+' ms');
+            const a=Math.min(start,x),b=Math.max(start,x);
+            showSelection(a/span(),b/span());
+            hint(e,fmt(time(a))+' → '+fmt(time(b))+' ms');
+        } else if(id==='rows') {
+            const row=e.target.closest('.item');
+            if(!row||!e.target.closest('svg'))return hide();
+            const cursor=$('cursor');
+            cursor.hidden=false;
+            cursor.style.left=(labelWidth+x)+'px';
+            hint(e,row.querySelector('b').textContent+' · '+fmt(t,4)+' ms\n'+(e.target.dataset.tip||'Click to inspect'));
         } else if(id==='overview') {
             const y=e.clientY-el.getBoundingClientRect().top;
             const track=overviewTracks.find(track=>y>=track.top&&y<track.bottom);
             if(!track)return hide();
             const stamp=fmt(t,5)+' ms · '+laneName(track.rank);
-            if(!isMemory(track.op))$('usageCursor')?.setAttribute('visibility','hidden');
+            if(!hasUsage(track.op))$('usageCursor')?.setAttribute('visibility','hidden');
             if(!track.op) {
                 hint(e,stamp+' · Local '+usageAt(track.local,t).count+' · Remote '+usageAt(track.remote,t).count);
                 return;
             }
-            if(!isMemory(track.op))return hint(e,e.target.dataset.tip||stamp+' · '+channelNames.get(track.op));
+            if(!hasUsage(track.op))return hint(e,e.target.dataset.tip||stamp+' · '+channelNames.get(track.op));
             const {count,payload,allocated}=usageAt(track,t);
             const cursor=$('usageCursor');
             cursor.setAttribute('x1',labelWidth+x);
@@ -906,6 +950,7 @@ for(const id of ['overview','overviewTicks','axis']) {
             cursor.setAttribute('visibility','visible');
             const total=n=>n.toLocaleString('en-US')+' B'+(n>=1024?' ('+bytes(n)+')':'');
             const name=e.target.dataset.id!=null?'\n'+e.target.dataset.tip:'';
+            if(track.op==='io')return hint(e,stamp+' · IO depth '+ioDepth(track.rank,count)+name);
             hint(e,stamp+' · '+channelNames.get(track.op)+' · '+count+(count===1?' tensor':' tensors')+
                 '\nPayload · '+total(payload)+(track.hasAllocation?'\nAllocated · '+total(allocated):'')+name);
         } else hint(e,e.target.dataset.tip||fmt(t,4)+' ms');
@@ -914,12 +959,13 @@ for(const id of ['overview','overviewTicks','axis']) {
         if(start==null)return;
         const a=start,b=pos(e);
         start=null;
-        hide();
-        $('brush').setAttribute('visibility','hidden');
+        clearSelection();
         if(Math.abs(a-b)>4)range(time(Math.min(a,b)),time(Math.max(a,b)));
-        else openRow(target);
+        else if(target!=null)pendingInspect=setTimeout(openRow,250,target);
     };
-    el.onpointercancel=()=>{start=null;hide();$('brush').setAttribute('visibility','hidden')};
+    el.onlostpointercapture=()=>{
+        if(start!=null){start=null;clearSelection()}
+    };
     el.onpointerleave=hide;
     el.ondblclick=()=>range(0,maxTime);
 }

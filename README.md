@@ -319,13 +319,16 @@ lane. Two-sided transfers also have an MSN manager lane. One-sided transfers
 show READY and WRITTEN messages between peers. Each control lane shows TX above RX.
 
 Select any combination of ranks and operations to compare them on a shared
-time axis. Pinch on the overview to zoom around the pointer, or drag across
-the overview or time axis to expand a range. Double-click to reset.
+time axis. On either timeline, swipe horizontally with two fingers to pan,
+pinch to zoom around the pointer, or drag to expand a range. Double-click
+to reset.
 Use **Only** to isolate one item, then check others to add them.
-The **NCCL** checkbox toggles both directions. Hover over **Staging** or
-**Device slot** to see live tensor counts, payload bytes and allocated bytes
-including padding. Click a tensor to inspect its filename, chunks, transfers and the
-physical ranks behind each message.
+The **NCCL** checkbox toggles both directions. Hover over **IO** to see
+each rank's in-flight chunk count and configured depth. **In staging** and
+**On device** track buffer occupancy from allocation to release. Hover to
+see tensor counts, payload bytes and allocated bytes including padding.
+**Ready** marks when the tensor can be used. Click a tensor to inspect its
+filename, chunks, transfers and the physical ranks behind each message.
 
 Tracing adds timing events and retains records until close. Leave it disabled
 for throughput benchmarks. Traces include tensor names, sizes, source file
