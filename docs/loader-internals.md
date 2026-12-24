@@ -66,10 +66,14 @@ If eligible work remains, the first tensor is always granted, even with a
 zero budget. The batch stops before the next tensor that would exceed the
 budget, preserving the scheduling order. An empty response signals exhaustion.
 
-Each rank has at most one outstanding claim. IO allocates staging ranges in
-batch order and requests the next batch once the last allocation succeeds.
-If free space is fragmented, IO continues processing completions and releases
-until the next tensor fits in a contiguous range.
+Each rank has at most one outstanding claim. IO reserves staging in batch
+order when a read slot is available for the first chunk. Retries take priority.
+After submitting the last chunk, IO can start the next tensor while earlier
+reads are still in flight. Empty tensors skip the read and complete on allocation.
+IO requests the next batch as soon as it allocates the last tensor in the
+current batch, then dequeues the reply when it needs another tensor.
+If free space is fragmented, IO continues processing completions and
+releases until the next tensor fits in a contiguous range.
 
 For comparisons, `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY=SIZE` disables
 preassignment and uses descending size buckets for eligible tasks.

@@ -204,6 +204,27 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_staging_waits_for_first_read_slot(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    page = os.sysconf('SC_PAGE_SIZE')
+    path = str(tmp_path / 'weights.safetensors')
+    tensors = {f't{i}': torch.full((4 * page,), i, dtype=torch.uint8) for i in range(3)}
+    save_file(tensors, path)
+    monkeypatch.setenv('INSTANTTENSOR_TRACE_DIR', str(tmp_path))
+    # All tensors fit in one batch, but only one chunk can be in flight.
+    with safe_open(path, 'pt', 0, backend=Backend.MMAP, chunk_size=page, io_depth=1,
+                   staging_buffer_size=16 * page, device_buffer_size=16 * page) as loader:
+        for name, tensor in loader.tensors():
+            assert torch.equal(tensor.cpu(), tensors[name])
+
+    rows = sorted(collect(tmp_path / loader.trace.session)['rows'], key=lambda row: row['stage'])
+    assert len(rows) == len(tensors)
+    for previous, current in zip(rows, rows[1:]):
+        assert max(read[3] for read in previous['reads']) <= current['stage']
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_multifile_trace_filenames(tmp_path, monkeypatch):
     from safetensors.torch import save_file
 

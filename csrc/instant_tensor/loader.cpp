@@ -367,7 +367,7 @@ void Loader::run_storage_io() {
     auto &context = this->io_context;
     BufferAllocator staging_allocator(context.staging_size, PAGE_SIZE);
     std::map<size_t, TensorReadState> tensor_read_states;
-    std::deque<size_t> tensors_awaiting_read_submission;
+    auto submitting_tensor = tensor_read_states.end();
     vector<int64_t> claim_batch;
     size_t next_claim_index = 0;
     bool claims_exhausted = false;
@@ -385,6 +385,58 @@ void Loader::run_storage_io() {
     auto publish_io_completion = [&](size_t tensor_id, size_t aligned_staging_offset) {
         size_t logical_staging_offset = aligned_staging_offset + this->tensors[tensor_id].file_offset % PAGE_SIZE;
         this->io_completion_queue.push({tensor_id, logical_staging_offset, 0});
+    };
+    auto allocate_next_tensor = [&]() {
+        if (next_claim_index == claim_batch.size()) {
+            if (!this->coordinator_to_io_claim_batches.pop(claim_batch)) return false;
+            next_claim_index = 0;
+            if (claim_batch.empty()) {
+                claims_exhausted = true;
+                return false;
+            }
+        }
+        size_t tensor_id = claim_batch[next_claim_index];
+        size_t padded_read_size = this->tensors[tensor_id].padded_read_size();
+        // Leave the batch head in place until a contiguous range is available.
+        auto aligned_staging_offset = staging_allocator.allocate(padded_read_size);
+        if (!aligned_staging_offset) return false;
+        if (this->recorder) this->recorder->io.mark("stage", tensor_id, *aligned_staging_offset, padded_read_size);
+        size_t staging_end = *aligned_staging_offset + padded_read_size;
+        if (this->uses_host_staging && padded_read_size && staging_end > requested_registration_end) {
+            requested_registration_end = staging_end;
+            this->io_to_h2d_registration_requests.push(staging_end);
+        }
+        auto state = tensor_read_states.emplace(tensor_id, TensorReadState{*aligned_staging_offset, padded_read_size}).first;
+        if (padded_read_size) submitting_tensor = state;
+        else publish_io_completion(tensor_id, *aligned_staging_offset);
+        // Overlap the next claim with reads for the last tensor in this batch.
+        if (++next_claim_index == claim_batch.size()) request_batch();
+        return true;
+    };
+    auto prepare_read_slot = [&]() {
+        auto &[tensor_id, tensor_read_state] = *submitting_tensor;
+        const auto &tensor = this->tensors[tensor_id];
+        int slot_id = free_slot_ids.back();
+        free_slot_ids.pop_back();
+        size_t aligned_file_offset = ROUND_DOWN(tensor.file_offset, PAGE_SIZE) + tensor_read_state.submitted_read_bytes;
+        size_t aligned_chunk_size = std::min(context.chunk_size,
+            tensor_read_state.padded_read_size - tensor_read_state.submitted_read_bytes);
+        size_t file_size = static_cast<size_t>(context.file_info[tensor.file_index].size);
+        size_t logical_chunk_size = std::min(aligned_chunk_size, file_size - aligned_file_offset);
+        context.chunks[slot_id] = Chunk{
+            .aligned_size = aligned_chunk_size,
+            .logical_size = logical_chunk_size,
+            .file_index = tensor.file_index,
+            .file_offset = aligned_file_offset,
+            .staging_buffer_offset = tensor_read_state.aligned_staging_offset + tensor_read_state.submitted_read_bytes,
+        };
+        if (this->recorder) this->recorder->read_timings[slot_id] = {tracing::now()};
+        tensor_id_by_slot_id[slot_id] = tensor_id;
+        tensor_read_state.submitted_read_bytes += aligned_chunk_size;
+        ++tensor_read_state.pending_chunk_count;
+        if (tensor_read_state.submitted_read_bytes == tensor_read_state.padded_read_size)
+            submitting_tensor = tensor_read_states.end();
+        return slot_id;
     };
     auto finish_slot = [&](int slot_id) {
         size_t tensor_id = tensor_id_by_slot_id[slot_id];
@@ -415,60 +467,15 @@ void Loader::run_storage_io() {
                 tensor_read_states.erase(tensor_id);
                 made_progress = true;
             }
-            if (!claims_exhausted && claim_batch.empty() && this->coordinator_to_io_claim_batches.pop(claim_batch)) {
-                claims_exhausted = claim_batch.empty();
-                next_claim_index = 0;
-                made_progress = true;
-            }
-            if (!claim_batch.empty()) {
-                tensor_id = claim_batch[next_claim_index];
-                size_t padded_read_size = this->tensors[tensor_id].padded_read_size();
-                // Free bytes may be fragmented. Keep the current ID at the
-                // head until a contiguous allocation succeeds.
-                if (auto aligned_staging_offset = staging_allocator.allocate(padded_read_size)) {
-                    if (this->recorder) this->recorder->io.mark("stage", tensor_id, *aligned_staging_offset, padded_read_size);
-                    size_t staging_end = *aligned_staging_offset + padded_read_size;
-                    if (this->uses_host_staging && padded_read_size && staging_end > requested_registration_end) {
-                        requested_registration_end = staging_end;
-                        this->io_to_h2d_registration_requests.push(staging_end);
-                    }
-                    tensor_read_states.emplace(tensor_id, TensorReadState{*aligned_staging_offset, padded_read_size});
-                    if (padded_read_size) tensors_awaiting_read_submission.push_back(tensor_id);
-                    else publish_io_completion(tensor_id, *aligned_staging_offset);
-                    if (++next_claim_index == claim_batch.size()) {
-                        claim_batch.clear();
-                        request_batch();
-                    }
-                    made_progress = true;
-                }
-            }
             std::optional<int> slot_id;
             if (!slot_ids_to_retry.empty()) {
                 slot_id = slot_ids_to_retry.front();
                 slot_ids_to_retry.pop_front();
-            } else if (!free_slot_ids.empty() && !tensors_awaiting_read_submission.empty()) {
-                tensor_id = tensors_awaiting_read_submission.front();
-                auto &tensor_read_state = tensor_read_states.at(tensor_id);
-                const auto &tensor = this->tensors[tensor_id];
-                slot_id = free_slot_ids.back();
-                free_slot_ids.pop_back();
-                size_t aligned_file_offset = ROUND_DOWN(tensor.file_offset, PAGE_SIZE) + tensor_read_state.submitted_read_bytes;
-                size_t aligned_chunk_size = std::min(context.chunk_size,
-                    tensor_read_state.padded_read_size - tensor_read_state.submitted_read_bytes);
-                size_t file_size = static_cast<size_t>(context.file_info[tensor.file_index].size);
-                size_t logical_chunk_size = std::min(aligned_chunk_size, file_size - aligned_file_offset);
-                context.chunks[*slot_id] = Chunk{
-                    .aligned_size = aligned_chunk_size,
-                    .logical_size = logical_chunk_size,
-                    .file_index = tensor.file_index,
-                    .file_offset = aligned_file_offset,
-                    .staging_buffer_offset = tensor_read_state.aligned_staging_offset + tensor_read_state.submitted_read_bytes,
-                };
-                if (this->recorder) this->recorder->read_timings[*slot_id] = {tracing::now()};
-                tensor_id_by_slot_id[*slot_id] = tensor_id;
-                tensor_read_state.submitted_read_bytes += aligned_chunk_size;
-                ++tensor_read_state.pending_chunk_count;
-                if (tensor_read_state.submitted_read_bytes == tensor_read_state.padded_read_size) tensors_awaiting_read_submission.pop_front();
+            } else if (!free_slot_ids.empty()) {
+                // Reserve staging only when we can submit the tensor's first chunk.
+                if (submitting_tensor == tensor_read_states.end() && !claims_exhausted)
+                    made_progress |= allocate_next_tensor();
+                if (submitting_tensor != tensor_read_states.end()) slot_id = prepare_read_slot();
             }
             if (slot_id) {
                 auto result = context.io_backend->start_read_chunk(*slot_id);
