@@ -99,18 +99,18 @@ class TCPTransport {
             throw std::system_error(errno, std::generic_category(), "TCP epoll_ctl");
     }
 
-    static sockaddr_storage address(const TCPEndpoint &endpoint, bool local) {
+    static sockaddr_storage address(const TCPEndpoint &endpoint) {
         auto &[ip, port] = endpoint;
         sockaddr_storage storage{};
         if (ip.find(':') == std::string::npos) {
             auto &addr = reinterpret_cast<sockaddr_in&>(storage);
             addr.sin_family = AF_INET;
-            addr.sin_port = local ? 0 : htons(port);
+            addr.sin_port = htons(port);
             if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) throw std::invalid_argument("Invalid IPv4 address");
         } else {
             auto &addr = reinterpret_cast<sockaddr_in6&>(storage);
             addr.sin6_family = AF_INET6;
-            addr.sin6_port = local ? 0 : htons(port);
+            addr.sin6_port = htons(port);
             if (inet_pton(AF_INET6, ip.c_str(), &addr.sin6_addr) != 1) throw std::invalid_argument("Invalid IPv6 address");
         }
         return storage;
@@ -129,14 +129,12 @@ class TCPTransport {
     Connection &sender(int peer) {
         auto existing = this->outgoing.find(peer);
         if (existing != this->outgoing.end()) return this->connections.at(existing->second);
-        auto remote = address(this->endpoints.at(peer), false);
-        auto local = address(this->endpoints[this->rank], true);
+        auto remote = address(this->endpoints.at(peer));
         auto length = remote.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
         int fd = socket(remote.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) throw std::system_error(errno, std::generic_category(), "TCP socket");
         auto &conn = this->add_socket(fd, peer);
-        if (bind(fd, reinterpret_cast<sockaddr*>(&local), length) < 0)
-            throw std::system_error(errno, std::generic_category(), "TCP bind");
+        // Let Linux select the source IP for this destination, as in the route lookup.
         if (connect(fd, reinterpret_cast<sockaddr*>(&remote), length) < 0 && errno != EINPROGRESS)
             throw std::system_error(errno, std::generic_category(), "TCP connect to rank " + std::to_string(peer));
         this->outgoing.emplace(peer, fd);

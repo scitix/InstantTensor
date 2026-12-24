@@ -94,10 +94,12 @@ closes. Do not run other communication on the group during loading. Normal close
 preserves the group. A runtime abort makes it unusable.
 
 Control messages use TCP connections opened on demand, one per active
-direction. Allow connections on ephemeral ports between workers. Workers can
-use different subnets if each rank has exactly one eligible IP and all use
-the same address family. Otherwise, workers need a common subnet. Use
-`NCCL_SOCKET_IFNAME` and `NCCL_SOCKET_FAMILY` to narrow the candidates.
+direction. Allow connections on ephemeral ports between workers. With one
+eligible IP per rank, the loader uses those addresses directly. Otherwise,
+each rank checks Linux routes by destination IP and the group picks addresses
+reachable from every rank. `NCCL_SOCKET_IFNAME` and `NCCL_SOCKET_FAMILY` filter
+the control channel's listener addresses. Linux selects the source IP for
+each outgoing connection.
 
 Transfers default to `TransferBackend.NCCL_TWO_SIDED` (send/receive).
 To use one-sided writes, import `TransferBackend` from `instanttensor` and pass

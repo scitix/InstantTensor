@@ -11,17 +11,18 @@ using Hello = std::array<int64_t, 2>;
 struct Listener {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     sockaddr_in address{};
+    std::string ip;
 
-    Listener() {
+    explicit Listener(std::string ip = "127.0.0.1") : ip(std::move(ip)) {
         this->address.sin_family = AF_INET;
-        this->address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(inet_pton(AF_INET, this->ip.c_str(), &this->address.sin_addr) == 1);
         socklen_t length = sizeof(this->address);
         assert(bind(this->fd, reinterpret_cast<sockaddr*>(&this->address), length) == 0);
         assert(getsockname(this->fd, reinterpret_cast<sockaddr*>(&this->address), &length) == 0);
         assert(listen(this->fd, 8) == 0);
     }
     ~Listener() { close(this->fd); }
-    TCPEndpoint endpoint() const { return {"127.0.0.1", ntohs(this->address.sin_port)}; }
+    TCPEndpoint endpoint() const { return {this->ip, ntohs(this->address.sin_port)}; }
     int dial() {
         int client = socket(AF_INET, SOCK_STREAM, 0);
         assert(connect(client, reinterpret_cast<sockaddr*>(&this->address), sizeof(this->address)) == 0);
@@ -50,7 +51,7 @@ static void write_record(int fd, const Record &record) {
 }
 
 static void test_lazy_connections() {
-    Listener local, delayed, fast, unused;
+    Listener local("127.0.0.2"), delayed, fast, unused;
     std::vector<TCPEndpoint> endpoints{local.endpoint(), delayed.endpoint(), fast.endpoint(), unused.endpoint()};
     ControlOutbox outbox(true);
     Channel<ControlMessage> inbox;
@@ -63,6 +64,12 @@ static void test_lazy_connections() {
     for (int id = 0; id < count; ++id) outbox.push({1, {TRANSFER_REQUEST, id, 0, 1}});
     outbox.push({2, {TRANSFER_REQUEST, count, 0, 2}});
     int from_fast = fast.accept_sender();
+    // Rank 0 advertises 127.0.0.2 but Linux chooses the source for the
+    // connection to rank 2. The handshake identifies the sender by rank.
+    sockaddr_in sender{};
+    socklen_t length = sizeof(sender);
+    assert(getpeername(from_fast, reinterpret_cast<sockaddr*>(&sender), &length) == 0);
+    assert(sender.sin_addr.s_addr != local.address.sin_addr.s_addr);
     assert((read_record<Hello>(from_fast) == Hello{magic, 0}));
     write_record(from_fast, Hello{magic, 2});
     assert(read_record<ControlPacket>(from_fast)[1] == count);

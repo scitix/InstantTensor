@@ -1,5 +1,5 @@
 """Exchange TCP listeners on the parent group. C++ connects on first send."""
-from ipaddress import ip_address, ip_interface, IPv4Address, IPv6Address
+from ipaddress import ip_address, IPv4Address, IPv6Address
 import os
 import socket
 import struct
@@ -10,6 +10,7 @@ import psutil
 import torch
 import torch.distributed as dist
 
+from . import route
 from .cgroup import gather_records, get_host_boot_id
 
 
@@ -33,7 +34,7 @@ def interface_priority(name):
 def network_interfaces():
     stats = psutil.net_if_stats()
     return [
-        (name, addr.address, addr.netmask)
+        (name, addr.address)
         for name, addresses in psutil.net_if_addrs().items()
         if name in stats and stats[name].isup
         for addr in addresses
@@ -54,7 +55,7 @@ def local_addresses():
     if not pattern:
         interfaces.sort(key=lambda item: interface_priority(item[0]))
     addresses = []
-    for name, text, netmask in interfaces:
+    for name, text in interfaces:
         if pattern:
             matched = name in names if exact else name.startswith(names)
             if matched == exclude:
@@ -65,8 +66,7 @@ def local_addresses():
         # A link-local IPv6 scope ID on one host has no meaning on another.
         if address.is_link_local and (address.version == 6 or not pattern):
             continue
-        prefix = bin(int(ip_address(netmask))).count('1') if netmask else address.max_prefixlen
-        addresses.append(ip_interface((address, prefix)))
+        addresses.append(address)
     return addresses
 
 
@@ -77,57 +77,75 @@ def unique_ip_owners(hosts, ips):
     return all(owners.setdefault(ip, host) == host for host, ip in zip(hosts, ips))
 
 
-def select_subnet(hosts, candidates):
-    # Dict insertion order preserves rank 0's interface preference.
-    for network in candidates[0]:
-        if not all(network in options for options in candidates):
-            continue
-        if unique_ip_owners(hosts, (options[network] for options in candidates)):
-            return network
-    raise RuntimeError("No common TCP subnet across ranks. Check NCCL_SOCKET_IFNAME and NCCL_SOCKET_FAMILY")
+def exchange_routes(group, device, rank, hosts, candidates):
+    # All ranks reduce the same ordered list of IPs in shared address families.
+    families = set.intersection(*({ip.version for ip in addresses} for addresses in candidates))
+    if not families:
+        raise RuntimeError("No common TCP address family across ranks. Check NCCL_SOCKET_FAMILY")
+    candidates = [[ip for ip in addresses if ip.version in families] for addresses in candidates]
+    destinations = list(dict.fromkeys(ip for addresses in candidates for ip in addresses))
+    local_ips = set(candidates[rank])
+    foreign_ips = {ip for host, addresses in zip(hosts, candidates)
+                   if host != hosts[rank] for ip in addresses}
+    world_size = dist.get_world_size(group)
+    error = None
+    try:
+        routes = route.query_routes([ip for ip in destinations if ip not in local_ips])
+        # Our own addresses impose no constraint. A local route to another
+        # host's IP would deliver to this host instead, so reject it.
+        scores = []
+        for ip in destinations:
+            score = route.LOCAL if ip in local_ips else routes[ip]
+            if score == route.LOCAL and ip in foreign_ips:
+                score = route.UNREACHABLE
+            scores.append(score)
+    except Exception as exc:
+        error = exc
+        scores = [route.UNREACHABLE] * len(destinations)
+
+    # Reduce the first failing rank alongside the worst route to each IP.
+    status = rank if error is not None else world_size
+    record = torch.tensor([status, *scores], dtype=torch.int32, device=device)
+    dist.all_reduce(record, op=dist.ReduceOp.MIN, group=group)
+    failed_rank, *scores = record.tolist()
+    if failed_rank != world_size:
+        raise RuntimeError(f"TCP route lookup failed on rank {failed_rank}") from error
+    return route.select_routed_addresses(candidates, dict(zip(destinations, scores)))
 
 
 def exchange_addresses(group, device, rank):
-    # Exchange one candidate IP per subnet before opening any sockets.
-    candidates = {}
     try:
         local = local_addresses()
-        # Count before collapsing multiple IPs on the same subnet.
-        single_candidate = len(local) == 1
-        for address in local:
-            candidates.setdefault(address.network, address.ip)
         magic = int.from_bytes(os.urandom(8), 'big', signed=True) if rank == 0 else 0
         host = uuid.UUID(get_host_boot_id()).bytes
-        record = [magic, *struct.unpack('!qq', host), len(candidates), int(single_candidate)]
-        for network, ip in candidates.items():
-            record.extend((network.version, *struct.unpack('!qq', ip.packed.rjust(16, b'\0')), network.prefixlen))
+        record = [magic, *struct.unpack('!qq', host), len(local)]
+        for ip in local:
+            record.extend((ip.version, *struct.unpack('!qq', ip.packed.rjust(16, b'\0'))))
     except (OSError, RuntimeError, ValueError):
-        record = [0, 0, 0, 0, 0]  # All ranks must still enter the collective.
+        record = [0, 0, 0, 0]  # All ranks must still enter the collective.
 
     rows = gather_records(record, group, device)
-    hosts, addresses = [], []
-    all_single_candidate = True
-    for peer, (_, host_hi, host_lo, count, single_candidate, *values) in enumerate(rows):
+    hosts, candidates = [], []
+    for peer, (_, host_hi, host_lo, count, *values) in enumerate(rows):
         if not count:
             raise RuntimeError(f"No usable TCP address on rank {peer}. Check NCCL_SOCKET_IFNAME and NCCL_SOCKET_FAMILY")
         hosts.append((host_hi, host_lo))
-        all_single_candidate = all_single_candidate and single_candidate
-        options = {}
-        for offset in range(0, count * 4, 4):
-            version, high, low, prefix = values[offset:offset + 4]
+        addresses = []
+        for offset in range(0, count * 3, 3):
+            version, high, low = values[offset:offset + 3]
             packed = struct.pack('!qq', high, low)
-            ip = IPv4Address(packed[-4:]) if version == 4 else IPv6Address(packed)
-            options[ip_interface((ip, prefix)).network] = ip
-        addresses.append(options)
-    if all_single_candidate:
-        ips = [next(iter(options.values())) for options in addresses]
+            addresses.append(IPv4Address(packed[-4:]) if version == 4 else IPv6Address(packed))
+        candidates.append(addresses)
+
+    if all(len(addresses) == 1 for addresses in candidates):
+        ips = [addresses[0] for addresses in candidates]
         if len({ip.version for ip in ips}) != 1:
             raise RuntimeError("TCP addresses must use the same IP family across ranks. Check NCCL_SOCKET_FAMILY")
         if not unique_ip_owners(hosts, ips):
             raise RuntimeError("Different hosts selected the same TCP address. Check NCCL_SOCKET_IFNAME")
         return rows[0][0], ips
-    network = select_subnet(hosts, addresses)
-    return rows[0][0], [options[network] for options in addresses]
+
+    return rows[0][0], exchange_routes(group, device, rank, hosts, candidates)
 
 
 def bootstrap(group, device, rank, world_size):
