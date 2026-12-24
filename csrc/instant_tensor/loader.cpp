@@ -366,8 +366,10 @@ void Loader::run_storage_io() {
     };
     auto &context = this->io_context;
     BufferAllocator staging_allocator(context.staging_size, PAGE_SIZE);
-    std::map<size_t, TensorReadState> tensor_read_states;
-    auto submitting_tensor = tensor_read_states.end();
+    using TensorReadStates = std::map<size_t, TensorReadState>;
+    TensorReadStates tensor_read_states;
+    vector<TensorReadStates::iterator> submitting_tensors;
+    submitting_tensors.reserve(this->max_submitting_tensors);
     vector<int64_t> claim_batch;
     size_t next_claim_index = 0;
     bool claims_exhausted = false;
@@ -388,18 +390,18 @@ void Loader::run_storage_io() {
     };
     auto allocate_next_tensor = [&]() {
         if (next_claim_index == claim_batch.size()) {
-            if (!this->coordinator_to_io_claim_batches.pop(claim_batch)) return false;
+            if (!this->coordinator_to_io_claim_batches.pop(claim_batch)) return tensor_read_states.end();
             next_claim_index = 0;
             if (claim_batch.empty()) {
                 claims_exhausted = true;
-                return false;
+                return tensor_read_states.end();
             }
         }
         size_t tensor_id = claim_batch[next_claim_index];
         size_t padded_read_size = this->tensors[tensor_id].padded_read_size();
         // Leave the batch head in place until a contiguous range is available.
         auto aligned_staging_offset = staging_allocator.allocate(padded_read_size);
-        if (!aligned_staging_offset) return false;
+        if (!aligned_staging_offset) return tensor_read_states.end();
         if (this->recorder) this->recorder->io.mark("stage", tensor_id, *aligned_staging_offset, padded_read_size);
         size_t staging_end = *aligned_staging_offset + padded_read_size;
         if (this->uses_host_staging && padded_read_size && staging_end > requested_registration_end) {
@@ -407,14 +409,12 @@ void Loader::run_storage_io() {
             this->io_to_h2d_registration_requests.push(staging_end);
         }
         auto state = tensor_read_states.emplace(tensor_id, TensorReadState{*aligned_staging_offset, padded_read_size}).first;
-        if (padded_read_size) submitting_tensor = state;
-        else publish_io_completion(tensor_id, *aligned_staging_offset);
         // Overlap the next claim with reads for the last tensor in this batch.
         if (++next_claim_index == claim_batch.size()) request_batch();
-        return true;
+        return state;
     };
-    auto prepare_read_slot = [&]() {
-        auto &[tensor_id, tensor_read_state] = *submitting_tensor;
+    auto prepare_read_slot = [&](auto selected) {
+        auto &[tensor_id, tensor_read_state] = **selected;
         const auto &tensor = this->tensors[tensor_id];
         int slot_id = free_slot_ids.back();
         free_slot_ids.pop_back();
@@ -434,8 +434,10 @@ void Loader::run_storage_io() {
         tensor_id_by_slot_id[slot_id] = tensor_id;
         tensor_read_state.submitted_read_bytes += aligned_chunk_size;
         ++tensor_read_state.pending_chunk_count;
+        // Only the submission position is freed here. The read state survives
+        // pending chunks, retries and the subsequent staging copy.
         if (tensor_read_state.submitted_read_bytes == tensor_read_state.padded_read_size)
-            submitting_tensor = tensor_read_states.end();
+            submitting_tensors.erase(selected);
         return slot_id;
     };
     auto finish_slot = [&](int slot_id) {
@@ -472,10 +474,21 @@ void Loader::run_storage_io() {
                 slot_id = slot_ids_to_retry.front();
                 slot_ids_to_retry.pop_front();
             } else if (!free_slot_ids.empty()) {
-                // Reserve staging only when we can submit the tensor's first chunk.
-                if (submitting_tensor == tensor_read_states.end() && !claims_exhausted)
-                    made_progress |= allocate_next_tensor();
-                if (submitting_tensor != tensor_read_states.end()) slot_id = prepare_read_slot();
+                // Claim order breaks ties. A new tensor starts with zero outstanding
+                // reads, so reserve staging only if it would win this slot.
+                auto selected = std::min_element(submitting_tensors.begin(), submitting_tensors.end(),
+                    [](auto a, auto b) { return a->second.pending_chunk_count < b->second.pending_chunk_count; });
+                if (!claims_exhausted && submitting_tensors.size() < this->max_submitting_tensors &&
+                    (selected == submitting_tensors.end() || (*selected)->second.pending_chunk_count > 0)) {
+                    auto next = allocate_next_tensor();
+                    if (next != tensor_read_states.end()) {
+                        made_progress = true;
+                        if (next->second.padded_read_size)
+                            selected = submitting_tensors.insert(submitting_tensors.end(), next);
+                        else publish_io_completion(next->first, next->second.aligned_staging_offset);
+                    }
+                }
+                if (selected != submitting_tensors.end()) slot_id = prepare_read_slot(selected);
             }
             if (slot_id) {
                 auto result = context.io_backend->start_read_chunk(*slot_id);

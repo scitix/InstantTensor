@@ -7,6 +7,8 @@ using namespace instanttensor;
 namespace {
 std::atomic<int> active{0}, maximum_active{0}, submissions{0}, aborts{0};
 bool inject_error = false;
+std::vector<size_t> submitted_offsets;
+size_t hold_completions_until = 0;
 std::atomic<bool> allow_first{false};
 class TestBackend final : public IOBackend {
     std::vector<int> pending;
@@ -23,13 +25,15 @@ public:
         assert(chunk.aligned_size == ROUND_UP(chunk.logical_size, PAGE_SIZE));
         assert(chunk.staging_buffer_offset + chunk.aligned_size <= this->context.staging_size);
         ++submissions;
+        submitted_offsets.push_back(chunk.file_offset);
         if (inject_error) throw std::runtime_error("injected read submission failure");
-        assert(++active <= 2);
+        assert(++active <= static_cast<int>(this->context.io_depth));
         maximum_active = std::max(maximum_active.load(), active.load());
         this->pending.push_back(slot_id);
         return IOSubmitStatus::Submitted;
     }
     void poll(std::vector<IOCompletion> &completed) override {
+        if (submitted_offsets.size() < hold_completions_until) return;
         for (auto it = this->pending.begin(); it != this->pending.end();) {
             auto &chunk = this->context.chunks[*it];
             // Hold the first chunk until the smaller tensor has completed IO.
@@ -74,6 +78,40 @@ public:
 };
 }
 #include "../../csrc/instant_tensor/loader.cpp"
+
+static void test_fewest_pending_chunks_first() {
+    // Hold A0 while each B chunk finishes immediately. B should get the
+    // next two slots as well, even though A has more chunks to submit.
+    submissions = 0;
+    submitted_offsets.clear();
+    allow_first = true;
+    Loader loader({"unused"}, 0, 0, 1, 0, 24576, 32768, 12288, 4096, 2, Backend::MMAP,
+                  {{0, 0, 12288, {0}}, {0, 12288, 12288, {0}}});
+    loader.close();
+    assert((submitted_offsets == std::vector<size_t>{0, 12288, 16384, 20480, 4096, 8192}));
+}
+
+static void test_tensor_submission_limit() {
+    // Hold all completions until tensor 0 submits its second chunk and
+    // the next tensor takes its place in the submission window.
+    constexpr size_t max_submitting_tensors = 8;
+    constexpr size_t tensor_count = max_submitting_tensors + 1;
+    constexpr size_t io_depth = max_submitting_tensors + 2;
+    submissions = 0;
+    submitted_offsets.clear();
+    allow_first = true;
+    hold_completions_until = io_depth;
+    std::vector<TensorInfo> tensors;
+    for (size_t id = 0; id < tensor_count; ++id) tensors.push_back({0, id * 8192, 8192, {0}});
+    Loader loader({"unused"}, 0, 0, 1, 0, tensor_count * 8192, 32768, 8192, 4096, io_depth,
+                  Backend::MMAP, std::move(tensors));
+    loader.close();
+    hold_completions_until = 0;
+    assert(submitted_offsets.size() == 2 * tensor_count);
+    for (size_t id = 0; id < max_submitting_tensors; ++id) assert(submitted_offsets[id] == id * 8192);
+    assert(submitted_offsets[max_submitting_tensors] == 4096);
+    assert(submitted_offsets[max_submitting_tensors + 1] == max_submitting_tensors * 8192);
+}
 
 static void test_staging_claims() {
     nccl_binding::lib_handle = reinterpret_cast<void*>(2);
@@ -505,6 +543,8 @@ int main() {
         assert(submissions == 4 && maximum_active == 2);
         assert(loader.storage_reads() == 2);
     }
+    test_fewest_pending_chunks_first();
+    test_tensor_submission_limit();
     test_staging_claims();
     test_demand_host_registration();
     inject_error = true;
