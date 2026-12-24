@@ -321,7 +321,10 @@ show READY and WRITTEN messages between peers. Each control lane shows TX above 
 Select any combination of ranks and operations to compare them on a shared
 time axis. On either timeline, swipe horizontally with two fingers to pan,
 pinch to zoom around the pointer, or drag to expand a range. Double-click
-to reset.
+to reset. The tensor list shows only tensors whose first event for the
+selected ranks and operations starts in the visible time range. The overview
+also includes work already in progress.
+
 Use **Only** to isolate one item, then check others to add them.
 The **NCCL** checkbox toggles both directions. Hover over **IO** to see
 each rank's in-flight chunk count and configured depth. **In staging** and

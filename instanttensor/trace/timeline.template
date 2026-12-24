@@ -156,7 +156,7 @@ With copy=True the loader can release its buffer before user consumption. Shaded
 <section class="panel">
 <div id="filters">
 <div class="row between pad"><div class="row">
-<h2>Tensors</h2><span id="count"></span>
+<h2>Tensors</h2><span id="count" title="Tensors whose first selected event starts in the visible time range"></span>
 <button id="rank" popovertarget="rankChoices" aria-label="Filter ranks and managers"></button>
 <div id="rankChoices" class="picker" popover aria-label="Ranks and managers"></div>
 <button id="channel" popovertarget="channelChoices" aria-label="Filter operations"></button>
@@ -398,7 +398,7 @@ function stepPlot(track,key,bottom,peak,color) {
     for(const point of track.points)path+=' H'+point.time+' V'+(bottom-point[key]*scale);
     return '<path d="'+path+'" fill="'+color+'" fill-opacity=".08" stroke="'+color+'" stroke-width="1.5"/>';
 }
-let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,current=-1;
+let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,currentRow=null;
 let filtered=[],visible=[],overviewTracks=[];
 const isMemory=op=>op==='stage'||op==='device';
 const hasUsage=op=>isMemory(op)||op==='io';
@@ -635,7 +635,7 @@ function renderRows() {
         html+='<div class="item" tabindex="0" role="button" data-id="'+row.id+'"><div class="name" title="'+escapeHTML(row.name)+
             '"><b><bdi>'+escapeHTML(row.name)+'</bdi></b><span>'+right+'</span></div><svg style="height:'+h+'px">'+g+'</svg></div>';
     }
-    $('rows').innerHTML=(html||'<p class="pad note">No events in this view.</p>')+'<div id="cursor" hidden></div>';
+    $('rows').innerHTML=(html||'<p class="pad note">No matching tensors start in this time range.</p>')+'<div id="cursor" hidden></div>';
 }
 function layout() {
     width=$('axis').clientWidth;
@@ -651,7 +651,7 @@ function renderWindow() {
     const w=$('overview').clientWidth-labelWidth;
     $('overviewData').setAttribute('transform','translate('+labelWidth+' 0) scale('+w/(hi-lo)+' 1) translate('+(-lo)+' 0)');
     $('overviewTicks').innerHTML='<g transform="translate('+labelWidth+' 0)">'+ticks(w,lo,hi,18,1).text+'</g>';
-    visible=filtered.filter(t=>t.events.some(e=>e[3]>=lo&&e[2]<=hi));
+    visible=filtered.filter(t=>t.start>=lo&&t.start<hi);
     $('count').textContent=visible.length+' / '+data.rows.length;
     $('window').textContent=fmt(lo)+' – '+fmt(hi)+' ms · Δ '+fmt(hi-lo)+' ms';
     $('left').disabled=lo===0;
@@ -734,13 +734,16 @@ function controlFlow(row) {
     }
     return flows.length?'<h3>Control dependencies</h3><div class="scroll">'+flows.join('')+'</div>':'';
 }
-function inspect(index) {
-    if(index<0||index>=visible.length)return;
-    current=index;
-    const row=visible[index].row;
+function inspect(row) {
+    if(!row)return;
+    currentRow=row;
     hide();
-    $('prev').disabled=!index;
-    $('next').disabled=index===visible.length-1;
+    // The overview can still show a tensor that started before the window.
+    const index=visible.findIndex(t=>t.row===row);
+    $('prev').disabled=index<=0;
+    $('next').disabled=index<0||index===visible.length-1;
+    $('prev').onclick=()=>inspect(visible[index-1].row);
+    $('next').onclick=()=>inspect(visible[index+1].row);
     $('title').textContent=[row.name,row.filename,bytes(row.size),'source R'+row.owner].filter(Boolean).join(' · ');
     if(!$('modal').open)$('modal').showModal();
     $('modal').scrollTop=0;
@@ -806,7 +809,7 @@ function hint(e,msg) {
 }
 function openRow(id) {
     if(id==null)return;
-    inspect(visible.findIndex(t=>t.row.id===+id));
+    inspect(filtered.find(t=>t.row.id===+id)?.row);
 }
 // Names and keyboard activation open immediately. Plot clicks also support double-click to reset.
 $('rows').onclick=e=>{
@@ -822,12 +825,10 @@ $('detail').onmousemove=e=>{
 };
 $('detail').onmouseleave=hide;
 $('close').onclick=()=>$('modal').close();
-$('modal').onclose=()=>{hide();current=-1};
-$('prev').onclick=()=>inspect(current-1);
-$('next').onclick=()=>inspect(current+1);
+$('modal').onclose=()=>{hide();currentRow=null};
 $('modal').onkeydown=e=>{
-    if(e.key==='ArrowRight')inspect(current+1);
-    if(e.key==='ArrowLeft')inspect(current-1);
+    if(e.key==='ArrowRight')$('next').click();
+    if(e.key==='ArrowLeft')$('prev').click();
 };
 let resizeFrame;
 function setColumnWidth(value) {
@@ -1003,7 +1004,7 @@ document.addEventListener('scroll',hide,true);
 let resize;
 window.addEventListener('resize',()=>{
     clearTimeout(resize);
-    resize=setTimeout(()=>{plot();if($('modal').open)inspect(current)},120);
+    resize=setTimeout(()=>{plot();if($('modal').open)inspect(currentRow)},120);
 });
 plot();
 </script>
