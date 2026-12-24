@@ -716,7 +716,7 @@ function inspect(index) {
     hide();
     $('prev').disabled=!index;
     $('next').disabled=index===visible.length-1;
-    $('title').textContent=row.name+' · '+bytes(row.size)+' · source R'+row.owner;
+    $('title').textContent=[row.name,row.filename,bytes(row.size),'source R'+row.owner].filter(Boolean).join(' · ');
     if(!$('modal').open)$('modal').showModal();
     $('modal').scrollTop=0;
     const controls=[],operations=[];

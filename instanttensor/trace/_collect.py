@@ -104,7 +104,11 @@ def collect(directory):
                             stop=ms(record['closed'])))
         for kind, index, timestamp, _, x, y, peer in record['coordinator']:
             if kind == 'assigned':
-                tensor(index).update(owner=rank, assigned=ms(timestamp))
+                row = tensor(index)
+                row.update(owner=rank, assigned=ms(timestamp))
+                # Older traces omit file metadata. Use the reading rank's local basename.
+                if 'tensor_files' in record:
+                    row['filename'] = record['filenames'][record['tensor_files'][index]]
             elif kind in ('route', 'dispatch'):
                 observe(rank, kind, x, index, y, peer, ms(timestamp))
         for packet, peer, start, end in record['sent']:

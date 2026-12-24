@@ -93,6 +93,7 @@ def test_control_roles_and_claim_order(tmp_path):
         (tmp_path / f"rank_{record['rank']}.json").write_text(json.dumps(record))
 
     second, first = collect(tmp_path)['rows']
+    assert 'filename' not in first  # Older sessions have no file metadata.
     request, response, grant = first['messages']
     assert len(second['messages']) == 2
     assert request['tx'] == 0.0001 and second['messages'][0]['tx'] == 0.0002
@@ -200,6 +201,25 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
         usage, = [e for e in row['events'] if e[1] == 'user']
         assert usage[2] <= usage[3] and (usage[4] is None) == early
     assert len(list(root.glob('*/rank_0.json'))) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_multifile_trace_filenames(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    paths = [tmp_path / 'b.safetensors', tmp_path / 'a&1.safetensors']
+    for i, path in enumerate(paths):
+        save_file({f'weight{i}': torch.arange(32)}, str(path))
+    monkeypatch.setenv('INSTANTTENSOR_TRACE_DIR', str(tmp_path))
+    with safe_open([str(path) for path in paths], 'pt', 0, backend=Backend.MMAP) as loader:
+        for _ in loader.tensors():
+            pass
+    directory = tmp_path / loader.trace.session
+    record = json.loads((directory / 'rank_0.json').read_text())
+    assert record['filenames'] == sorted(path.name for path in paths)
+    rows = collect(directory)['rows']
+    assert {row['name']: row['filename'] for row in rows} == {
+        f'weight{i}': path.name for i, path in enumerate(paths)}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')

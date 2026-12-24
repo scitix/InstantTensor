@@ -324,12 +324,12 @@ the overview or time axis to expand a range. Double-click to reset.
 Use **Only** to isolate one item, then check others to add them.
 The **NCCL** checkbox toggles both directions. Hover over **Staging** or
 **Device slot** to see live tensor counts, payload bytes and allocated bytes
-including padding. Click a tensor to inspect chunks, transfers and the
+including padding. Click a tensor to inspect its filename, chunks, transfers and the
 physical ranks behind each message.
 
 Tracing adds timing events and retains records until close. Leave it disabled
-for throughput benchmarks. Traces include tensor names, sizes and hostnames,
-but no tensor contents.
+for throughput benchmarks. Traces include tensor names, sizes, source file
+basenames and hostnames, but no tensor contents.
 
 ## API reference
 

@@ -47,6 +47,8 @@ class TraceSession:
                     'staging_buffer_size': loader.staging_buffer_size,
                     'device_buffer_size': loader.device_buffer_size, 'copy': loader.copy,
                 },
+                'filenames': [Path(path).name for path in loader.filename],
+                'tensor_files': [file_index for file_index, _, _ in loader.tensor_ranges],
                 'tensors': [[name, size] for (name, _), (_, _, size) in
                             zip(loader.ordered_tensor_metadatas, loader.tensor_ranges)],
                 'users': self.users,
