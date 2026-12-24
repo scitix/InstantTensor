@@ -319,7 +319,9 @@ lane. Two-sided transfers also have an MSN manager lane. One-sided transfers
 show READY and WRITTEN messages between peers. Each control lane shows TX above RX.
 
 Select any combination of ranks and operations to compare them on a shared
-time axis. Use **Only** to isolate one item, then check others to add them.
+time axis. Pinch on the overview to zoom around the pointer, or drag across
+the overview or time axis to expand a range. Double-click to reset.
+Use **Only** to isolate one item, then check others to add them.
 The **NCCL** checkbox toggles both directions. Hover over **Staging** or
 **Device slot** to see live tensor counts, payload bytes and allocated bytes
 including padding. Click a tensor to inspect chunks, transfers and the

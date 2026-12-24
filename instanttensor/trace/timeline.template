@@ -55,13 +55,13 @@ input { width:165px }
 #pagination { font-size:12px; color:#40596b }
 #pagination button,#page { min-height:27px; padding:3px 6px }
 #window { font-size:12px; color:#086e71; background:#e7f5f4; border-radius:5px; padding:5px 8px }
-#selection,#brush { fill:#00857c0d; stroke:#006e69; stroke-width:2 }
-#brush { fill:#099b9133 }
+#brush { fill:#099b9133; stroke:#006e69; stroke-width:2; pointer-events:none }
 .dot { display:inline-block; width:9px; height:9px; margin-right:4px; border-radius:2px }
 #count { background:#ecf5f6; color:#086e71; border-radius:6px; padding:4px 8px; font-size:12px }
 svg { display:block; width:100%; min-width:0; overflow:hidden }
 svg text { font:11px system-ui; fill:#50697d }
-#overview { touch-action:pan-y; cursor:crosshair }
+#overview,#overviewTicks { touch-action:pan-y; cursor:crosshair }
+#overviewData :is(path,rect) { vector-effect:non-scaling-stroke }
 #overviewTicks { height:28px }
 #axis { touch-action:none; cursor:crosshair }
 #scale,.item { display:grid; grid-template-columns:var(--column) minmax(0,1fr); align-items:center }
@@ -133,9 +133,9 @@ footer { margin:18px 0 36px; overflow-wrap:anywhere }
 <main>
 <section class="panel">
 <div class="row between pad"><h2 id="summary"></h2><span id="stats" class="note"></span></div>
-<div id="overviewScroll"><svg id="overview" aria-label="Whole session. Drag to zoom."></svg></div>
-<svg id="overviewTicks" aria-label="Session time in milliseconds"></svg>
-<div class="row between pad note"><span id="hint"></span><span>Drag across the overview or time axis to zoom. Double-click to reset.</span></div>
+<div id="overviewScroll"><svg id="overview" aria-label="Timeline overview. Pinch or drag to zoom."></svg></div>
+<svg id="overviewTicks" aria-label="Visible time in milliseconds"></svg>
+<div class="row between pad note"><span id="hint"></span><span>Pinch or drag to zoom · Double-click to reset</span></div>
 </section>
 <details class="panel pad note"><summary>Configuration and timing details</summary>
 <div id="config"></div>
@@ -324,16 +324,16 @@ if (data.multiHost) {
 }
 const svgLine = (x,y,u,v,c) => '<line x1="'+x+'" y1="'+y+'" x2="'+u+'" y2="'+v+'" stroke="'+c+'"/>';
 const svgText = (x,y,value,anchor='start') => '<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+escapeHTML(value)+'</text>';
-function rect(x,y,w,h,c,tip='',id=null) {
-    const attr = id==null ? '' : ' data-id="'+id+'"';
-    return '<rect x="'+x+'" y="'+y+'" width="'+Math.max(w,1.7)+'" height="'+h+'" fill="'+c+'" rx="1" data-tip="'+escapeHTML(tip)+'"'+attr+'/>';
+function rect(x,y,w,h,c,tip='') {
+    return '<rect x="'+x+'" y="'+y+'" width="'+Math.max(w,1.7)+'" height="'+h+'" fill="'+c+'" rx="1" data-tip="'+escapeHTML(tip)+'"/>';
 }
 function ticks(width,from,to,y,height) {
     let text='', grid='';
     const count=Math.max(2,Math.floor(width/120));
+    const precision=to-from>80?1:Math.min(6,Math.max(3,Math.ceil(Math.log10(count/(to-from)))));
     for(let i=0;i<=count;i++) {
         const x=i*width/count;
-        text+=svgText(x+(i===0?3:i===count?-3:0),y,fmt(from+i*(to-from)/count,to-from>80?1:3)+(i===count?' ms':''),
+        text+=svgText(x+(i===0?3:i===count?-3:0),y,fmt(from+i*(to-from)/count,precision)+(i===count?' ms':''),
                       i===count?'end':i===0?'start':'middle');
         grid+=svgLine(x,0,x,height,'#e2eaf0');
     }
@@ -389,10 +389,10 @@ function usageAt(track,time) {
     }
     return points[left-1]??{count:0,payload:0,allocated:0};
 }
-function stepPlot(track,key,x,bottom,peak,color) {
-    let path='M'+x(0)+' '+bottom;
+function stepPlot(track,key,bottom,peak,color) {
+    let path='M0 '+bottom;
     const scale=32/Math.max(1,peak);
-    for(const point of track.points)path+=' H'+x(point.time)+' V'+(bottom-point[key]*scale);
+    for(const point of track.points)path+=' H'+point.time+' V'+(bottom-point[key]*scale);
     return '<path d="'+path+'" fill="'+color+'" fill-opacity=".08" stroke="'+color+'" stroke-width="1.5"/>';
 }
 let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,current=-1;
@@ -418,7 +418,6 @@ function selectRows() {
     const sort=$('sort').value;
     filtered.sort((a,b)=>sort==='start'?a.start-b.start:sort==='duration'?b.duration-a.duration:
                    sort==='msn'?a.row.msn-b.row.msn:a.row.id-b.row.id);
-    visible=filtered.filter(t=>t.events.some(e=>e[3]>=lo&&e[2]<=hi));
 }
 function buildOverviewTracks() {
     const tracks=[];
@@ -482,7 +481,7 @@ function overviewLabel() {
     $('hint').textContent=memory.length?'Hover for live tensor counts and byte totals. '+(memory.every(t=>t.hasAllocation)?
         'Allocated bytes include padding.':'Older traces without alignment data show payload bytes.'):
         'Each bar is an event. Click to inspect a tensor.';
-    if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length?'Shared scales per operation':'Coverage per lane');
+    if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length?'Session peaks and coverage':'Session coverage per lane');
     else if(!first.peak)$('stats').textContent=first.items.length?first.items.length+' markers':'No events';
     else $('stats').textContent=fmt(first.covered)+' ms covered · '+fmt(100*first.covered/maxTime,1)+'% of session · peak '+first.peak;
 }
@@ -505,8 +504,10 @@ function renderOverview() {
     }
     height=Math.max(height,43);
     el.style.height=height+'px';
-    const w=el.clientWidth-labelWidth,x=t=>labelWidth+t*w/maxTime;
-    let svg='';
+    const w=el.clientWidth-labelWidth;
+    // Keep event X coordinates in milliseconds. Zoom only changes the plot
+    // transform, so the SVG and the session-wide occupancy series stay intact.
+    let svg='',plots='';
     if(showResidents) {
         svg+=svgText(12,18,'Resident tensors')+
             rect(labelWidth+4,10,8,8,'#008778')+svgText(labelWidth+17,18,'Local')+
@@ -520,7 +521,7 @@ function renderOverview() {
             const {local,remote}=track;
             svg+=svgText(12,y+16,label+'   Local '+local.peak)+svgText(12,y+32,'Remote '+remote.peak);
             svg+=svgLine(labelWidth,y+38,labelWidth+w,y+38,'#dde6ed');
-            svg+=stepPlot(local,'count',x,y+38,scale.count,'#008778')+stepPlot(remote,'count',x,y+38,scale.count,'#7345b6');
+            plots+=stepPlot(local,'count',y+38,scale.count,'#008778')+stepPlot(remote,'count',y+38,scale.count,'#7345b6');
             continue;
         }
         const memory=isMemory(op);
@@ -529,8 +530,8 @@ function renderOverview() {
             svg+=svgText(12,y+16,label+' · '+channelNames.get(op))+svgText(12,y+32,'Peak '+track.peak+' tensors');
             svg+=svgText(12,y+56,track.hasAllocation?'Allocated bytes':'Payload bytes')+svgText(12,y+72,'Peak '+bytes(peakBytes));
             svg+=svgLine(labelWidth,y+37,labelWidth+w,y+37,'#dde6ed')+svgLine(labelWidth,y+77,labelWidth+w,y+77,'#dde6ed');
-            svg+=stepPlot(track,'count',x,y+37,scale.count,'#008778');
-            svg+=stepPlot(track,track.hasAllocation?'allocated':'payload',x,y+77,scale.bytes,'#2074cf');
+            plots+=stepPlot(track,'count',y+37,scale.count,'#008778');
+            plots+=stepPlot(track,track.hasAllocation?'allocated':'payload',y+77,scale.bytes,'#2074cf');
         }
         const coverage=!track.items.length?'No events':track.peak?fmt(100*track.covered/maxTime,1)+'% covered':track.items.length+' markers';
         if(!memory)svg+=svgText(12,y+18,managers[track.rank]?label:label+' · '+channelNames.get(op));
@@ -538,22 +539,18 @@ function renderOverview() {
         for(const [row,e] of track.items) {
             const [,k,a,b]=e;
             const [dy,h]=eventBand(k,memory?14:30);
-            svg+=rect(x(a),y+(memory?83:9)+dy,x(b)-x(a),h,kinds[k][1],row.name+'\n'+eventTip(e),row.id);
+            // Keep markers and very short events visible at every zoom level.
+            const color=kinds[k][1];
+            plots+='<rect x="'+a+'" y="'+(y+(memory?83:9)+dy+.75)+'" width="'+Math.max(b-a,.000001)+
+                '" height="'+(h-1.5)+'" fill="'+color+'" stroke="'+color+'" stroke-width="1.5" data-id="'+row.id+
+                '" data-tip="'+escapeHTML(row.name+'\n'+eventTip(e))+'"/>';
         }
     }
+    svg+='<clipPath id="plotClip"><rect x="'+labelWidth+'" width="'+w+'" height="'+height+'"/></clipPath>'+
+         '<g clip-path="url(#plotClip)"><g id="overviewData">'+plots+'</g></g>';
     if(scales.has('stage')||scales.has('device'))
         svg+='<line id="usageCursor" y1="0" y2="'+height+'" stroke="#173f60" visibility="hidden" pointer-events="none"/>';
-    $('overviewTicks').innerHTML='<g transform="translate('+labelWidth+' 0)">'+ticks(w,0,maxTime,18,1).text+'</g>';
-    svg+='<g pointer-events="none">';
-    if(lo>0||hi<maxTime) {
-        if(lo>0) svg+=rect(labelWidth,0,x(lo)-labelWidth,height,'#bdcbd99c');
-        if(hi<maxTime) svg+=rect(x(hi),0,x(maxTime)-x(hi),height,'#bdcbd99c');
-        svg+='<rect id="selection" x="'+x(lo)+'" y="1" width="'+(x(hi)-x(lo))+'" height="'+(height-2)+'"/>';
-        for(const edge of [x(lo),x(hi)]) {
-            svg+=rect(edge-2,height/2-8,4,16,'#006e69');
-        }
-    }
-    el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="1" height="'+(height-2)+'"/></g>';
+    el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="1" height="'+(height-2)+'"/>';
 }
 // Keep both directions visible even when a reply follows within a pixel.
 function eventBand(kind,height) {
@@ -622,17 +619,24 @@ function layout() {
     $('splitter').setAttribute('aria-valuemin',126);
     $('splitter').setAttribute('aria-valuemax',Math.max(126,$('scale').clientWidth-175));
     renderOverview();
-    renderRows();
+    renderWindow();
 }
-function plot() {
+function renderWindow() {
     hide();
-    selectRows();
+    const w=$('overview').clientWidth-labelWidth;
+    $('overviewData').setAttribute('transform','translate('+labelWidth+' 0) scale('+w/(hi-lo)+' 1) translate('+(-lo)+' 0)');
+    $('overviewTicks').innerHTML='<g transform="translate('+labelWidth+' 0)">'+ticks(w,lo,hi,18,1).text+'</g>';
+    visible=filtered.filter(t=>t.events.some(e=>e[3]>=lo&&e[2]<=hi));
     $('count').textContent=visible.length+' / '+data.rows.length;
     $('window').textContent=fmt(lo)+' – '+fmt(hi)+' ms · Δ '+fmt(hi-lo)+' ms';
     $('left').disabled=lo===0;
     $('right').disabled=hi>=maxTime;
     $('out').disabled=hi-lo>=maxTime;
     $('in').disabled=hi-lo<=.001;
+    renderRows();
+}
+function plot() {
+    selectRows();
     $('fit').disabled=!filtered.length;
     const keys=Object.keys(kinds).filter(k=>selectedOps.has(channelKind(k))&&
         laneOrder.some(r=>selectedRanks.has(r)&&present.has(r+'-'+channelKind(k))));
@@ -751,12 +755,16 @@ function inspect(index) {
     }
     $('detail').innerHTML=html;
 }
-function range(a,b) {
-    const span=Math.min(maxTime,Math.max(.001,b-a));
+let zoomFrame;
+const clampSpan=span=>Math.min(maxTime,Math.max(.001,span));
+function range(a,b,animate=false) {
+    const span=clampSpan(b-a);
     lo=Math.max(0,Math.min(a,maxTime-span));
     hi=lo+span;
     page=0;
-    plot();
+    cancelAnimationFrame(zoomFrame);
+    if(animate)zoomFrame=requestAnimationFrame(renderWindow);
+    else renderWindow();
 }
 function hide() {
     $('tip').textContent='';
@@ -772,7 +780,6 @@ function hint(e,msg) {
 }
 function openRow(id) {
     if(id==null)return;
-    if(!visible.some(t=>t.row.id===+id))range(0,maxTime);
     inspect(visible.findIndex(t=>t.row.id===+id));
 }
 $('rows').onmousemove=e=>{
@@ -836,13 +843,38 @@ $('splitter').onkeydown=e=>{
         setColumnWidth(labelWidth+(e.key==='ArrowRight'?10:-10));
     }
 };
-for(const id of ['overview','axis']) {
+for(const id of ['overview','overviewTicks','axis']) {
     const el=$(id);
-    let start=null,target=null;
-    const span=()=>id==='axis'?width:el.clientWidth-labelWidth;
+    let start=null,target=null,gestureScale=null;
+    const span=()=>id==='axis'?width:$('overview').clientWidth-labelWidth;
     const pos=e=>Math.max(0,Math.min(span(),e.clientX-$('axis').getBoundingClientRect().left));
-    const time=x=>id==='axis'?lo+x/width*(hi-lo):x/span()*maxTime;
+    const time=x=>lo+x/span()*(hi-lo);
+    function zoomAt(e,factor) {
+        const fraction=Number.isFinite(e.clientX)?pos(e)/span():.5;
+        const next=clampSpan((hi-lo)*factor);
+        const left=lo+fraction*(hi-lo-next);
+        range(left,left+next,true);
+    }
+    // Trackpad pinch arrives as Ctrl+wheel in Chromium/Firefox. Leave
+    // ordinary two-finger scrolling available for navigating long overviews.
+    el.addEventListener('wheel',e=>{
+        if(!e.ctrlKey)return;
+        e.preventDefault();
+        if(gestureScale!==null||start!==null)return;
+        const unit=e.deltaMode===1?16:e.deltaMode===2?el.clientHeight:1;
+        zoomAt(e,Math.exp(e.deltaY*unit*.01));
+    },{passive:false});
+    // Safari reports a cumulative scale for the current gesture.
+    el.addEventListener('gesturestart',e=>{e.preventDefault();gestureScale=1});
+    el.addEventListener('gesturechange',e=>{
+        e.preventDefault();
+        if(gestureScale===null||start!==null||!(e.scale>0))return;
+        zoomAt(e,gestureScale/e.scale);
+        gestureScale=e.scale;
+    });
+    el.addEventListener('gestureend',e=>{e.preventDefault();gestureScale=null});
     el.onpointerdown=e=>{
+        if(e.button!==0||!e.isPrimary)return;
         start=pos(e);
         target=e.target.dataset.id;
         el.setPointerCapture(e.pointerId);
@@ -851,8 +883,8 @@ for(const id of ['overview','axis']) {
         const x=pos(e),t=time(x);
         if(start!=null) {
             const a=time(Math.min(start,x)),b=time(Math.max(start,x));
-            const scale=($('overview').clientWidth-labelWidth)/maxTime;
-            $('brush').setAttribute('x',labelWidth+scale*a);
+            const scale=($('overview').clientWidth-labelWidth)/(hi-lo);
+            $('brush').setAttribute('x',labelWidth+scale*(a-lo));
             $('brush').setAttribute('width',scale*(b-a));
             $('brush').setAttribute('visibility','visible');
             hint(e,fmt(a)+' → '+fmt(b)+' ms');
@@ -887,7 +919,7 @@ for(const id of ['overview','axis']) {
         if(Math.abs(a-b)>4)range(time(Math.min(a,b)),time(Math.max(a,b)));
         else openRow(target);
     };
-    el.onpointercancel=()=>{start=null;hide();renderOverview()};
+    el.onpointercancel=()=>{start=null;hide();$('brush').setAttribute('visibility','hidden')};
     el.onpointerleave=hide;
     el.ondblclick=()=>range(0,maxTime);
 }
