@@ -204,7 +204,7 @@ IO sends the allocation's end offset to the copy worker before submitting
 reads. Reusing space within the requested prefix sends no additional message.
 
 The copy worker compares each requested end with the prefix already registered
-by `cudaHostRegister`. One 128 MiB registration can cover several requests.
+by `cudaHostRegister`. One 64 MiB registration can cover several requests.
 For a request spanning multiple chunks, the worker registers one chunk per
 iteration and checks the current copy task between registrations. It waits
 for in-flight copies to finish before starting another registration.

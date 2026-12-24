@@ -226,8 +226,8 @@ def test_multifile_trace_filenames(tmp_path, monkeypatch):
 def test_h2d_registration_boundary(tmp_path, monkeypatch):
     from safetensors.torch import save_file
 
-    chunk = 128 << 20
-    values = torch.arange(chunk, dtype=torch.uint8)
+    registration_size = 64 << 20
+    values = torch.arange(2 * registration_size, dtype=torch.uint8)
     path = tmp_path / 'boundary.safetensors'
     save_file({'weight': values}, str(path))
     prefix = (path.stat().st_size - values.nbytes) % os.sysconf('SC_PAGE_SIZE')
@@ -237,8 +237,8 @@ def test_h2d_registration_boundary(tmp_path, monkeypatch):
     for cache in ('1', '0'):
         monkeypatch.setenv('INSTANTTENSOR_CACHE_BUFFER', cache)
         with safe_open(str(path), 'pt', 0, backend=Backend.MMAP, copy=False, io_depth=4,
-                       staging_buffer_size=chunk + os.sysconf('SC_PAGE_SIZE'),
-                       device_buffer_size=3 * chunk) as loader:
+                       staging_buffer_size=values.nbytes + os.sysconf('SC_PAGE_SIZE'),
+                       device_buffer_size=3 * values.nbytes) as loader:
             for _, tensor in loader.tensors():
                 assert torch.equal(tensor.cpu(), values)
         row, = collect(tmp_path / loader.trace.session)['rows']
@@ -246,6 +246,6 @@ def test_h2d_registration_boundary(tmp_path, monkeypatch):
         for copy in row['gpu']:
             assert copy['kind'] == 'h2d' and copy['offset'] == offset
             start = prefix + offset
-            assert start // chunk == (start + copy['size'] - 1) // chunk
+            assert start // registration_size == (start + copy['size'] - 1) // registration_size
             offset += copy['size']
         assert offset == values.nbytes

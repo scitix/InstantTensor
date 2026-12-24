@@ -75,7 +75,7 @@ struct Chunk {
 };
 
 struct HostBufferCacheEntry {
-    static constexpr size_t registration_chunk_size = 128ULL << 20;
+    static constexpr size_t registration_chunk_size = 64ULL << 20;
     void *ptr = nullptr;
     size_t size = 0;
     size_t registered_bytes = 0;
