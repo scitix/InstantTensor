@@ -94,6 +94,7 @@ def get_ext_modules():
                 "csrc/instant_tensor/io/backend.cpp",
                 "csrc/instant_tensor/io/cufile.cpp",
                 "csrc/instant_tensor/io/fgds.cpp",
+                "csrc/instant_tensor/io/hdfs.cpp",
                 "csrc/instant_tensor/io/aio.cpp",
                 "csrc/instant_tensor/io/mmap.cpp",
                 "csrc/instant_tensor/io/uring.cpp",

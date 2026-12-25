@@ -10,9 +10,10 @@ namespace dl_binding_utils {
 
 /** Find an already-loaded .so in the current process whose path contains \p prefix.
  *  Scans /proc/self/maps and returns a dlopen handle with RTLD_NOLOAD (reuse only).
+ *  Pass \p scope_flag = RTLD_GLOBAL to promote an already-loaded library to global scope.
  *  Returns nullptr if none found.
  */
-inline void* find_loaded_so(const char* prefix) {
+inline void* find_loaded_so(const char* prefix, int scope_flag = RTLD_LOCAL) {
     std::string so_prefix = std::string("lib") + prefix + ".so";
     std::ifstream maps("/proc/self/maps");
     std::string line;
@@ -22,7 +23,7 @@ inline void* find_loaded_so(const char* prefix) {
         std::string path = line.substr(path_start);
         if (path.find(so_prefix) == std::string::npos) continue;
         while (!path.empty() && (path.back() == ' ' || path.back() == '\t')) path.pop_back();
-        void* handle = dlopen(path.c_str(), RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL);
+        void* handle = dlopen(path.c_str(), RTLD_NOLOAD | RTLD_NOW | scope_flag);
         if (handle != nullptr) return handle;
     }
     return nullptr;

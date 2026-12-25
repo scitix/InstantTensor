@@ -6,10 +6,12 @@ namespace instanttensor {
 
 void cleanup_cufile();
 void cleanup_mmap();
+void cleanup_hdfs();
 
 void cleanup_io_backends() {
     cleanup_cufile();
     cleanup_mmap();
+    cleanup_hdfs();
 }
 
 std::unique_ptr<IOBackend> make_io_backend(Backend backend, IOContext &context) {
@@ -21,6 +23,7 @@ std::unique_ptr<IOBackend> make_io_backend(Backend backend, IOContext &context) 
         case Backend::MMAP: return make_mmap_backend(context);
         case Backend::CUFILE: return make_cufile_backend(context);
         case Backend::FGDS: return make_fgds_backend(context);
+        case Backend::HDFS: return make_hdfs_backend(context);
         default: throw std::invalid_argument("Unsupported backend: " + std::to_string(backend));
     }
 }

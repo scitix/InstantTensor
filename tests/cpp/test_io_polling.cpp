@@ -143,6 +143,7 @@ int mock_unregister(io_uring*) { assert(events.empty()); return 0; }
 #include "../../csrc/instant_tensor/io/mmap.cpp"
 #include "../../csrc/instant_tensor/io/cufile.cpp"
 #include "../../csrc/instant_tensor/io/fgds.cpp"
+#include "../../csrc/instant_tensor/io/hdfs.cpp"
 
 namespace {
 void reset() {
@@ -247,6 +248,7 @@ int main() {
     check_backend_factory();
     check_worker_poll_and_drain();
     check_fgds_backend();
+    check_hdfs_backend();
     const int page = static_cast<int>(PAGE_SIZE);
     for (bool aio : {true, false}) {
         check_read(aio, {2 * page}, 2 * page);
