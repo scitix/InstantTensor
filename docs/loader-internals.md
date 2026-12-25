@@ -257,7 +257,7 @@ to `align_up(file_offset + tensor_bytes, page_size)` in staging. Adjacent tensor
 are not merged. Each `Chunk` stores two lengths. `aligned_size` is the
 page-aligned staging extent, at most `chunk_size`. `logical_size` is that
 extent clipped at EOF. Both start at the same page-aligned file offset.
-AIO, io_uring and FGDS request the aligned extent. MMAP and cuFile use
+AIO, io_uring and FGDS request the aligned extent. MMAP, cuFile and HDFS use
 the logical length. All backends require only `logical_size` bytes to
 complete the read.
 
@@ -284,10 +284,10 @@ the helper returns. The io_uring worker owns both queues and polls completions
 in batches. Worker backends report completion through their executor result
 queue.
 
-For MMAP/CUFILE/FGDS, the worker pool also has exactly `io_depth` threads.
+For MMAP/CUFILE/FGDS/HDFS, the worker pool also has exactly `io_depth` threads.
 There is no independent concurrency parameter or end-to-end task-depth limit;
 staging and final-device pool capacities constrain outstanding tensors.
-MMAP and buffered AIO/URING default to `max(min(32, avail_cpus - 4), 1)`;
+MMAP, HDFS and buffered AIO/URING default to `max(min(32, avail_cpus - 4), 1)`;
 direct AIO/URING to `max(512 // max_local_world_size, 3)`; CUFILE and FGDS to
 `max(32 // max_local_world_size, 1)` and `max(16 // max_local_world_size, 1)`.
 

@@ -1,5 +1,8 @@
 import os
+import shutil
+import subprocess
 import sys
+import threading
 import time
 import json
 import re
@@ -78,6 +81,7 @@ class Backend(Enum):
     CUFILE = _backend_values["CUFILE"]
     MMAP = _backend_values["MMAP"]
     FGDS = _backend_values["FGDS"]
+    HDFS = _backend_values["HDFS"]
 
 
 del _backend_values
@@ -327,14 +331,182 @@ safetensors_to_torch_dtype = get_safetensors_dtype_map()
 
 
 
-def read_safetensors_metadata(filename: str) -> tuple:
-    """Read the safetensors metadata from a file.
+# PyArrow HDFS runtime CLASSPATH discovery reference:
+#   - https://github.com/apache/arrow/blob/maint-14.0.0/python/pyarrow/hdfs.py
+#     (_maybe_set_hadoop_classpath, _derive_hadoop_classpath, _hadoop_classpath_glob)
+#   - https://github.com/apache/arrow/blob/main/python/pyarrow/_hdfs.pyx
+HDFS_URI_PREFIXES = ("hdfs://", "viewfs://")
+MAX_SAFETENSORS_HEADER_SIZE = 100 * 1024 * 1024
+_HADOOP_CLIENT_JAR_RE = re.compile(r"hadoop-(?:common|client-api)[^/:]*\.jar")
+_hadoop_classpath_lock = threading.Lock()
+_hadoop_classpath_initialized = False
+
+
+def is_hdfs_uri(filename: Union[str, os.PathLike]) -> bool:
+    return isinstance(filename, str) and filename.startswith(HDFS_URI_PREFIXES)
+
+
+def _resolve_hadoop_conf_dir() -> str:
+    conf_dir = os.environ.get("HADOOP_CONF_DIR", "")
+    if conf_dir:
+        return conf_dir
+    for env_name in ("HADOOP_HOME", "HADOOP_PREFIX", "HADOOP_HDFS_HOME"):
+        home = os.environ.get(env_name)
+        if home:
+            default_conf = os.path.join(home, "etc", "hadoop")
+            if os.path.isdir(default_conf):
+                return default_conf
+    return ""
+
+
+def _prepend_conf_dir_if_missing(conf_dir: str, classpath: str) -> str:
+    if not conf_dir:
+        return classpath
+    if not classpath:
+        return conf_dir
+    if conf_dir in classpath.split(os.pathsep):
+        return classpath
+    return os.pathsep.join([conf_dir, classpath])
+
+
+def _ensure_hadoop_classpath() -> None:
+    """Populate CLASSPATH with expanded Hadoop JARs (`hadoop classpath --glob`) for JNI libhdfs.
+
+    Note: JNI_CreateJavaVM (-Djava.class.path=...) does NOT expand `*` wildcards, so an
+    existing `CLASSPATH` containing unexpanded `/path/to/hadoop/*` entries or unrelated
+    third-party `.jar` files must still be augmented via `hadoop classpath --glob`.
+    Guarded by a lock so concurrent threads never race into JNI_CreateJavaVM before
+    CLASSPATH discovery finishes.
+    """
+    global _hadoop_classpath_initialized
+    if _hadoop_classpath_initialized:
+        return
+
+    with _hadoop_classpath_lock:
+        if _hadoop_classpath_initialized:
+            return
+
+        existing = os.environ.get("CLASSPATH", "")
+        conf_dir = _resolve_hadoop_conf_dir()
+        if _HADOOP_CLIENT_JAR_RE.search(existing):
+            updated = _prepend_conf_dir_if_missing(conf_dir, existing)
+            if updated != existing:
+                os.environ["CLASSPATH"] = updated
+            _hadoop_classpath_initialized = True
+            return
+
+        hadoop_bin = shutil.which("hadoop")
+        if hadoop_bin is None:
+            for env_name in ("HADOOP_HOME", "HADOOP_PREFIX", "HADOOP_HDFS_HOME"):
+                home = os.environ.get(env_name)
+                if home:
+                    candidate = os.path.join(home, "bin", "hadoop")
+                    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                        hadoop_bin = candidate
+                        break
+        if hadoop_bin is None:
+            if existing and conf_dir:
+                os.environ["CLASSPATH"] = _prepend_conf_dir_if_missing(conf_dir, existing)
+            return
+
+        try:
+            proc = subprocess.run(
+                [hadoop_bin, "classpath", "--glob"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            if existing and conf_dir:
+                os.environ["CLASSPATH"] = _prepend_conf_dir_if_missing(conf_dir, existing)
+            return
+
+        classpath = proc.stdout.strip()
+        if proc.returncode != 0 or not classpath:
+            if existing and conf_dir:
+                os.environ["CLASSPATH"] = _prepend_conf_dir_if_missing(conf_dir, existing)
+            return
+
+        merged = []
+        seen = set()
+        for group in (conf_dir, classpath, existing):
+            if not group:
+                continue
+            for entry in group.split(os.pathsep):
+                if entry and entry not in seen:
+                    seen.add(entry)
+                    merged.append(entry)
+        os.environ["CLASSPATH"] = os.pathsep.join(merged)
+        _hadoop_classpath_initialized = True
+
+
+def _validate_and_parse_safetensors_header(
+    filename: Union[str, os.PathLike], file_size: int, header_prefix_and_body: bytes
+) -> tuple:
+    if file_size < 8 or len(header_prefix_and_body) < 8:
+        raise ValueError(
+            f"Invalid safetensors file {filename!r}: file size {file_size} B "
+            "is smaller than the 8-byte metadata length field"
+        )
+
+    metadata_size = int.from_bytes(header_prefix_and_body[:8], "little")
+    header_size = 8 + metadata_size
+    if file_size < header_size:
+        raise ValueError(
+            f"Invalid safetensors file {filename!r}: file size {file_size} B "
+            f"is smaller than the metadata header size {header_size} B"
+        )
+    if metadata_size > MAX_SAFETENSORS_HEADER_SIZE:
+        raise ValueError(
+            f"Invalid safetensors file {filename!r}: metadata header size "
+            f"{metadata_size} B exceeds maximum allowed {MAX_SAFETENSORS_HEADER_SIZE} B"
+        )
+    if len(header_prefix_and_body) < header_size:
+        raise ValueError(
+            f"Invalid safetensors file {filename!r}: truncated metadata header read "
+            f"({len(header_prefix_and_body)} B < {header_size} B)"
+        )
+
+    metadata_str = header_prefix_and_body[8:header_size].decode("utf-8")
+    tensor_metadata = json.loads(metadata_str)
+    file_metadata = tensor_metadata.pop("__metadata__", None)
+
+    if not tensor_metadata:
+        return file_metadata, tensor_metadata, header_size
+
+    last_tensor_name, last_tensor = next(reversed(tensor_metadata.items()))
+    data_offsets = last_tensor.get("data_offsets")
+    if (
+        not isinstance(data_offsets, list)
+        or len(data_offsets) != 2
+        or not all(isinstance(offset, int) and offset >= 0 for offset in data_offsets)
+        or data_offsets[1] < data_offsets[0]
+    ):
+        raise ValueError(
+            f"Invalid safetensors file {filename!r}: invalid data_offsets for "
+            f"tensor {last_tensor_name!r}"
+        )
+
+    payload_end = header_size + data_offsets[1]
+    if file_size < payload_end:
+        raise ValueError(
+            f"Invalid safetensors file {filename!r}: file size {file_size} B "
+            f"is smaller than the last tensor payload end {payload_end} B"
+        )
+
+    return file_metadata, tensor_metadata, header_size
+
+
+def read_safetensors_metadata(filename: str, *, use_hdfs: bool = False) -> tuple:
+    """Read the safetensors metadata from a local or HDFS file.
     
     This function reads the header metadata from a safetensors file, which
     contains information about the tensors stored in the file.
     
     Args:
-        filename: Path to the safetensors file to read.
+        filename: Path or ``hdfs://`` / ``viewfs://`` URI to the safetensors file.
+        use_hdfs: Force reading via ``libhdfs`` even when ``filename`` has no URI scheme.
     
     Returns:
         A tuple containing:
@@ -344,7 +516,8 @@ def read_safetensors_metadata(filename: str) -> tuple:
             - header_size (``int``): Size of the metadata header in bytes (including the 8 bytes of metadata size)
     
     Raises:
-        FileNotFoundError: If the specified file does not exist.
+        FileNotFoundError: If the specified local file does not exist.
+        RuntimeError: If an HDFS operation fails.
         ValueError: If the file format is invalid.
     
     Example:
@@ -352,51 +525,26 @@ def read_safetensors_metadata(filename: str) -> tuple:
         >>> print(f"Found {len(tensor_meta)} tensors")
         >>> print(f"Header size: {header_size} bytes")
     """
+    if use_hdfs or is_hdfs_uri(filename):
+        _ensure_hadoop_classpath()
+        file_size, header_bytes = _C.hdfs_read_header_bytes(os.fspath(filename))
+        return _validate_and_parse_safetensors_header(filename, file_size, header_bytes)
+
     with open(filename, "rb") as f:
         file_size = os.fstat(f.fileno()).st_size
         if file_size < 8:
-            raise ValueError(
-                f"Invalid safetensors file {filename!r}: file size {file_size} B "
-                "is smaller than the 8-byte metadata length field"
-            )
+            return _validate_and_parse_safetensors_header(filename, file_size, b"")
 
         metadata_size_bytes = f.read(8)
         metadata_size = int.from_bytes(metadata_size_bytes, "little")
         header_size = 8 + metadata_size
-        if file_size < header_size:
-            raise ValueError(
-                f"Invalid safetensors file {filename!r}: file size {file_size} B "
-                f"is smaller than the metadata header size {header_size} B"
-            )
+        if file_size < header_size or metadata_size > MAX_SAFETENSORS_HEADER_SIZE:
+            return _validate_and_parse_safetensors_header(filename, file_size, metadata_size_bytes)
 
-        metadata_str = f.read(metadata_size).decode("utf-8")
-        tensor_metadata = json.loads(metadata_str)
-        file_metadata = tensor_metadata.pop("__metadata__", None)
-
-        if not tensor_metadata:
-            return file_metadata, tensor_metadata, header_size
-
-        last_tensor_name, last_tensor = next(reversed(tensor_metadata.items()))
-        data_offsets = last_tensor.get("data_offsets")
-        if (
-            not isinstance(data_offsets, list)
-            or len(data_offsets) != 2
-            or not all(isinstance(offset, int) and offset >= 0 for offset in data_offsets)
-            or data_offsets[1] < data_offsets[0]
-        ):
-            raise ValueError(
-                f"Invalid safetensors file {filename!r}: invalid data_offsets for "
-                f"tensor {last_tensor_name!r}"
-            )
-
-        payload_end = header_size + data_offsets[1]
-        if file_size < payload_end:
-            raise ValueError(
-                f"Invalid safetensors file {filename!r}: file size {file_size} B "
-                f"is smaller than the last tensor payload end {payload_end} B"
-            )
-
-        return file_metadata, tensor_metadata, header_size
+        header_body = f.read(metadata_size)
+        return _validate_and_parse_safetensors_header(
+            filename, file_size, metadata_size_bytes + header_body
+        )
 
 def file_in_memory(filename: str) -> bool:
     """Check if a file is located in an in-memory filesystem.
@@ -506,7 +654,7 @@ class safe_open:
         chunk_size: Maximum storage read size, rounded up to a page, at most
             1 GiB. Tensors can span multiple reads; adjacent tensors are not merged.
         io_depth: Maximum number of outstanding storage reads on this rank.
-            Also sets the worker count for MMAP, CUFILE and FGDS.
+            Also sets the worker count for MMAP, CUFILE, FGDS and HDFS.
             Independent of final GPU pool capacity; at most 1024.
         max_free_mem_usage: Fraction of negotiated host/device memory available
             for pools (default 0.5). CUFILE/FGDS split the device budget equally
@@ -527,7 +675,8 @@ class safe_open:
         tensor_name_match_mode: ``"glob"`` (default), ``"exact"`` or ``"regex"``.
             Matching covers the entire name and is case-sensitive by default.
         backend: Backend/BackendPolicy or ordered candidate list. Defaults to
-            URING then AIO for disk, MMAP for tmpfs/ramfs. BUFFERED expands to
+            URING then AIO for disk, MMAP for tmpfs/ramfs, and HDFS for
+            ``hdfs://`` or ``viewfs://`` URIs. BUFFERED expands to
             URING_BUFFERED, MMAP. Distributed selection uses rank
             zero's order among backends available on every rank.
 
@@ -662,18 +811,50 @@ class safe_open:
         backend = config.backend
         backend_candidates = parse_backend_candidates(backend)
 
-        in_memory = len(self.filename) > 0 and file_in_memory(self.filename[0])
-        for filename in self.filename[1:]:
-            if file_in_memory(filename) != in_memory:
-                raise ValueError(f"All files must be in the same filesystem. {self.filename[0]} is in memory, but {filename} is not.")
+        has_hdfs_uri = any(is_hdfs_uri(f) for f in self.filename)
+        if has_hdfs_uri and not all(is_hdfs_uri(f) for f in self.filename):
+            raise ValueError(
+                "All files must use the same storage scheme; cannot mix HDFS URIs and local paths."
+            )
 
-        if backend_candidates is None:
-            backend_candidates = default_in_memory_backend if in_memory else default_backend
-        elif in_memory:
-            backend_candidates = [
-                candidate for candidate in backend_candidates
-                if candidate in available_in_memory_backends
-            ]
+        hdfs_only_candidates = (
+            backend_candidates is not None
+            and all(candidate == Backend.HDFS for candidate in backend_candidates)
+        )
+
+        if has_hdfs_uri:
+            in_memory = False
+            if backend_candidates is None:
+                backend_candidates = [Backend.HDFS]
+            else:
+                backend_candidates = [
+                    candidate for candidate in backend_candidates if candidate == Backend.HDFS
+                ]
+                if not backend_candidates:
+                    raise ValueError("HDFS URIs require Backend.HDFS")
+        elif hdfs_only_candidates:
+            # Plain paths with explicit Backend.HDFS target the default HDFS NameNode;
+            # skip local statfs() / tmpfs checks against the host filesystem.
+            in_memory = False
+        else:
+            if backend_candidates is not None:
+                backend_candidates = [
+                    candidate for candidate in backend_candidates if candidate != Backend.HDFS
+                ]
+            in_memory = len(self.filename) > 0 and file_in_memory(self.filename[0])
+            for filename in self.filename[1:]:
+                if file_in_memory(filename) != in_memory:
+                    raise ValueError(f"All files must be in the same filesystem. {self.filename[0]} is in memory, but {filename} is not.")
+
+            if backend_candidates is None:
+                backend_candidates = default_in_memory_backend if in_memory else default_backend
+            elif in_memory:
+                backend_candidates = [
+                    candidate for candidate in backend_candidates
+                    if candidate in available_in_memory_backends
+                ]
+        if Backend.HDFS in backend_candidates:
+            _ensure_hadoop_classpath()
         if max_free_mem_usage is None:
             max_free_mem_usage = 0.5
 
@@ -698,7 +879,7 @@ class safe_open:
         if chunk_size is None:
             chunk_size = (2 if backend == Backend.MMAP else 8) * 1024 * 1024
         if io_depth is None:
-            if backend in (Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED):
+            if backend in (Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED, Backend.HDFS):
                 io_depth = default_cpu_io_depth
             elif backend in (Backend.URING, Backend.AIO):
                 io_depth = max(512 // self.max_local_world_size, 3)
@@ -749,8 +930,14 @@ class safe_open:
             filenames = filenames[start:end]
         try:
             if filenames:
+                use_hdfs = getattr(self, "backend", None) == Backend.HDFS
+                reader = (
+                    (lambda path: read_safetensors_metadata(path, use_hdfs=True))
+                    if use_hdfs
+                    else read_safetensors_metadata
+                )
                 with ThreadPoolExecutor(max_workers=min(16, len(filenames))) as workers:
-                    results = list(workers.map(read_safetensors_metadata, filenames))
+                    results = list(workers.map(reader, filenames))
             else:
                 results = []
         except Exception as exc:
