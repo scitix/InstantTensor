@@ -14,8 +14,15 @@ class Munmaper {
     vector<pair<void*, size_t>> mapped_memory;
 public:
     ~Munmaper() noexcept(false) {
-        std::lock_guard<std::mutex> lock(this->mutex);
-        for(auto& ptr : this->mapped_memory) {
+        this->clear();
+    }
+    void clear() {
+        vector<pair<void*, size_t>> to_unmap;
+        {
+            std::lock_guard<std::mutex> lock(this->mutex);
+            to_unmap.swap(this->mapped_memory);
+        }
+        for (auto& ptr : to_unmap) {
             int ret = munmap(ptr.first, ptr.second);
             if (ret != 0) {
                 throw std::runtime_error("Failed to munmap: " + std::string(strerror(errno)));
@@ -33,7 +40,9 @@ auto munmaper = std::make_unique<Munmaper>();
 } // namespace
 
 void cleanup_mmap() {
-    munmaper.reset();
+    if (munmaper) {
+        munmaper->clear();
+    }
 }
 
 class MmapBackend final : public WorkerIOBackend {

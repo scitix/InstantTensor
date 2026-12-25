@@ -41,6 +41,9 @@ BackendStatus backend_status(int backend) {
     else if(backend_enum == Backend::URING || backend_enum == Backend::URING_BUFFERED) {
         return uring_status();
     }
+    else if(backend_enum == Backend::HDFS) {
+        return hdfs_status();
+    }
     else {
         return {true, "", ""};
     }
@@ -153,6 +156,7 @@ PYBIND11_MODULE(_C, m) {
                        instanttensor::Backend::CUFILE,
                        instanttensor::Backend::MMAP,
                        instanttensor::Backend::FGDS,
+                       instanttensor::Backend::HDFS,
                    }) {
                   values[pybind11::str(instanttensor::backend_to_string(backend))]
                       = static_cast<int>(backend);
@@ -161,12 +165,26 @@ PYBIND11_MODULE(_C, m) {
           },
           "Return backend names and their native integer values");
 
+    m.def("hdfs_read_header_bytes", [](const string& filename) {
+              std::pair<int64_t, string> result;
+              {
+                  py::gil_scoped_release release;
+                  result = instanttensor::hdfs_read_header_bytes(filename);
+              }
+              return py::make_tuple(result.first, py::bytes(result.second));
+          },
+          "Read file size and Safetensors header bytes from HDFS via libhdfs",
+          pybind11::arg("filename"));
+
     m.def("file_in_memory", &instanttensor::file_in_memory,
           "Check if the file is in memory",
           pybind11::arg("filenames"));
 
     m.def("cleanup", &instanttensor::cleanup,
           "Clean up global cuda-related objects before python exit and cudaDeviceReset() is called");
+
+    m.def("cleanup_hdfs", &instanttensor::cleanup_hdfs,
+          "Disconnect cached HDFS NameNode handles when no active Loader references remain");
 
     m.def("backend_available", &instanttensor::backend_available,
           "Check if the backend is available",

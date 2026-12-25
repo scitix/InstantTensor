@@ -67,6 +67,7 @@ Performance depends on your hardware and workload; benchmark before choosing.
 - Framework: PyTorch
 - `URING`/`URING_BUFFERED`: Linux kernel 5.6 or newer; 5.15 or newer is recommended
 - `FGDS`: the [fgds](https://github.com/Storage-and-OS-for-AI/fgds) kernel module and `libfgds.so` must be installed (available in the process via `LD_PRELOAD` or on the `LD_LIBRARY_PATH`)
+- `HDFS`: `libhdfs.so` must be available at runtime (via `INSTANTTENSOR_LIBHDFS_PATH`, `HADOOP_HOME`, `ARROW_LIBHDFS_DIR`, or `LD_LIBRARY_PATH`). For JNI-based Apache Hadoop `libhdfs.so`, `libjvm.so` is auto-discovered from `JAVA_HOME` (or standard JDK paths) and `CLASSPATH` is populated automatically via `hadoop classpath --glob` when `hadoop` is on `PATH` / `HADOOP_HOME` (otherwise set `CLASSPATH` and optional `HADOOP_CONF_DIR` / `HADOOP_USER_NAME` directly).
 
 
 ### Method 1: Install from pip
@@ -197,7 +198,7 @@ target files; a subsequent open or read failure does not try another candidate.
 
 Supported backend values are `Backend.AIO`, `Backend.AIO_BUFFERED`,
 `Backend.URING`, `Backend.URING_BUFFERED`, `Backend.CUFILE`, `Backend.MMAP`,
-and `Backend.FGDS`. The `backend` argument accepts a single `Backend` or a
+`Backend.FGDS`, and `Backend.HDFS`. The `backend` argument accepts a single `Backend` or a
 list of `Backend`/`BackendPolicy` values:
 
 ```python
@@ -251,9 +252,15 @@ Backends are used in different file-system and I/O scenarios:
     `URING_BUFFERED` is preferred on platforms with io_uring support;
     `AIO_BUFFERED` provides a more compatible option, while `MMAP` is available
     but usually not preferred.
+- **HDFS / ViewFS** (`Backend.HDFS`): selected automatically for `hdfs://` and
+  `viewfs://` URIs (or explicitly via `backend=Backend.HDFS` for paths on the
+  default NameNode). Uses dynamically loaded `libhdfs.so` (`hdfsPread`) into
+  pinned host staging buffers, honoring `HADOOP_CONF_DIR` (or
+  `$HADOOP_HOME/etc/hadoop`) for HA / ViewFS configurations and
+  `HADOOP_USER_NAME` (or `hdfs://user@namenode/...`) for user identity.
 
 If no backend is specified, InstantTensor tries `[URING, AIO]` for regular disk
-files. For tmpfs/ramfs files, it uses `MMAP`. If no candidate is available,
+files, `MMAP` for tmpfs/ramfs files, and `HDFS` for `hdfs://` or `viewfs://` URIs. If no candidate is available,
 InstantTensor raises an error. Without a process group, the error includes
 availability-check rejection reasons for candidates retained by filesystem policy;
 with a process group, it reports that no backend is available on every rank.
@@ -270,7 +277,8 @@ argument takes precedence over its corresponding environment variable.
 | `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Two maximum-sized tensors plus up to 512 MiB shared capacity. |
 | `INSTANTTENSOR_BUFFER_SIZE` | Deprecated alias for the final GPU pool size. | Unset. |
 | `INSTANTTENSOR_CHUNK_SIZE` | File I/O chunk size in bytes. | Automatically determined for the selected backend. |
-| `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight; also sets the worker count for `MMAP`, `CUFILE`, and `FGDS`. The maximum is 1024. | Automatically determined for the selected backend. |
+| `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight; also sets the worker count for `MMAP`, `CUFILE`, `FGDS`, and `HDFS`. The maximum is 1024. | Automatically determined for the selected backend. |
+| `INSTANTTENSOR_LIBHDFS_PATH` | Path to `libhdfs.so` (or the directory containing it) for `Backend.HDFS`. | Auto-detected from `ARROW_LIBHDFS_DIR`, `HADOOP_HOME`, or `LD_LIBRARY_PATH`. |
 | `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY` | Rank 0's experimental task policy. `SIZE` and `TARGET_COUNT` disable preassignment and claim eligible tensors by descending size buckets or by ascending target count followed by descending size buckets. Unset or empty uses normal preassignment. | Empty |
 | `INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE` | Set to `1` to disable post-assignment redistribution across files and file interleaving in the preassigned and shared task lists. | `0` |
 | `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; both pools are constrained by their respective budgets. | `0.5` |

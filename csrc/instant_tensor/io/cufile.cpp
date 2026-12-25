@@ -36,6 +36,10 @@ public:
         std::lock_guard<std::mutex> lock(this->mutex);
         if(!this->context) this->context = std::make_unique<CufileContext>();
     }
+    void clear() {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        this->context.reset();
+    }
 };
 
 auto cufile_context_initializer = std::make_unique<CufileContextInitializer>();
@@ -43,7 +47,9 @@ auto cufile_context_initializer = std::make_unique<CufileContextInitializer>();
 } // namespace
 
 void cleanup_cufile() {
-    cufile_context_initializer.reset();
+    if (cufile_context_initializer) {
+        cufile_context_initializer->clear();
+    }
 }
 
 class CuFileBackend final : public WorkerIOBackend {
