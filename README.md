@@ -108,10 +108,10 @@ To require a specific mode, import `TransferBackend` from `instanttensor` and
 set `transfer_backend` to `TransferBackend.NCCL_ONE_SIDED` or
 `TransferBackend.NCCL_TWO_SIDED` on every rank.
 
-One-sided transfers register a symmetric window in the background. If
-registration fails, the loader reports the error during iteration or close
-and attempts to abort the borrowed process group. The storage `backend` is
-independent of the transfer backend.
+By default, one-sided transfers register a symmetric window in the background.
+Registration failures surface during iteration or close, or during open if
+synchronous registration is enabled. The loader attempts to abort the borrowed
+process group on failure. The storage `backend` is independent of the transfer backend.
 
 Passing all files in a single `safe_open` call lets the backend plan reads across files and typically provides higher throughput than loading each file separately. This applies to both single-GPU and distributed loading.
 
@@ -278,6 +278,8 @@ argument takes precedence over its corresponding environment variable.
 | `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight; also sets the worker count for `MMAP`, `CUFILE`, and `FGDS`. The maximum is 1024. | Automatically determined for the selected backend. |
 | `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY` | Rank 0's experimental task policy. `SIZE` and `TARGET_COUNT` disable preassignment and claim eligible tensors by descending size buckets or by ascending target count followed by descending size buckets. Unset or empty uses normal preassignment. | Empty |
 | `INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE` | Set to `1` to disable post-assignment redistribution across files and file interleaving in the preassigned and shared task lists. | `0` |
+| `INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN` | Set to `1` to pin the entire host staging pool during open. By default the H2D worker pins 64 MiB chunks on demand. | `0` |
+| `INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN` | Set to `1` to complete NCCL one-sided window registration and signal warmup during open. By default the P2P worker handles both. | `0` |
 | `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; both pools are constrained by their respective budgets. | `0.5` |
 | `INSTANTTENSOR_CACHE_BUFFER` | Set to `1` to reuse host staging buffers across opens. Registered chunks stay pinned while cached. | `0` |
 | `INSTANTTENSOR_TRACE_DIR` | Write one JSON trace per rank into a new session directory on close. | Unset |

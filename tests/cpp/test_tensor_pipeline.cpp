@@ -493,6 +493,8 @@ static void test_one_sided_preflight() {
 static void test_one_sided_startup() {
     enum class Scenario { StreamError, NullWindow, SignalError, PeerFailure, Success };
     static Scenario scenario;
+    static const auto caller = std::this_thread::get_id();
+    static bool eager_window = false;
     static int signals, waits, deregistrations, frees;
     static std::atomic<int> registrations;
     static std::atomic<bool> allow_registration{false};
@@ -511,6 +513,7 @@ static void test_one_sided_startup() {
     ncclMemAlloc_fn = [](void **ptr, size_t bytes) { *ptr = malloc(bytes); return ncclSuccess; };
     ncclMemFree_fn = [](void *ptr) { ++frees; free(ptr); return ncclSuccess; };
     ncclCommWindowRegister_fn = [](ncclComm_t, void *ptr, size_t, ncclWindow_t *window, int) {
+        assert((std::this_thread::get_id() == caller) == eager_window);
         ++registrations;
         registrations.notify_one();
         allow_registration.wait(false);
@@ -522,6 +525,7 @@ static void test_one_sided_startup() {
         return ncclSuccess;
     };
     ncclSignal_fn = [](int, int, int, unsigned, ncclComm_t, cudaStream_t) {
+        assert((std::this_thread::get_id() == caller) == eager_window);
         ++signals;
         return scenario == Scenario::SignalError ? static_cast<ncclResult_t>(1) : ncclSuccess;
     };
@@ -569,9 +573,97 @@ static void test_one_sided_startup() {
         assert(waits == int(test == Scenario::Success));
         assert(deregistrations == int(test == Scenario::Success) && frees == 1);
     }
+
+    // Without claims, only eager host registration pins pages. Both window
+    // modes still register and warm up exactly once, even on an idle rank.
+    const auto host_register = cudaHostRegister_fn;
+    static int host_chunks;
+    constexpr size_t chunk = HostBufferCacheEntry::registration_chunk_size;
+    cudaHostRegister_fn = [](void*, size_t bytes, unsigned) {
+        assert(std::this_thread::get_id() == caller);
+        assert(bytes == (host_chunks == 0 ? chunk : PAGE_SIZE));
+        ++host_chunks;
+        return cudaSuccess;
+    };
+    scenario = Scenario::Success;
+    allow_registration = true;
+    for (bool host : {false, true}) for (bool window : {false, true}) {
+        setenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN", host ? "1" : "0", 1);
+        setenv("INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN", window ? "1" : "0", 1);
+        eager_window = window;
+        host_chunks = registrations = signals = waits = deregistrations = frees = 0;
+        Loader loader({"unused"}, 0, 1, 2, 1, chunk + PAGE_SIZE, 48, 16, 4096, 2, Backend::MMAP,
+                      {}, false, TransferBackend::NCCL_ONE_SIDED);
+        assert(host_chunks == (host ? 2 : 0));
+        if (window) assert(registrations == 1 && signals == 1 && waits == 1);
+        MockControlTransport transport(loader);
+        assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
+        transport.push_incoming(ControlMessage::claim_response(0, 1, {}));
+        assert(transport.pop_outgoing().message.kind == RANK_DONE);
+        transport.push_incoming({FINISHED});
+        loader.close();
+        assert(registrations == 1 && signals == 1 && waits == 1);
+        assert(deregistrations == 1 && frees == 1);
+    }
+    scenario = Scenario::NullWindow;
+    setenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN", "0", 1);
+    setenv("INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN", "1", 1);
+    eager_window = true;
+    frees = 0;
+    try {
+        Loader loader({"unused"}, 0, 1, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                      {}, false, TransferBackend::NCCL_ONE_SIDED);
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(string(error.what()).find("host RMA") != string::npos);
+    }
+    assert(frees == 1);
+    eager_window = false;
+    cudaHostRegister_fn = host_register;
+    unsetenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN");
+    unsetenv("INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN");
     cudaStreamCreateWithFlags_fn = create_stream;
     cudaGetErrorString_fn = cuda_error;
     ncclGetErrorString_fn = nccl_error;
+}
+
+static TCPBootstrap make_test_tcp_bootstrap() {
+    int listener_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    assert(listener_fd >= 0);
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(local);
+    assert(bind(listener_fd, reinterpret_cast<sockaddr*>(&local), length) == 0);
+    assert(listen(listener_fd, 2) == 0);
+    assert(getsockname(listener_fd, reinterpret_cast<sockaddr*>(&local), &length) == 0);
+    TCPBootstrap tcp;
+    tcp.listener_fd = listener_fd;
+    tcp.endpoints = {{"127.0.0.1", ntohs(local.sin_port)}, {"127.0.0.1", 1}};
+    tcp.magic = 42;
+    return tcp;
+}
+
+// The TCP worker must already be running when device pool allocation fails.
+// No coordinator exists yet to send FAILED on the constructor's behalf.
+static void test_tcp_buffer_init_failure() {
+    auto tcp = make_test_tcp_bootstrap();
+    const int listener_fd = tcp.listener_fd;
+    bool aborted = false;
+    tcp.abort = [&] { aborted = true; };
+    const auto error_string = ncclGetErrorString_fn;
+    ncclGetErrorString_fn = [](ncclResult_t) { return "injected allocation failure"; };
+    ncclMemAlloc_fn = [](void**, size_t) { return static_cast<ncclResult_t>(1); };
+    try {
+        Loader loader({"unused"}, 0, 0, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                      {}, false, TransferBackend::NCCL_ONE_SIDED, std::move(tcp));
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(string(error.what()).find("injected allocation failure") != string::npos);
+    }
+    assert(aborted);
+    assert(::close(listener_fd) == 0);
+    ncclGetErrorString_fn = error_string;
 }
 
 // Run the native TCP worker with a local failure and no peer connections.
@@ -601,19 +693,8 @@ static void test_native_tcp_abort(bool abort_fails) {
         return ncclSuccess;
     };
     std::atomic<bool> abort_started{false}, allow_abort{false}, closed{false};
-    int listener_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    assert(listener_fd >= 0);
-    sockaddr_in local{};
-    local.sin_family = AF_INET;
-    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t length = sizeof(local);
-    assert(bind(listener_fd, reinterpret_cast<sockaddr*>(&local), length) == 0);
-    assert(listen(listener_fd, 2) == 0);
-    assert(getsockname(listener_fd, reinterpret_cast<sockaddr*>(&local), &length) == 0);
-    TCPBootstrap tcp;
-    tcp.listener_fd = listener_fd;
-    tcp.endpoints = {{"127.0.0.1", ntohs(local.sin_port)}, {"127.0.0.1", 1}};
-    tcp.magic = 42;
+    auto tcp = make_test_tcp_bootstrap();
+    const int listener_fd = tcp.listener_fd;
     tcp.abort = [&] {
         assert(!abort_started.exchange(true));
         abort_started.notify_one();
@@ -651,11 +732,12 @@ static void test_demand_host_registration() {
     auto original_error_string = cudaGetErrorString_fn;
     static const auto caller = std::this_thread::get_id();
     static void *first = nullptr;
+    static bool eager_host = false;
     static int registrations = 0, releases = 0;
     constexpr size_t chunk = HostBufferCacheEntry::registration_chunk_size;
     const size_t capacity = chunk + PAGE_SIZE;
     cudaHostRegister_fn = [](void *ptr, size_t bytes, unsigned) {
-        assert(std::this_thread::get_id() != caller);
+        assert((std::this_thread::get_id() == caller) == eager_host);
         if (++registrations == 1) {
             assert(bytes == chunk);
             first = ptr;
@@ -700,6 +782,18 @@ static void test_demand_host_registration() {
     }
     try { loader.close(); } catch (const std::runtime_error&) {}
     assert(registrations == 2 && releases == 1);
+    // The same tail failure during open must release the pinned prefix.
+    setenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN", "1", 1);
+    eager_host = true;
+    registrations = releases = 0;
+    try {
+        Loader eager({"unused"}, 0, 0, 1, 0, capacity, 64, 16, 4096, 2, Backend::MMAP, {});
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(string(error.what()).find("injected registration error") != string::npos);
+    }
+    assert(registrations == 2 && releases == 1);
+    unsetenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN");
     unsetenv("INSTANTTENSOR_CACHE_BUFFER");
     cudaHostRegister_fn = original_register;
     cudaHostUnregister_fn = original_unregister;
@@ -707,6 +801,8 @@ static void test_demand_host_registration() {
 }
 
 int main() {
+    unsetenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN");
+    unsetenv("INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN");
     cuda_binding::lib_handle = reinterpret_cast<void*>(2);
     cudaSetDevice_fn = [](int) { return cudaSuccess; };
     cudaMalloc_fn = [](void **ptr, size_t size) { *ptr = malloc(size); return cudaSuccess; };
@@ -765,6 +861,7 @@ int main() {
     test_failed_rma_teardown(true);
     test_failed_rma_teardown(false);
     test_one_sided_startup();
+    test_tcp_buffer_init_failure();
     test_native_tcp_abort(false);
     test_native_tcp_abort(true);
 }

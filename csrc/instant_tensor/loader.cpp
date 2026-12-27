@@ -66,8 +66,7 @@ void* aligned_pointer(void* pointer, size_t alignment) {
     return reinterpret_cast<void*>(ROUND_UP(reinterpret_cast<uintptr_t>(pointer), alignment));
 }
 
-// Streams/events belong to their worker. Event completion, not CPU submission,
-// authorizes returning a buffer to its allocator.
+// Event completion, not CPU submission, authorizes returning a buffer to its allocator.
 class GPUStream {
 public:
     cudaStream_t stream = nullptr;
@@ -161,17 +160,14 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         context.io_backend = make_io_backend(context.backend, context);
         this->uses_host_staging = context.io_backend->needs_host_buffer();
         this->open_files();
+        this->init_tcp(std::move(tcp));
         this->init_buffer();
-    } catch (...) {
-        this->destroy_buffer();
-        this->close_files();
-        throw;
-    }
-    try {
-        this->init_threads(std::move(tcp));
+        this->init_threads();
     } catch (...) {
         this->record_error(std::current_exception());
-        if (!this->coordinator_thread.joinable()) this->finish_control();
+        // Buffer setup can fail before the coordinator can notify TCP.
+        if (this->tcp_thread.joinable() && !this->coordinator_thread.joinable())
+            this->finish_control();
         this->close();
         throw;
     }
@@ -193,6 +189,12 @@ void Loader::close_files() {
     this->files_open = false;
 }
 
+void Loader::init_tcp(TCPBootstrap tcp) {
+    // Let TCP handle peer failures during allocation and blocking NCCL setup.
+    if (tcp.listener_fd >= 0)
+        this->tcp_thread = std::thread(&Loader::run_tcp, this, std::move(tcp));
+}
+
 void Loader::init_buffer() {
     auto &context = this->io_context;
     if (this->one_sided()) NCCL_CHECK(ncclMemAlloc(&this->device_allocation, this->device_buffer_size));
@@ -211,6 +213,18 @@ void Loader::init_buffer() {
     }
     context.io_backend->init_buffer();
     this->backend_buffer_initialized = true;
+    if (this->uses_host_staging && _env_exp_host_register_on_open()) {
+        auto &buffer = context.host_staging_buffer_entry;
+        while (buffer.registered_bytes < context.staging_size)
+            buffer.register_next_chunk();
+    }
+    if (this->one_sided() && _env_exp_window_register_on_open()) {
+        this->check_error();
+        GPUStream stream;
+        GPUEvent initialized;
+        this->register_transfer_window(stream.stream, initialized.event);
+        this->check_error();
+    }
 }
 
 void Loader::register_transfer_window(cudaStream_t stream, cudaEvent_t initialized) {
@@ -235,11 +249,8 @@ void Loader::register_transfer_window(cudaStream_t stream, cudaEvent_t initializ
     this->transfer_window_ready = true;
 }
 
-void Loader::init_threads(TCPBootstrap tcp) {
-    if (tcp.listener_fd >= 0)
-        this->tcp_thread = std::thread(&Loader::run_tcp, this, std::move(tcp));
-    auto &context = this->io_context;
-    context.io_backend->init_threads();
+void Loader::init_threads() {
+    this->io_context.io_backend->init_threads();
     this->storage_io_thread = this->start_worker_thread(&Loader::run_storage_io, false);
     this->staging_to_device_copy_thread = this->start_worker_thread(&Loader::run_staging_to_device_copy, true);
     this->device_manager_thread = this->start_worker_thread(&Loader::run_device_manager, false);
@@ -658,7 +669,7 @@ void Loader::run_p2p_transfer() {
             wait_log, waits->stream.stream, this->transfer_depth);
     }
 
-    if (this->one_sided()) {
+    if (this->one_sided() && !this->transfer_window_ready) {
         if (this->pipeline_failed) return;
         this->register_transfer_window(transfers.stream.stream, transfers.slots.front().completion.event);
     }

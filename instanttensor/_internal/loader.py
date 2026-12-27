@@ -526,8 +526,8 @@ class safe_open:
             NCCL 2.29.7 or newer and reports host RMA support. Otherwise use
             ``TransferBackend.NCCL_TWO_SIDED`` (send/receive). Explicitly
             requesting an unavailable backend raises an error. Window registration
-            runs asynchronously. Failures surface during iteration or close
-            and can invalidate the process group. Ignored for a single rank.
+            runs asynchronously by default. Registration failures can
+            invalidate the process group. Ignored for a single rank.
         tensor_filter: Optional name-pattern list interpreted using
             ``tensor_name_match_mode``. None selects all, [] selects none.
             Selections may differ across ranks. Each needed tensor is read once

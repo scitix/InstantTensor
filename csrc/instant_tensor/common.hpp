@@ -78,6 +78,14 @@ inline bool _env_exp_disable_file_interleave() {
     return get_env("INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE").value_or("0") == "1";
 }
 
+inline bool _env_exp_host_register_on_open() {
+    return get_env("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN").value_or("0") == "1";
+}
+
+inline bool _env_exp_window_register_on_open() {
+    return get_env("INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN").value_or("0") == "1";
+}
+
 template <typename... Args>
 inline void debug_log(const char* fmt, Args... args) {
     if (!_env_debug()) {

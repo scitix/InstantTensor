@@ -119,9 +119,10 @@ flowchart LR
     Loader <-->|queues| TCP[TCP control worker]
 ```
 
-The native loader constructor opens files, allocates buffers and starts
-the workers on each rank independently. Single-rank loading skips socket
-setup and the TCP and P2P workers.
+The native loader constructor opens files, starts the TCP worker, initializes
+buffers and then starts the pipeline workers. This order lets TCP handle
+peer failures during synchronous window registration. Single-rank loading
+skips socket setup and the TCP and P2P workers.
 
 Rank zero handles tensor claims and coordinates global completion. Only
 two-sided transfers use the last rank in the group (`world_size - 1`) to
@@ -223,6 +224,10 @@ For a request spanning multiple chunks, the worker registers one chunk per
 iteration and checks the current copy task between registrations. It waits
 for in-flight copies to finish before starting another registration.
 Registration failures propagate through the worker error path.
+
+With `INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN=1`, the opening thread pins
+the full staging range in the same 64 MiB chunks before IO starts. It skips
+any cached prefix, so the IO worker never needs to request more pages.
 
 The optional host buffer cache preserves the registered prefix across opens.
 Reusing a larger allocation keeps its original registration boundaries.
@@ -364,7 +369,7 @@ The capability check uses `ncclGetVersion` (minimum 2.29.7) and reads
 properties layout and ABI version even on newer runtimes. An unsupported
 configuration leaves the borrowed process group usable.
 
-Each rank allocates its final device pool with `ncclMemAlloc`. Its P2P
+Each rank allocates its final device pool with `ncclMemAlloc`. By default its P2P
 worker registers the pool with
 `NCCL_WIN_COLL_SYMMETRIC` while the TCP worker handles control messages.
 The windows have equal sizes across ranks. Source and destination offsets can
@@ -377,6 +382,12 @@ on ranks with no transfers. Until the CUDA event confirms completion, the
 device manager queues incoming transfer requests and defers `RANK_DONE`.
 Registration or warmup failures follow the runtime error path, including
 communicator abort. Iteration or close reports the error.
+
+With `INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN=1`, the opening thread
+registers the window and completes the same signal warmup on a temporary
+stream before starting the pipeline workers. The TCP worker starts first
+so it can still abort the communicator on failure. Setup errors surface
+during open.
 
 1. The sender issues `TRANSFER_REQUEST` once its tensor is ready.
 2. The receiver reserves a slot and replies with `TRANSFER_READY` and its byte offset.
@@ -430,9 +441,11 @@ invalidates the RMA window handle.
 If abort fails, close reports the error and retains the registered allocation
 because the window may still be in use.
 
-Local initialization errors propagate directly to the caller. Other ranks
-may already be loading and can detect a failure through a disconnect or
-timeout. The borrowed group may become unusable.
+Local initialization errors propagate directly to the caller. If buffer
+setup fails after TCP starts but before the coordinator starts, the constructor
+signals failure to the TCP worker and joins it before releasing buffers.
+Peers without an established connection may detect a disconnect or timeout.
+The borrowed group may become unusable.
 
 Runtime failures propagate over existing connections. The TCP thread marks the
 pipeline failed before attempting to abort the borrowed NCCL backend. It does

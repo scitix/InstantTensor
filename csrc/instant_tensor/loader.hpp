@@ -120,9 +120,10 @@ private:
     void run_tcp(TCPBootstrap tcp);
     void run_p2p_transfer();
     void record_error(std::exception_ptr error);
+    void init_tcp(TCPBootstrap tcp);
     void init_buffer();
     void destroy_buffer();
-    void init_threads(TCPBootstrap tcp);
+    void init_threads();
     void destroy_threads();
     void open_files();
     void close_files();
