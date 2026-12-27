@@ -38,14 +38,55 @@ def make_loader(process_group, device):
 
 
 class OpenParamsTest(unittest.TestCase):
+    def test_transfer_backend_selection(self):
+        one, two = impl.TransferBackend.NCCL_ONE_SIDED, impl.TransferBackend.NCCL_TWO_SIDED
+
+        def select(requested, local_reason, remote_status):
+            loader = make_loader(None, torch.device('cpu'))
+            loader.world_size = 2
+            loader.process_group = mock.Mock()
+            loader.transfer_backend = requested
+
+            def gather(statuses, local_status, group):
+                self.assertEqual(local_status[0].item(), requested.value if requested else 0)
+                statuses[2] = local_status[0]
+                statuses[3] = remote_status
+
+            with mock.patch.object(impl._C, 'nccl_one_sided_unavailable_reason', side_effect=[local_reason]) as query, \
+                 mock.patch.object(dist, 'all_gather_into_tensor', side_effect=gather) as exchange:
+                loader._negotiate_transfer_backend()
+                exchange.assert_called_once()
+                if requested == two:
+                    query.assert_not_called()
+                else:
+                    query.assert_called_once()
+            return loader.transfer_backend
+
+        self.assertIs(select(None, '', 1), one)
+        self.assertIs(select(None, '', 0), two)
+        self.assertIs(select(None, 'old NCCL', 1), two)
+        self.assertIs(select(two, '', 1), two)
+        self.assertIs(select(one, '', 1), one)
+        with self.assertRaisesRegex(RuntimeError, 'another rank'):
+            select(one, '', 0)
+        with self.assertRaisesRegex(RuntimeError, 'old NCCL'):
+            select(one, 'old NCCL', 1)
+        with self.assertRaisesRegex(RuntimeError, 'properties on rank 1'):
+            select(None, '', -1)
+        with self.assertRaisesRegex(RuntimeError, 'properties on rank 0'):
+            select(None, RuntimeError('query failed'), 1)
+
     def test_local_open_skips_collective(self):
         loader = make_loader(None, torch.device('cpu'))
+        loader.transfer_backend = None
         with mock.patch.object(dist, 'all_gather_into_tensor') as gather, \
              mock.patch.object(torch.cuda, 'device'), \
              mock.patch.object(impl._C, 'Loader') as native_open:
             loader._check_open_params()
+            loader._negotiate_transfer_backend()
             loader._open()
         gather.assert_not_called()
+        self.assertIs(loader.transfer_backend, impl.TransferBackend.NCCL_TWO_SIDED)
         native_open.assert_called_once()
         self.assertIs(loader.loader_handle, native_open.return_value)
         with mock.patch.object(torch.cuda, "device"), mock.patch.object(torch.cuda, "current_stream"):
@@ -110,13 +151,16 @@ def exercise_distributed(backend):
         loader.tensor_ranges, loader.tensor_keep = [], []
         loader._check_open_params()
 
+        loader.transfer_backend = None if rank == 0 else impl.TransferBackend.NCCL_TWO_SIDED
         loader.tensor_keep = [True] * rank
-        try:
-            loader._negotiate_tensor_selection()
-        except ValueError as error:
-            assert 'tensor_count' in str(error)
-        else:
-            raise AssertionError(f'Rank {rank} missed a mismatched tensor count')
+        for field, negotiate in [('transfer_backend', loader._negotiate_transfer_backend),
+                                 ('tensor_count', loader._negotiate_tensor_selection)]:
+            try:
+                negotiate()
+            except ValueError as error:
+                assert field in str(error)
+            else:
+                raise AssertionError(f'Rank {rank} missed a mismatched {field} during negotiation')
 
         changes = [
             ('device_buffer_size', 1 << 27), ('aligned_maximum_tensor_size', 32), ('chunk_size', 1 << 22),
@@ -153,6 +197,7 @@ def exercise_distributed(backend):
             loader = make_loader(subgroup, device)
             with mock.patch.object(dist, 'all_gather_into_tensor') as gather:
                 loader._check_open_params()
+                loader._negotiate_transfer_backend()
             gather.assert_not_called()
     finally:
         dist.destroy_process_group()

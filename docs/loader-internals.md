@@ -8,8 +8,8 @@ storage reads, GPU operations, scheduling and completion tracking.
 ## Tasks and selection
 
 All ranks have identical file layouts and metadata. During preparation,
-Python checks that all ranks have the same tensor count before gathering
-their selection masks. Masks can differ across
+Python negotiates the transfer backend, checks that all ranks have the same
+tensor count, then gathers their selection masks. Masks can differ across
 ranks. Each tensor gets a sorted list of target ranks. Global size statistics
 count the selected union once when sizing the pools.
 
@@ -322,11 +322,17 @@ b1; later hops remain in b1. This makes buffer dependencies increase rank within
 each phase, with only b0-to-b1 crossings, preventing a circular allocation wait.
 
 Both backends borrow the caller's NCCL communicator exclusively until close.
-The address exchange on the parent group initializes the communicator
-before the pointer is borrowed. A single-rank loader skips TCP setup,
-inter-rank transfers and window registration.
+The metadata collective initializes the communicator. Transfer negotiation
+uses its own all-gather to compare the requested backend and exchange host
+RMA support. Ranks explicitly requesting two-sided transfers skip the
+capability query and still participate in the all-gather.
+By default, the group uses one-sided transfers if all ranks support them
+and two-sided transfers otherwise. An explicit one-sided request fails if
+any rank lacks support.
+Query errors fail preparation on every rank. A single-rank loader skips the
+query, TCP setup, inter-rank transfers and window registration.
 
-### Two-sided send and receive (default)
+### Two-sided send and receive
 
 Once the source data is ready, the sender issues a `TRANSFER_REQUEST`.
 The receiver reserves its target buffer and sends a `TRANSFER_MSN_REQUEST`
@@ -346,6 +352,11 @@ concurrently. Both buffers and the source data must be ready before numbering,
 and every numbered transfer must run.
 
 ### One-sided put and wait
+
+The capability check uses `ncclGetVersion` (minimum 2.29.7) and reads
+`hostRmaSupport` with `ncclCommQueryProperties`. The query uses the 2.29.7
+properties layout and ABI version even on newer runtimes. An unsupported
+configuration leaves the borrowed process group usable.
 
 Every rank allocates its final device pool with `ncclMemAlloc`. After all
 ranks report successful local initialization, they register equal-sized

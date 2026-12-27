@@ -10,17 +10,17 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("one_sided", [False, True], ids=["two-sided", "one-sided"])
-def test_asymmetric_distributed_loading(one_sided, tmp_path):
+@pytest.mark.parametrize("mode", ["auto", "two-sided", "one-sided"])
+def test_asymmetric_distributed_loading(mode, tmp_path):
     if torch.cuda.device_count() < 3:
         pytest.skip('three GPUs required for a ring wrap and noncontiguous subgroup')
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone',
-        '--nproc_per_node=3', __file__, '--worker', *(['--one-sided'] if one_sided else [])], cwd=root,
+        '--nproc_per_node=3', __file__, '--worker', mode], cwd=root,
         env=dict(os.environ, PYTHONPATH=str(root), INSTANTTENSOR_TRACE_DIR=str(tmp_path)),
         capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
-    if one_sided and "SKIP: host RMA unavailable" in result.stdout:
+    if mode == 'one-sided' and "SKIP: host RMA unavailable" in result.stdout:
         pytest.skip("NCCL host RMA unavailable on this communicator")
 
     from instanttensor.trace._collect import CLAIM_RESPONSE, collect, read_session
@@ -43,8 +43,8 @@ def worker():
     import torch.distributed as dist
     from safetensors.torch import save_file
     from instanttensor import safe_open, Backend, TransferBackend
-    transfer_backend = (TransferBackend.NCCL_ONE_SIDED if '--one-sided' in sys.argv
-                        else TransferBackend.NCCL_TWO_SIDED)
+    transfer_backend = {'one-sided': TransferBackend.NCCL_ONE_SIDED,
+                        'two-sided': TransferBackend.NCCL_TWO_SIDED}.get(sys.argv[-1])
     from instanttensor._internal.transport import Transport
     from unittest.mock import patch
     rank = int(os.environ['LOCAL_RANK'])

@@ -101,12 +101,14 @@ reachable from every rank. `NCCL_SOCKET_IFNAME` and `NCCL_SOCKET_FAMILY` filter
 the control channel's listener addresses. Linux selects the source IP for
 each outgoing connection.
 
-Transfers default to `TransferBackend.NCCL_TWO_SIDED` (send/receive).
-To use one-sided writes, import `TransferBackend` from `instanttensor` and pass
-`transfer_backend=TransferBackend.NCCL_ONE_SIDED` on every rank. This mode
-requires NCCL 2.29 or newer and a communicator with symmetric window and host
-RMA support. An unsupported configuration fails at open. The storage `backend`
-is independent of the transfer backend.
+By default, transfers use one-sided writes when every rank has NCCL 2.29.7
+or newer with host RMA support. Otherwise, they use two-sided send/receive.
+To require a specific mode, import `TransferBackend` from `instanttensor` and
+set `transfer_backend` to `TransferBackend.NCCL_ONE_SIDED` or
+`TransferBackend.NCCL_TWO_SIDED` on every rank.
+
+An unavailable backend explicitly requested by the caller fails at open.
+The storage `backend` is independent of the transfer backend.
 
 Passing all files in a single `safe_open` call lets the backend plan reads across files and typically provides higher throughput than loading each file separately. This applies to both single-GPU and distributed loading.
 

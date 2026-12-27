@@ -88,6 +88,23 @@ public:
 };
 }
 
+string nccl_one_sided_unavailable_reason(size_t communicator) {
+    if (!communicator || !nccl_binding::init())
+        throw std::invalid_argument("distributed loading requires a NCCL communicator");
+    if (!nccl_binding::has_host_rma_api())
+        return "NCCL_ONE_SIDED requires NCCL host RMA APIs (NCCL 2.29.7 or newer)";
+    int runtime_version;
+    NCCL_CHECK(ncclGetVersion(&runtime_version));
+    if (runtime_version < ncclCommProperties_t::abi_version)
+        return "NCCL_ONE_SIDED requires NCCL 2.29.7 or newer to query host RMA support "
+               "(loaded version code " + std::to_string(runtime_version) + ")";
+    ncclCommProperties_t properties{};
+    NCCL_CHECK(ncclCommQueryProperties(reinterpret_cast<ncclComm_t>(communicator), &properties));
+    if (!properties.hostRmaSupport)
+        return "NCCL_ONE_SIDED requires host RMA support on this communicator";
+    return {};
+}
+
 Loader::Loader(const vector<string>& filenames, int device, int rank, int world_size,
     size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_maximum_tensor_size,
     size_t chunk_size, size_t io_depth, int backend,
@@ -102,7 +119,7 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
     if (transfer_backend != TransferBackend::NCCL_TWO_SIDED && transfer_backend != TransferBackend::NCCL_ONE_SIDED)
         throw std::invalid_argument("invalid transfer backend");
     if (this->one_sided() && !nccl_binding::has_host_rma_api())
-        throw std::runtime_error("NCCL_ONE_SIDED requires NCCL host RMA APIs (NCCL 2.29 or newer)");
+        throw std::runtime_error("NCCL_ONE_SIDED requires NCCL host RMA APIs");
     if (this->rank < 0 || this->rank >= this->world_size || !io_depth || io_depth > MAX_IO_DEPTH ||
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
         !this->aligned_maximum_tensor_size || this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT)

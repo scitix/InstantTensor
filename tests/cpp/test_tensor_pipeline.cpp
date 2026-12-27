@@ -274,6 +274,14 @@ static void test_one_sided_forwarding() {
     static cudaStream_t put_stream = nullptr, wait_stream = nullptr;
     static std::atomic<int64_t> puts{0}, waits{0}, puts_complete{0}, waits_complete{0};
     struct Event { bool put; int64_t sequence; };
+    ncclGetVersion_fn = [](int *version) { *version = 23207; return ncclSuccess; };
+    ncclCommQueryProperties_fn = [](ncclComm_t comm, ncclCommProperties_t *props) {
+        assert(comm == reinterpret_cast<void*>(1));
+        // Even a newer runtime must see the ABI that matches our buffer.
+        assert(props->version == 22907 && props->size == 56 && props->magic == 0xcafebeef);
+        props->hostRmaSupport = true;
+        return ncclSuccess;
+    };
     ncclMemAlloc_fn = [](void **ptr, size_t bytes) {
         *ptr = pool = malloc(bytes);
         return ncclSuccess;
@@ -445,6 +453,26 @@ static void test_failed_rma_teardown(bool abort_succeeds) {
     if (!abort_succeeds) free(allocation);  // Release the mock's backing store.
 }
 
+static void test_one_sided_preflight() {
+    const auto get_version = ncclGetVersion_fn;
+    const auto query = ncclCommQueryProperties_fn;
+    assert(nccl_one_sided_unavailable_reason(1).empty());
+    ncclCommQueryProperties_fn = nullptr;
+    assert(nccl_one_sided_unavailable_reason(1).find("host RMA APIs") != string::npos);
+    static int runtime_version = 22903;
+    ncclGetVersion_fn = [](int *version) { *version = runtime_version; return ncclSuccess; };
+    ncclCommQueryProperties_fn = [](ncclComm_t, ncclCommProperties_t *props) {
+        assert(runtime_version == 22907);
+        props->hostRmaSupport = false;
+        return ncclSuccess;
+    };
+    assert(nccl_one_sided_unavailable_reason(1).find("22903") != string::npos);
+    runtime_version = 22907;
+    assert(nccl_one_sided_unavailable_reason(1).find("host RMA support on this communicator") != string::npos);
+    ncclGetVersion_fn = get_version;
+    ncclCommQueryProperties_fn = query;
+}
+
 static void test_demand_host_registration() {
     auto original_register = cudaHostRegister_fn;
     auto original_unregister = cudaHostUnregister_fn;
@@ -561,6 +589,7 @@ int main() {
     test_release_after_close_reclaims_slot();
     test_failure_during_transfer_poll();
     test_one_sided_forwarding();
+    test_one_sided_preflight();
     test_failed_rma_teardown(true);
     test_failed_rma_teardown(false);
 }

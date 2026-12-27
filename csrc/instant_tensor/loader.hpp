@@ -11,6 +11,8 @@ namespace instanttensor {
 
 enum class TransferBackend { NCCL_TWO_SIDED = 1, NCCL_ONE_SIDED };
 
+string nccl_one_sided_unavailable_reason(size_t communicator);
+
 struct UserReadyTensor { size_t tensor_id; void *data; size_t size; };
 // Staging is host memory for ordinary IO, device memory for cuFile/FGDS.
 struct StagingCopyTask { size_t tensor_id; size_t logical_staging_offset; size_t device_offset; };

@@ -509,8 +509,8 @@ def exercise_distributed():
                 loader = safe_open(str(path), "pt", rank, process_group=dist.group.WORLD,
                                    backend=Backend.MMAP, load_now=False)
             assert reduce.call_count == 4, reduce.call_count
-            # Resource records, tensor counts and selection masks each gather once.
-            assert gather.call_count == 3, gather.call_count
+            # Resources, transfer backend, tensor count and selection masks each gather once.
+            assert gather.call_count == 4, gather.call_count
             assert loader.io_depth == 3, loader.io_depth
             assert loader.host_memory_budget == 75 << 19, loader.host_memory_budget
             assert loader.device_memory_budget == 75 << 19, loader.device_memory_budget

@@ -135,6 +135,8 @@ PYBIND11_MODULE(_C, m) {
         .def_property_readonly("storage_reads", &Loader::storage_reads)
         .def("run_tcp", &Loader::run_tcp, py::call_guard<py::gil_scoped_release>());
 
+    m.def("nccl_one_sided_unavailable_reason", &instanttensor::nccl_one_sided_unavailable_reason,
+          py::call_guard<py::gil_scoped_release>());
     m.def("transfer_backend_values", []() {
         using instanttensor::TransferBackend;
         py::dict values;

@@ -28,6 +28,23 @@ enum ncclDataType_t {
 using ncclWindow_t = void*;
 inline constexpr int NCCL_WIN_COLL_SYMMETRIC = 0x01;
 struct ncclWaitSignalDesc_t { int opCnt, peer, sigIdx, ctx; };
+// Match NCCL 2.29.7's NCCL_COMM_PROPERTIES_INITIALIZER and layout. Newer
+// runtimes use this ABI version to decide which fields they may write.
+struct ncclCommProperties_t {
+    static constexpr int abi_version = 22907;
+    size_t size = sizeof(ncclCommProperties_t);
+    unsigned int magic = 0xcafebeef;
+    unsigned int version = abi_version;
+    int rank, nRanks, cudaDev, nvmlDev;
+    bool deviceApiSupport, multimemSupport;
+    int ginType, nLsaTeams;
+    bool hostRmaSupport;
+    int railedGinType;
+};
+static_assert(sizeof(ncclCommProperties_t) == 56 && offsetof(ncclCommProperties_t, hostRmaSupport) == 44);
+
+inline ncclResult_t (*ncclGetVersion_fn)(int*) = nullptr;
+inline ncclResult_t (*ncclCommQueryProperties_fn)(ncclComm_t, ncclCommProperties_t*) = nullptr;
 inline ncclResult_t (*ncclMemAlloc_fn)(void**, size_t) = nullptr;
 inline ncclResult_t (*ncclMemFree_fn)(void*) = nullptr;
 inline ncclResult_t (*ncclCommWindowRegister_fn)(ncclComm_t, void*, size_t, ncclWindow_t*, int) = nullptr;
@@ -64,6 +81,8 @@ inline void resolve_symbols() {
     ncclRecv_fn = resolve_nccl<decltype(ncclRecv_fn)>("ncclRecv");
     ncclGetErrorString_fn = resolve_nccl<decltype(ncclGetErrorString_fn)>("ncclGetErrorString");
 
+    ncclGetVersion_fn = resolve_nccl<decltype(ncclGetVersion_fn)>("ncclGetVersion", false);
+    ncclCommQueryProperties_fn = resolve_nccl<decltype(ncclCommQueryProperties_fn)>("ncclCommQueryProperties", false);
     ncclMemAlloc_fn = resolve_nccl<decltype(ncclMemAlloc_fn)>("ncclMemAlloc", false);
     ncclMemFree_fn = resolve_nccl<decltype(ncclMemFree_fn)>("ncclMemFree", false);
     ncclCommWindowRegister_fn = resolve_nccl<decltype(ncclCommWindowRegister_fn)>("ncclCommWindowRegister", false);
@@ -100,8 +119,13 @@ inline bool init() {
 }
 
 inline bool has_host_rma_api() {
-    return ncclMemAlloc_fn && ncclMemFree_fn && ncclCommWindowRegister_fn && ncclCommWindowDeregister_fn &&
+    return ncclGetVersion_fn && ncclCommQueryProperties_fn && ncclMemAlloc_fn && ncclMemFree_fn &&
+           ncclCommWindowRegister_fn && ncclCommWindowDeregister_fn &&
            ncclPutSignal_fn && ncclSignal_fn && ncclWaitSignal_fn;
+}
+inline ncclResult_t ncclGetVersion(int *version) { return ncclGetVersion_fn(version); }
+inline ncclResult_t ncclCommQueryProperties(ncclComm_t comm, ncclCommProperties_t *props) {
+    return ncclCommQueryProperties_fn(comm, props);
 }
 inline ncclResult_t ncclMemAlloc(void **ptr, size_t size) { return ncclMemAlloc_fn(ptr, size); }
 inline ncclResult_t ncclMemFree(void *ptr) { return ncclMemFree_fn(ptr); }

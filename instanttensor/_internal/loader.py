@@ -490,10 +490,7 @@ class safe_open:
             tensor selections and local GPU indices. Loading exclusively borrows
             its NCCL communicator until close; do not use this group for other
             communication during loading. A runtime abort invalidates the group.
-        transfer_backend: Rank-to-rank GPU transport. Defaults to
-            ``TransferBackend.NCCL_TWO_SIDED`` (send/receive). Select
-            ``TransferBackend.NCCL_ONE_SIDED`` for put/wait on a communicator
-            supporting NCCL symmetric windows and host RMA. Ignored for a single rank.
+        buffer_size: Deprecated alias for ``device_buffer_size``.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
             from tensor sizes, chunk size, IO depth and the memory budget.
             Must be page aligned. Uses pinned host memory, or device memory with CUFILE/FGDS.
@@ -502,7 +499,6 @@ class safe_open:
             Shared capacity defaults to up to 512 MiB within the budget.
             Must be a multiple of the tensor alignment (16 B).
             Explicit pool sizes are preserved; unusable sizes raise an error.
-        buffer_size: Deprecated alias for ``device_buffer_size``.
         chunk_size: Maximum storage read size, rounded up to a page, at most
             1 GiB. Tensors can span multiple reads; adjacent tensors are not merged.
         io_depth: Maximum number of outstanding storage reads on this rank.
@@ -520,16 +516,21 @@ class safe_open:
             exiting the context, whichever comes first.
             Treat these views as read-only. Writing to a ``copy=False`` tensor
             can cause other ranks to receive incorrect data during forwarding.
+        backend: Backend/BackendPolicy or ordered candidate list. Defaults to
+            URING then AIO for disk, MMAP for tmpfs/ramfs. BUFFERED expands to
+            URING_BUFFERED, MMAP. Distributed selection uses rank
+            zero's order among backends available on every rank.
+        transfer_backend: Rank-to-rank GPU transport. By default, use
+            ``TransferBackend.NCCL_ONE_SIDED`` (put/wait) if every rank has
+            NCCL 2.29.7 or newer and reports host RMA support. Otherwise use
+            ``TransferBackend.NCCL_TWO_SIDED`` (send/receive). Explicitly
+            requesting an unavailable backend raises an error. Ignored for a single rank.
         tensor_filter: Optional name-pattern list interpreted using
             ``tensor_name_match_mode``. None selects all, [] selects none.
             Selections may differ across ranks. Each needed tensor is read once
             globally and forwarded only to the ranks that selected it.
         tensor_name_match_mode: ``"glob"`` (default), ``"exact"`` or ``"regex"``.
             Matching covers the entire name and is case-sensitive by default.
-        backend: Backend/BackendPolicy or ordered candidate list. Defaults to
-            URING then AIO for disk, MMAP for tmpfs/ramfs. BUFFERED expands to
-            URING_BUFFERED, MMAP. Distributed selection uses rank
-            zero's order among backends available on every rank.
 
     Numeric IO settings and pool sizes accept corresponding ``INSTANTTENSOR_*``
     environment variables when omitted. Explicit arguments take precedence.
@@ -542,7 +543,7 @@ class safe_open:
             device: Union[int, str, torch.device], process_group=None, *,
             buffer_size: Optional[int]=None, staging_buffer_size: Optional[int]=None, device_buffer_size: Optional[int]=None, chunk_size: Optional[int]=None, io_depth: Optional[int]=None,
             max_free_mem_usage: Optional[float]=None, load_now: bool = True, copy: bool = True, backend: BackendCandidates = None,
-            transfer_backend: TransferBackend = TransferBackend.NCCL_TWO_SIDED,
+            transfer_backend: Optional[TransferBackend] = None,
             tensor_filter: Optional[list[str]] = None,
             tensor_name_match_mode: Literal["exact", "glob", "regex"] = "glob"):
         """Initialize the safe_open context manager.
@@ -574,8 +575,8 @@ class safe_open:
         self.device = device
         self.device_idx = device.index
         self.process_group = process_group
-        if not isinstance(transfer_backend, TransferBackend):
-            raise ValueError("transfer_backend must be a TransferBackend")
+        if transfer_backend is not None and not isinstance(transfer_backend, TransferBackend):
+            raise ValueError("transfer_backend must be a TransferBackend or None")
         self.transfer_backend = transfer_backend
 
         self.transport = None
@@ -630,6 +631,7 @@ class safe_open:
         self.metadata_seconds = time.perf_counter() - metadata_started_at
 
         negotiation_started_at = time.perf_counter()
+        self._negotiate_transfer_backend()
         self._negotiate_tensor_selection()
         device_staging = self.backend in (Backend.CUFILE, Backend.FGDS)
         device_budget = self.device_memory_budget // 2 if device_staging else self.device_memory_budget
@@ -798,6 +800,43 @@ class safe_open:
                       for name, start, end in fields if row[start:end] != records[0][start:end]]
         if mismatched:
             raise ValueError('Loader open parameters differ across ranks: ' + ', '.join(dict.fromkeys(mismatched)))
+
+    def _negotiate_transfer_backend(self):
+        if self.world_size == 1:
+            self.transfer_backend = TransferBackend.NCCL_TWO_SIDED
+            return
+
+        requested = self.transfer_backend.value if self.transfer_backend else 0
+        local_host_rma = 0
+        query_error = None
+        if self.transfer_backend != TransferBackend.NCCL_TWO_SIDED:
+            try:
+                communicator = self.process_group._get_backend(self.device)._comm_ptr()
+                unavailable_reason = _C.nccl_one_sided_unavailable_reason(communicator)
+                local_host_rma = int(not unavailable_reason)
+            except Exception as error:
+                # Report a query failure only after all peers have entered the gather.
+                local_host_rma = -1
+                query_error = error
+
+        # Explicit two-sided requests skip the RMA query but still participate in agreement.
+        statuses = torch.empty((self.world_size, 2), dtype=torch.int32, device=self.device)
+        local_status = statuses[self.rank]
+        local_status.copy_(torch.tensor([requested, local_host_rma], dtype=torch.int32, device=self.device))
+        dist.all_gather_into_tensor(statuses.view(-1), local_status, group=self.process_group)
+        requests, host_rma_by_rank = statuses.T.tolist()
+        if any(backend != requested for backend in requests):
+            raise ValueError("transfer_backend differs across ranks")
+        if self.transfer_backend == TransferBackend.NCCL_TWO_SIDED:
+            return
+        if -1 in host_rma_by_rank:
+            rank = host_rma_by_rank.index(-1)
+            raise RuntimeError(f"Failed to query NCCL communicator properties on rank {rank}") from query_error
+        if self.transfer_backend is None:
+            self.transfer_backend = (TransferBackend.NCCL_ONE_SIDED if all(host_rma_by_rank)
+                                     else TransferBackend.NCCL_TWO_SIDED)
+        elif not all(host_rma_by_rank):
+            raise RuntimeError(unavailable_reason or "NCCL host RMA is unavailable on another rank")
 
     @on_loader_device
     def _open(self):
