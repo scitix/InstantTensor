@@ -32,6 +32,7 @@ def make_loader(process_group, device):
     loader.io_depth = 2
     loader.backend = impl.Backend.URING
     loader.transfer_backend = impl.TransferBackend.NCCL_TWO_SIDED
+    loader.transfer_policy = impl.TransferPolicy.MEMORY_FIRST
     loader.tensor_ranges = [(0, 128, 1 << 32), (1, 128, 128)]
     loader.tensor_keep = [True, False]
     return loader
@@ -49,8 +50,8 @@ class OpenParamsTest(unittest.TestCase):
 
             def gather(statuses, local_status, group):
                 self.assertEqual(local_status[0].item(), requested.value if requested else 0)
-                statuses[2] = local_status[0]
-                statuses[3] = remote_status
+                statuses[3:] = local_status
+                statuses[4] = remote_status
 
             with mock.patch.object(impl._C, 'nccl_one_sided_unavailable_reason', side_effect=[local_reason]) as query, \
                  mock.patch.object(dist, 'all_gather_into_tensor', side_effect=gather) as exchange:
@@ -88,6 +89,7 @@ class OpenParamsTest(unittest.TestCase):
         gather.assert_not_called()
         self.assertIs(loader.transfer_backend, impl.TransferBackend.NCCL_TWO_SIDED)
         native_open.assert_called_once()
+        self.assertEqual(native_open.call_args.args[3], [0])
         native_open.return_value.start.assert_not_called()
         self.assertIs(loader.loader_handle, native_open.return_value)
         with mock.patch.object(torch.cuda, "device"), mock.patch.object(torch.cuda, "current_stream"):
@@ -163,9 +165,21 @@ def exercise_distributed(backend):
             else:
                 raise AssertionError(f'Rank {rank} missed a mismatched {field} during negotiation')
 
+        loader.transfer_backend = impl.TransferBackend.NCCL_TWO_SIDED
+        for peer_policy, reason in [('NETWORK_FIRST', 'differs across ranks'), ('invalid', 'invalid on rank 1')]:
+            policy = peer_policy if rank == 1 else 'MEMORY_FIRST'
+            with mock.patch.dict(os.environ, INSTANTTENSOR_EXP_TRANSFER_POLICY=policy):
+                try:
+                    loader._negotiate_transfer_backend()
+                except ValueError as error:
+                    assert 'INSTANTTENSOR_EXP_TRANSFER_POLICY' in str(error) and reason in str(error)
+                else:
+                    raise AssertionError(f'unexpected transfer policy accepted: {peer_policy}')
+
         changes = [
             ('device_buffer_size', 1 << 27), ('aligned_maximum_tensor_size', 32), ('chunk_size', 1 << 22),
             ('transfer_backend', impl.TransferBackend.NCCL_ONE_SIDED),
+            ('transfer_policy', impl.TransferPolicy.NETWORK_FIRST),
             ('io_depth', 3), ('backend', impl.Backend.AIO),
             # Only the upper 32 bits differ, so truncating ranges would miss this.
             ('tensor_ranges', [(0, 128, 0), (1, 128, 128)]),

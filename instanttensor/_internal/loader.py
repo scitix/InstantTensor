@@ -94,6 +94,18 @@ class TransferBackend(Enum):
 del _transfer_backend_values
 
 
+_transfer_policy_values = _C.transfer_policy_values()
+
+
+class TransferPolicy(Enum):
+    """Experimental tensor forwarding topology."""
+    MEMORY_FIRST = _transfer_policy_values["MEMORY_FIRST"]
+    NETWORK_FIRST = _transfer_policy_values["NETWORK_FIRST"]
+
+
+del _transfer_policy_values
+
+
 class BackendPolicy(Enum):
     BUFFERED = "BUFFERED"
 
@@ -215,6 +227,12 @@ def env_backend():
     if not candidates:
         raise ValueError("INSTANTTENSOR_BACKEND cannot be empty")
     return candidates
+
+
+def env_exp_transfer_policy():
+    name = os.environ.get("INSTANTTENSOR_EXP_TRANSFER_POLICY", "MEMORY_FIRST")
+    return TransferPolicy.__members__.get(name.strip().upper())
+
 
 def env_chunk_size():
     ret = os.environ.get("INSTANTTENSOR_CHUNK_SIZE")
@@ -496,7 +514,8 @@ class safe_open:
             from tensor sizes, chunk size, IO depth and the memory budget.
             Must be page aligned. Uses pinned host memory, or device memory with CUFILE/FGDS.
         device_buffer_size: Byte capacity of the final GPU pool. Must fit two
-            aligned maximum-sized tensors plus at least one shared alignment unit.
+            aligned maximum-sized tensors (three for NETWORK_FIRST) plus
+            at least one shared alignment unit.
             Shared capacity defaults to up to 512 MiB within the budget.
             Must be a multiple of the tensor alignment (16 B).
             Explicit pool sizes are preserved; unusable sizes raise an error.
@@ -642,6 +661,7 @@ class safe_open:
         sizes = resolve_buffer_sizes(
             self.tensor_ranges, self.tensor_target_ranks, page_size=os.sysconf('SC_PAGE_SIZE'),
             chunk_size=self.chunk_size, io_depth=self.io_depth, max_local_world_size=self.max_local_world_size,
+            reserved_region_count=_C.reserved_buffer_count(self.transfer_policy.value),
             staging_budget=staging_budget, device_budget=device_budget,
             staging_size=config.staging_buffer_size, device_size=config.device_buffer_size)
         self.staging_buffer_size = sizes.staging
@@ -789,7 +809,7 @@ class safe_open:
             ranges.byteswap()
         values = [os.sysconf('SC_PAGE_SIZE'), self.device_buffer_size, self.staging_buffer_size,
                   self.aligned_maximum_tensor_size, self.chunk_size, self.io_depth,
-                  self.backend.value, self.transfer_backend.value]
+                  self.backend.value, self.transfer_backend.value, self.transfer_policy.value]
         values.extend(struct.unpack('<4q', hashlib.sha256(ranges.tobytes()).digest()))
         rows = torch.empty((self.world_size, len(values)), dtype=torch.int64, device=self.device)
         record = rows[self.rank]
@@ -798,14 +818,19 @@ class safe_open:
         records = rows.tolist()
         fields = [('page_size', 0, 1), ('device_buffer_size', 1, 2), ('staging_buffer_size', 2, 3),
                   ('aligned_maximum_tensor_size', 3, 4), ('chunk_size', 4, 5), ('io_depth', 5, 6),
-                  ('backend', 6, 7), ('transfer_backend', 7, 8), ('tensor_ranges', 8, 12)]
+                  ('backend', 6, 7), ('transfer_backend', 7, 8), ('transfer_policy', 8, 9),
+                  ('tensor_ranges', 9, 13)]
         mismatched = [name for row in records[1:] if row != records[0]
                       for name, start, end in fields if row[start:end] != records[0][start:end]]
         if mismatched:
             raise ValueError('Loader open parameters differ across ranks: ' + ', '.join(dict.fromkeys(mismatched)))
 
     def _negotiate_transfer_backend(self):
+        self.transfer_policy = env_exp_transfer_policy()
+        invalid_policy = "INSTANTTENSOR_EXP_TRANSFER_POLICY must be MEMORY_FIRST or NETWORK_FIRST"
         if self.world_size == 1:
+            if self.transfer_policy is None:
+                raise ValueError(invalid_policy)
             self.transfer_backend = TransferBackend.NCCL_TWO_SIDED
             return
 
@@ -823,13 +848,21 @@ class safe_open:
                 query_error = error
 
         # Explicit two-sided requests skip the RMA query but still participate in agreement.
-        statuses = torch.empty((self.world_size, 2), dtype=torch.int32, device=self.device)
+        # Agree before checking the policy-dependent device memory requirement.
+        statuses = torch.empty((self.world_size, 3), dtype=torch.int32, device=self.device)
         local_status = statuses[self.rank]
-        local_status.copy_(torch.tensor([requested, local_host_rma], dtype=torch.int32, device=self.device))
+        # Report invalid settings collectively so peers do not hang in the gather.
+        local_policy = self.transfer_policy.value if self.transfer_policy is not None else -1
+        local_status.copy_(torch.tensor([requested, local_host_rma, local_policy],
+                                        dtype=torch.int32, device=self.device))
         dist.all_gather_into_tensor(statuses.view(-1), local_status, group=self.process_group)
-        requests, host_rma_by_rank = statuses.T.tolist()
+        requests, host_rma_by_rank, policies = statuses.T.tolist()
         if any(backend != requested for backend in requests):
             raise ValueError("transfer_backend differs across ranks")
+        if -1 in policies:
+            raise ValueError(f"{invalid_policy} (invalid on rank {policies.index(-1)})")
+        if any(policy != local_policy for policy in policies):
+            raise ValueError("INSTANTTENSOR_EXP_TRANSFER_POLICY differs across ranks")
         if self.transfer_backend == TransferBackend.NCCL_TWO_SIDED:
             return
         if -1 in host_rma_by_rank:
@@ -851,7 +884,7 @@ class safe_open:
         transport = self.transport
         try:
             if transport is not None:
-                debug_log("Using transfer backend %s", self.transfer_backend.name)
+                debug_log("Using transfer backend %s, policy %s", self.transfer_backend.name, self.transfer_policy.name)
                 debug_log("TCP control listener: %s", transport.endpoints[self.rank])
             if directory := env_trace_dir():
                 from instanttensor.trace._recorder import TraceSession
@@ -859,11 +892,11 @@ class safe_open:
 
             self._check_open_params()
             self.loader_handle = _C.Loader(
-                self.filename, self.device_idx, self.rank, self.world_size,
+                self.filename, self.device_idx, self.rank, transport.node_id_by_rank if transport else [0],
                 transport.communicator if transport else 0,
                 self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
                 self.chunk_size, self.io_depth, self.backend.value, self.tensor_ranges,
-                self.tensor_target_ranks, self.trace is not None, self.transfer_backend.value,
+                self.tensor_target_ranks, self.trace is not None, self.transfer_backend.value, self.transfer_policy.value,
                 transport.listener.fileno() if transport else -1,
                 transport.magic if transport else 0,
                 transport.endpoints if transport else [],

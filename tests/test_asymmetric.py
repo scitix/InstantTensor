@@ -38,6 +38,13 @@ def test_asymmetric_distributed_loading(mode, tmp_path):
             response, = [m for m in row['messages'] if m['kind'] == 'TENSOR_CLAIM_RESPONSE']
             assert response['dst'] == row['owner']
             assert response['route'] <= response['tx'] <= response['rx'] <= response['dispatch'] <= row['assigned']
+            for op in row['gpu']:
+                if op['kind'] not in ('put', 'send'):
+                    continue
+                hop = [m for m in row['messages'] if m.get('transfer_src') == op['rank']
+                       and m['transfer_dst'] == op['peer']]
+                assert len(hop) == (3 if op['kind'] == 'put' else 4)
+                assert all('route' in m and 'dispatch' in m for m in hop)
 
 
 def worker():
@@ -62,7 +69,8 @@ def worker():
         save_file(data, path)
         # Runtime failure aborts WORLD, so it must be the final scenario.
         for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'empty-msn-rank',
-                         'early-close', 'all-empty', 'subgroup', 'forced-wrap', 'init-failure', 'failure'):
+                         'early-close', 'all-empty', 'subgroup', 'forced-wrap',
+                         'memory-first', 'network-first', 'init-failure', 'failure'):
             if scenario == 'subgroup':
                 group = dist.new_group([0, 2], backend='nccl')
             elif scenario == 'init-failure':
@@ -90,7 +98,12 @@ def worker():
             caught = False
             native_loader = _C.Loader
 
-            def construct_with_wrap_source(*args):
+            def construct_native_loader(*args):
+                assert args[3] == [0] * world  # All group members run on this host, including subgroups.
+                if scenario in ('memory-first', 'network-first'):
+                    # Emulate two nodes with real NCCL transfers. An origin on
+                    # rank 0 has both a local and a remote forwarding reference.
+                    return native_loader(*args[:3], [0, 0, 1], *args[4:])
                 if scenario != 'forced-wrap':
                     return native_loader(*args)
                 # Rank 0 has no demand. Admit rank 2's claim before rank 1 starts
@@ -107,15 +120,22 @@ def worker():
 
             loader = None
             try:
+                if scenario == 'network-first':
+                    os.environ['INSTANTTENSOR_EXP_TRANSFER_POLICY'] = 'NETWORK_FIRST'
+                elif scenario == 'memory-first':
+                    os.environ['INSTANTTENSOR_EXP_TRANSFER_POLICY'] = 'MEMORY_FIRST'
+                else:
+                    os.environ.pop('INSTANTTENSOR_EXP_TRANSFER_POLICY', None)
                 loader = safe_open(path, 'pt', rank, process_group=group, tensor_filter=names,
                     backend=Backend.URING, transfer_backend=transfer_backend, chunk_size=16384, io_depth=3, load_now=False,
                     copy=scenario not in ('early-close', 'forced-wrap'),
-                    staging_buffer_size=405504, device_buffer_size=800016)
+                    staging_buffer_size=405504, device_buffer_size=1200016 if scenario == 'network-first' else 800016)
+                assert loader.transfer_policy.name == ('NETWORK_FIRST' if scenario == 'network-first' else 'MEMORY_FIRST')
                 if scenario == 'init-failure':
                     if local_rank == 0:
                         Path(path).write_bytes(b'')
                     dist.barrier(group)
-                with patch.object(_C, 'Loader', construct_with_wrap_source), loader:
+                with patch.object(_C, 'Loader', construct_native_loader), loader:
                     assert loader.transport.listener.fileno() >= 0
                     assert len(loader.transport.endpoints) == world
                     assert loader.transport.backend is group._get_backend(loader.device)

@@ -1,5 +1,6 @@
 #include <instant_tensor/pipeline/scheduling.hpp>
 #include <instant_tensor/pipeline/channel.hpp>
+#include <instant_tensor/pipeline/transfer_topology.hpp>
 #include <cassert>
 #include <numeric>
 #include <random>
@@ -59,7 +60,85 @@ static void test_adaptive_claims() {
     }
 }
 
+static void test_transfer_topology(const std::vector<int> &nodes) {
+    // Exhaust every nonempty target mask and every eligible storage reader.
+    for (auto policy : {TransferPolicy::MEMORY_FIRST, TransferPolicy::NETWORK_FIRST}) {
+        TransferTopology topology(nodes, policy);
+        for (unsigned mask = 1; mask < (1u << nodes.size()); ++mask) {
+            std::vector<int> targets;
+            unsigned target_nodes = 0;
+            for (int rank = 0; rank < int(nodes.size()); ++rank) {
+                if (mask & (1u << rank)) {
+                    targets.push_back(rank);
+                    target_nodes |= 1u << nodes[rank];
+                }
+            }
+            for (int origin : targets) {
+                unsigned visited = 0;
+                int remote_hops = 0;
+                auto visit = [&](auto &self, int rank, int phase) -> void {
+                    assert((mask & (1u << rank)) && !(visited & (1u << rank)));
+                    visited |= 1u << rank;
+                    assert(phase < reserved_buffer_count(policy));
+                    auto next = topology.destinations(targets, origin, rank);
+                    for (int child : {next.remote, next.local}) {
+                        if (child < 0) continue;
+                        assert((child == next.remote) == (nodes[rank] != nodes[child]));
+                        if (child == next.remote) ++remote_hops;
+                        self(self, child, phase + (topology.logical_rank(child) < topology.logical_rank(rank)));
+                    }
+                };
+                visit(visit, origin, 0);
+                assert(visited == mask && remote_hops == std::popcount(target_nodes) - 1);
+            }
+        }
+    }
+}
+
+static void test_transfer_paths() {
+    std::vector<int> nodes(32), targets(32);
+    std::iota(targets.begin(), targets.end(), 0);
+    for (int rank : targets) nodes[rank] = rank / 8;
+    TransferTopology memory(nodes, TransferPolicy::MEMORY_FIRST);
+    TransferTopology network(nodes, TransferPolicy::NETWORK_FIRST);
+    assert(memory.destinations(targets, 24, 24).remote == 1);
+    assert(network.destinations(targets, 24, 24).remote == 0);
+    assert(network.destinations(targets, 24, 0).local == 1);
+    // The original sender to node 1 is unchanged after switching node 0's receiver.
+    auto branch = network.destinations(targets, 24, 1);
+    assert(branch.remote == 9 && branch.local == 2);
+    std::vector<int> sends(32), receives(32);
+    for (int origin : targets) for (int rank : targets) {
+        int peer = network.destinations(targets, origin, rank).remote;
+        if (peer >= 0) {
+            assert(rank % 8 == peer % 8);
+            ++sends[rank];
+            ++receives[peer];
+        }
+    }
+    for (int rank : targets) assert(sends[rank] == 3 && receives[rank] == 3);
+
+    // With node 1 first reached at local rank 2, node 0 sends from its
+    // latest eligible predecessor, rank 1. Node 3 does not participate.
+    targets = {0, 1, 10, 18};
+    assert(memory.destinations(targets, 0, 0).remote == -1);
+    assert(memory.destinations(targets, 0, 1).remote == 10);
+    assert(memory.destinations(targets, 0, 10).remote == 18);
+    targets = {0, 1, 9, 10, 16, 17};
+    assert(network.destinations(targets, 0, 16).remote == 9);
+    // 3 -> 1 -> 0 decreases logical rank twice and requires the third phase.
+    const std::vector<int> pair_of_nodes{0, 0, 1, 1};
+    TransferTopology two_wraps(pair_of_nodes, TransferPolicy::NETWORK_FIRST);
+    targets = {0, 1, 2, 3};
+    assert(two_wraps.destinations(targets, 3, 3).remote == 1);
+    assert(two_wraps.destinations(targets, 3, 1).local == 0);
+}
+
 int main() {
+    test_transfer_topology({0,0,0,0,1,1,1,1,2,2,2,2});
+    test_transfer_topology({0,0,0,1,1,1,2,2,2,3,3,3});
+    test_transfer_topology({0,1,2,1,0,1,3});
+    test_transfer_paths();
     test_claim_budget();
     test_adaptive_claims();
     setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "", 1);

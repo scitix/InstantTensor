@@ -18,13 +18,15 @@ struct Event {
     const char *kind;
     int64_t tensor_id; // Batch-level claim responses use -1.
     int64_t start, end, arg0, arg1, arg2;
+    int64_t transfer_destination = -1;
 };
 
 struct alignas(64) Log {
     std::deque<Event> events;
 
-    void mark(const char *kind, int64_t tensor_id, int64_t arg0 = 0, int64_t arg1 = 0, int64_t arg2 = 0) {
-        this->events.push_back({kind, tensor_id, now(), 0, arg0, arg1, arg2});
+    void mark(const char *kind, int64_t tensor_id, int64_t arg0 = 0, int64_t arg1 = 0, int64_t arg2 = 0,
+              int64_t transfer_destination = -1) {
+        this->events.push_back({kind, tensor_id, now(), 0, arg0, arg1, arg2, transfer_destination});
     }
 
     void span(const char *kind, int64_t tensor_id, int64_t start, int64_t end,

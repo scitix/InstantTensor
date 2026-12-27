@@ -272,12 +272,13 @@ argument takes precedence over its corresponding environment variable.
 | --- | --- | --- |
 | `INSTANTTENSOR_BACKEND` | Comma-separated backend or policy candidates, for example `URING,AIO` or `BUFFERED`. | Automatically select by filesystem type. |
 | `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Based on tensor sizes, chunk size and IO depth. The default can exceed `40 GiB // max_local_world_size` to fit the largest tensor within the staging budget. |
-| `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Two maximum-sized tensors plus up to 512 MiB shared capacity. |
+| `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Policy-dependent reserved capacity plus up to 512 MiB shared capacity. |
 | `INSTANTTENSOR_BUFFER_SIZE` | Deprecated alias for the final GPU pool size. | Unset. |
 | `INSTANTTENSOR_CHUNK_SIZE` | File I/O chunk size in bytes. | Automatically determined for the selected backend. |
 | `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight; also sets the worker count for `MMAP`, `CUFILE`, and `FGDS`. The maximum is 1024. | Automatically determined for the selected backend. |
 | `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY` | Rank 0's experimental task policy. `SIZE` and `TARGET_COUNT` disable preassignment and claim eligible tensors by descending size buckets or by ascending target count followed by descending size buckets. Unset or empty uses normal preassignment. | Empty |
 | `INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE` | Set to `1` to disable post-assignment redistribution across files and file interleaving in the preassigned and shared task lists. | `0` |
+| `INSTANTTENSOR_EXP_TRANSFER_POLICY` | Set the same forwarding policy on all ranks. `MEMORY_FIRST` visits nodes in logical rank order. `NETWORK_FIRST` reserves a third GPU region to match local ranks on the first eligible cross-node hop. | `MEMORY_FIRST` |
 | `INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN` | Set to `1` to pin the entire host staging pool during open. By default the H2D worker pins 64 MiB chunks on demand. | `0` |
 | `INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN` | Set to `1` to complete NCCL one-sided window registration and signal warmup during open. By default the P2P worker handles both. | `0` |
 | `INSTANTTENSOR_MAX_FREE_MEM_USAGE` | Fraction applied to negotiated host/device memory budgets; both pools are constrained by their respective budgets. | `0.5` |
@@ -292,10 +293,11 @@ budget equally between host and device.
 
 Both pools must fit the largest tensor selected anywhere in the group, with
 page padding for storage IO and dtype alignment for GPU storage. The final pool
-reserves space for two such tensors plus at least one shared alignment unit.
+reserves space for two such tensors (three with `NETWORK_FIRST`) plus at
+least one shared alignment unit.
 Staging capacity must be a positive multiple of the page size, and device
 capacity a multiple of 16 B. Empty payloads default to one staging page and
-three device alignment units. Explicit
+one device alignment unit per reserved region plus one shared unit. Explicit
 sizes are never silently enlarged or reduced; unusable configurations fail.
 `buffer_size` is a deprecated alias for `device_buffer_size`.
 

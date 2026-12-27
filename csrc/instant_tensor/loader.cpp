@@ -104,15 +104,17 @@ string nccl_one_sided_unavailable_reason(size_t communicator) {
     return {};
 }
 
-Loader::Loader(const vector<string>& filenames, int device, int rank, int world_size,
+Loader::Loader(const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
     size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_maximum_tensor_size,
     size_t chunk_size, size_t io_depth, int backend,
     vector<TensorInfo> tensors, bool trace_enabled, TransferBackend transfer_backend,
-    TCPBootstrap tcp)
-    : tensors(std::move(tensors)), rank(rank), world_size(world_size),
+    TransferPolicy transfer_policy, TCPBootstrap tcp)
+    : tensors(std::move(tensors)), rank(rank), world_size(node_id_by_rank.size()),
+      node_id_by_rank(std::move(node_id_by_rank)),
       communicator(reinterpret_cast<ncclComm_t>(communicator)), transfer_backend(transfer_backend),
+      transfer_policy(transfer_policy),
       device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size),
-      control_send_queue(world_size > 1) {
+      control_send_queue(this->world_size > 1) {
     if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
     if (this->world_size > 1 && (!this->communicator || !nccl_binding::init()))
         throw std::invalid_argument("distributed loading requires a NCCL communicator");
@@ -126,11 +128,15 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
         !this->aligned_maximum_tensor_size || this->aligned_maximum_tensor_size % TENSOR_ALIGNMENT)
         throw std::invalid_argument("invalid tensor pipeline configuration");
+    for (int node_id : this->node_id_by_rank)
+        if (node_id < 0 || node_id >= this->world_size)
+            throw std::invalid_argument("invalid node ID");
     if (!staging_size || staging_size % PAGE_SIZE)
         throw std::invalid_argument("staging_size must be positive and page aligned");
+    const int reserved_region_count = reserved_buffer_count(this->transfer_policy);
     if (this->device_buffer_size < TENSOR_ALIGNMENT || this->device_buffer_size % TENSOR_ALIGNMENT ||
-        this->aligned_maximum_tensor_size > (this->device_buffer_size - TENSOR_ALIGNMENT) / 2)
-        throw std::invalid_argument("device_buffer_size must fit both reserved regions and at least one shared alignment unit");
+        this->aligned_maximum_tensor_size > (this->device_buffer_size - TENSOR_ALIGNMENT) / reserved_region_count)
+        throw std::invalid_argument("device_buffer_size must fit all reserved regions and at least one shared alignment unit");
     for (const auto &tensor : this->tensors) {
         if (tensor.file_index >= filenames.size())
             throw std::invalid_argument("invalid tensor file index");
@@ -736,13 +742,19 @@ void Loader::run_device_manager() {
     struct DeviceTensorState {
         size_t device_offset;
         int pool_index, buffer_phase, origin_rank;
-        bool user_reference_released = false, forwarding_reference_released = false;
+        bool user_reference_released = false;
+        // Close can release the user reference before the incoming copy finishes.
+        int pending_forward_count = -1; // Unknown until delivery, zero once every send completes.
     };
-    std::array<BufferAllocator, 3> device_pool_allocators{
-        BufferAllocator(this->aligned_maximum_tensor_size, TENSOR_ALIGNMENT),
-        BufferAllocator(this->aligned_maximum_tensor_size, TENSOR_ALIGNMENT),
-        BufferAllocator(this->device_buffer_size - 2 * this->aligned_maximum_tensor_size, TENSOR_ALIGNMENT)};
-    std::array<size_t, 3> device_pool_offsets{0, this->aligned_maximum_tensor_size, 2 * this->aligned_maximum_tensor_size};
+    TransferTopology topology(this->node_id_by_rank, this->transfer_policy);
+    const int reserved_region_count = reserved_buffer_count(this->transfer_policy);
+    const int shared_pool_index = reserved_region_count;
+    const size_t region_size = this->aligned_maximum_tensor_size;
+    vector<BufferAllocator> device_pool_allocators;
+    device_pool_allocators.reserve(reserved_region_count + 1);
+    for (int phase = 0; phase < reserved_region_count; ++phase)
+        device_pool_allocators.emplace_back(region_size, TENSOR_ALIGNMENT);
+    device_pool_allocators.emplace_back(this->device_buffer_size - reserved_region_count * region_size, TENSOR_ALIGNMENT);
     std::map<size_t, DeviceTensorState> device_tensors;
     std::deque<StagingCopyTask> copies_awaiting_device_memory;
     std::deque<ControlMessage> pending_transfer_requests;
@@ -761,14 +773,14 @@ void Loader::run_device_manager() {
 
     auto try_allocate_device_tensor = [&](size_t tensor_id, int buffer_phase, int origin_rank) {
         if (device_tensors.count(tensor_id)) throw std::logic_error("duplicate tensor allocation");
-        // b0 dependencies increase rank; after the sole wrap they enter b1,
-        // whose dependencies again increase rank. Never borrow the other
-        // phase's reserved capacity: that would reintroduce a memory wait cycle.
-        for (int pool_index : {buffer_phase, 2}) {
+        // Dependencies increase (phase, logical rank). Sharing another phase's
+        // reserved space could introduce a circular allocation wait.
+        if (buffer_phase < 0 || buffer_phase >= reserved_region_count) throw std::logic_error("invalid transfer phase");
+        for (int pool_index : {buffer_phase, shared_pool_index}) {
             if (auto aligned_pool_offset = device_pool_allocators[pool_index].allocate(this->tensors[tensor_id].size)) {
                 if (this->recorder) this->recorder->device.mark("device", tensor_id, origin_rank, pool_index);
                 device_tensors.emplace(tensor_id, DeviceTensorState{
-                    device_pool_offsets[pool_index] + *aligned_pool_offset, pool_index, buffer_phase, origin_rank});
+                    pool_index * region_size + *aligned_pool_offset, pool_index, buffer_phase, origin_rank});
                 return true;
             }
         }
@@ -781,13 +793,13 @@ void Loader::run_device_manager() {
         if (!this->user_close_requested)
             this->user_ready_tensors.push({tensor_id, (char*)this->final_device_buffer + tensor_state.device_offset, this->tensors[tensor_id].size});
         const auto &target_ranks = this->tensors[tensor_id].target_ranks;
-        auto current_rank_position = std::find(target_ranks.begin(), target_ranks.end(), this->rank);
-        if (current_rank_position == target_ranks.end()) throw std::logic_error("unsolicited tensor");
-        int next_rank = target_ranks[(current_rank_position - target_ranks.begin() + 1) % target_ranks.size()];
-        if (next_rank == tensor_state.origin_rank) tensor_state.forwarding_reference_released = true;
-        else {
-            int buffer_phase = tensor_state.buffer_phase + (this->rank > next_rank);
-            if (buffer_phase > 1) throw std::logic_error("tensor crossed rank ring twice");
+        auto next = topology.destinations(target_ranks, tensor_state.origin_rank, this->rank);
+        tensor_state.pending_forward_count = 0;
+        for (int next_rank : {next.remote, next.local}) {
+            if (next_rank < 0) continue;
+            int buffer_phase = tensor_state.buffer_phase +
+                (topology.logical_rank(this->rank) > topology.logical_rank(next_rank));
+            ++tensor_state.pending_forward_count;
             this->scheduler_to_loader.push({next_rank, {TRANSFER_REQUEST, static_cast<int64_t>(tensor_id), this->rank,
                 next_rank, tensor_state.origin_rank, buffer_phase, 0, 0, 0}});
         }
@@ -804,9 +816,9 @@ void Loader::run_device_manager() {
         }
         for (auto it = device_tensors.begin(); it != device_tensors.end();) {
             auto &tensor_state = it->second;
-            if ((closing || tensor_state.user_reference_released) && tensor_state.forwarding_reference_released) {
+            if ((closing || tensor_state.user_reference_released) && tensor_state.pending_forward_count == 0) {
                 device_pool_allocators[tensor_state.pool_index].release(
-                    tensor_state.device_offset - device_pool_offsets[tensor_state.pool_index]);
+                    tensor_state.device_offset - tensor_state.pool_index * region_size);
                 if (this->recorder) this->recorder->device.mark("free", it->first);
                 it = device_tensors.erase(it);
                 made_progress = true;
@@ -880,7 +892,7 @@ void Loader::run_device_manager() {
                     written.peer_sequence = completed_transfer.peer_sequence;
                     this->scheduler_to_loader.push({peer, written});
                 }
-                device_tensors.at(completed_transfer.tensor_id).forwarding_reference_released = true;
+                --device_tensors.at(completed_transfer.tensor_id).pending_forward_count;
             } else deliver_and_forward_tensor(completed_transfer.tensor_id);
             --pending_transfer_count;
             made_progress = true;
@@ -989,7 +1001,8 @@ void Loader::run_coordinator() {
         if (message.kind == TENSOR_CLAIM_REQUEST || message.kind == TENSOR_CLAIM_RESPONSE ||
             message.kind == TRANSFER_REQUEST || message.kind == TRANSFER_MSN_REQUEST || message.kind == TRANSFER_MSN_GRANT ||
             message.kind == TRANSFER_READY || message.kind == TRANSFER_WRITTEN)
-            this->recorder->coordinator.mark(event, message.tensor_id, message.kind, message.source_rank, recipient);
+            this->recorder->coordinator.mark(event, message.tensor_id, message.kind, message.source_rank,
+                                             recipient, message.destination_rank);
     };
     auto route_control_message = [&](int rank, ControlMessage control_message) {
         if (this->recorder) trace_control("route", control_message, rank);

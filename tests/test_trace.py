@@ -96,6 +96,23 @@ def test_join_remote_and_local_control(tmp_path):
     assert local['route'] == local['tx'] < local['rx'] == local['dispatch']
 
 
+def test_two_grants_to_same_sender_keep_distinct_data_destinations(tmp_path):
+    sender, _, manager = records = [empty_record(i, 3) for i in range(3)]
+    for rank in records:
+        rank.update(version=2, tensors=[['weight', 16]])
+    for peer in (1, 2):
+        start = 100 * peer
+        grant = [5, 0, 0, peer, 0, 0, peer - 1, 0, peer - 1]
+        manager['coordinator'].append(['route', 0, start, 0, 5, 0, 0, peer])
+        manager['sent'].append([grant, 0, start + 10, start + 20])
+        sender['received'].append([grant, start + 30])
+        sender['coordinator'].append(['dispatch', 0, start + 40, 0, 5, 0, 0, peer])
+    for record in records:
+        (tmp_path / f"rank_{record['rank']}.json").write_text(json.dumps(record))
+    grants = collect(tmp_path)['rows'][0]['messages']
+    assert [(m['dst'], m['transfer_src'], m['transfer_dst']) for m in grants] == [(0, 0, 1), (0, 0, 2)]
+
+
 def test_control_roles_and_claim_order(tmp_path):
     pool, worker, msn = records = [empty_record(i, 3) for i in range(3)]
     for record in records:

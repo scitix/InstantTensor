@@ -64,15 +64,15 @@ PYBIND11_MODULE(_C, m) {
     using std::string;
     using instanttensor::Loader;
     py::class_<Loader>(m, "Loader", py::release_gil_before_calling_cpp_dtor{})
-        .def(py::init([](const vector<string>& filenames, int device, int rank, int world_size,
+        .def(py::init([](const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
                         size_t communicator, size_t staging_size, size_t device_buffer_size,
                         size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
                         int backend,
                         const vector<std::tuple<size_t, size_t, size_t>>& tensor_ranges,
-                        vector<vector<int>> tensor_target_ranks, bool trace_enabled, int transfer_backend,
+                        vector<vector<int>> tensor_target_ranks, bool trace_enabled, int transfer_backend, int transfer_policy,
                         int listener_fd, int64_t magic, vector<instanttensor::TCPEndpoint> endpoints,
                         std::function<void()> abort) {
-            if (world_size > 1 && listener_fd < 0) throw std::invalid_argument("Missing TCP listener");
+            if (node_id_by_rank.size() > 1 && listener_fd < 0) throw std::invalid_argument("Missing TCP listener");
             instanttensor::TCPBootstrap tcp{listener_fd, magic, std::move(endpoints), std::move(abort)};
             if (tensor_ranges.size() != tensor_target_ranks.size())
                 throw std::invalid_argument("tensor ranges and target ranks must have the same length");
@@ -83,10 +83,11 @@ PYBIND11_MODULE(_C, m) {
                 tensors.push_back({file_index, file_offset, tensor_size,
                                    std::move(tensor_target_ranks[tensor_id])});
             }
-            return std::make_unique<Loader>(filenames, device, rank, world_size, communicator,
+            return std::make_unique<Loader>(filenames, device, rank, std::move(node_id_by_rank), communicator,
                 staging_size, device_buffer_size, aligned_maximum_tensor_size,
                 chunk_size, io_depth, backend, std::move(tensors), trace_enabled,
-                static_cast<instanttensor::TransferBackend>(transfer_backend), std::move(tcp));
+                static_cast<instanttensor::TransferBackend>(transfer_backend),
+                static_cast<instanttensor::TransferPolicy>(transfer_policy), std::move(tcp));
         }), py::call_guard<py::gil_scoped_release>())
         .def("next", [](Loader &loader) {
             instanttensor::UserReadyTensor result;
@@ -102,9 +103,14 @@ PYBIND11_MODULE(_C, m) {
             py::dict result;
             auto export_log = [&](const char *name, const instanttensor::tracing::Log &log) {
                 py::list records;
-                for (const auto &event : log.events)
-                    records.append(py::make_tuple(event.kind, event.tensor_id, event.start,
-                                                  event.end, event.arg0, event.arg1, event.arg2));
+                for (const auto &event : log.events) {
+                    if (event.transfer_destination >= 0)
+                        records.append(py::make_tuple(event.kind, event.tensor_id, event.start, event.end,
+                                                      event.arg0, event.arg1, event.arg2, event.transfer_destination));
+                    else
+                        records.append(py::make_tuple(event.kind, event.tensor_id, event.start,
+                                                      event.end, event.arg0, event.arg1, event.arg2));
+                }
                 result[name] = std::move(records);
             };
             export_log("io", recorder->io);
@@ -143,6 +149,17 @@ PYBIND11_MODULE(_C, m) {
         py::dict values;
         values["NCCL_TWO_SIDED"] = static_cast<int>(TransferBackend::NCCL_TWO_SIDED);
         values["NCCL_ONE_SIDED"] = static_cast<int>(TransferBackend::NCCL_ONE_SIDED);
+        return values;
+    });
+
+    m.def("reserved_buffer_count", [](int policy) {
+        return instanttensor::reserved_buffer_count(static_cast<instanttensor::TransferPolicy>(policy));
+    });
+    m.def("transfer_policy_values", []() {
+        using instanttensor::TransferPolicy;
+        py::dict values;
+        values["MEMORY_FIRST"] = static_cast<int>(TransferPolicy::MEMORY_FIRST);
+        values["NETWORK_FIRST"] = static_cast<int>(TransferPolicy::NETWORK_FIRST);
         return values;
     });
 

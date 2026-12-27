@@ -67,8 +67,9 @@ def test_address_exchange_preserves_candidates_and_rank_zero_magic(monkeypatch):
     assert [len(row) for row in rows] == [4 + 3 * len(group) for group in candidates]
     rows[1].extend([0] * 3)
     monkeypatch.setattr(transport, 'gather_records', lambda *args: rows)
-    magic, chosen = transport.exchange_addresses(None, None, 1)
-    negotiate.assert_called_with(None, None, 1, [(0, 0), (0, 0)], candidates)
+    magic, chosen, node_id_by_rank = transport.exchange_addresses(None, None, 1)
+    assert node_id_by_rank == [0, 0]
+    negotiate.assert_called_with(None, None, 1, node_id_by_rank, candidates)
     assert magic == -(1 << 63)
     assert chosen == negotiate.return_value
 
@@ -102,8 +103,20 @@ def test_single_candidate_address_exchange(monkeypatch, pattern, peer_ips, same_
         with pytest.raises(RuntimeError, match=error):
             exchange(0, 0, '', ['10.0.1.1'])
     else:
-        _, chosen = exchange(0, 0, '', ['10.0.1.1'])
+        _, chosen, node_id_by_rank = exchange(0, 0, '', ['10.0.1.1'])
+        assert node_id_by_rank == ([0, 0] if same_host else [0, 1])
         assert list(map(str, chosen)) == ['10.0.1.1', peer_ips[-1]]
+
+
+def test_interleaved_nodes_follow_group_rank_order(monkeypatch):
+    # Distinct IPs can belong to the same node. Both halves of the boot ID matter.
+    hosts = [(7, 2), (1, 2), (7, 2), (7, 1), (1, 2)]
+    rows = [[0, hi, lo, 1, 4, 0, 0x0a000001 + rank] for rank, (hi, lo) in enumerate(hosts)]
+    monkeypatch.setattr(transport, 'local_addresses', lambda: [ip_address('10.0.0.1')])
+    monkeypatch.setattr(transport, 'gather_records', lambda *_: rows)
+    for rank in range(len(hosts)):
+        _, _, node_id_by_rank = transport.exchange_addresses(None, None, rank)
+        assert node_id_by_rank == [0, 1, 0, 2, 1]
 
 
 def test_address_exchange_reports_missing_rank(monkeypatch):
@@ -116,7 +129,7 @@ def test_address_exchange_reports_missing_rank(monkeypatch):
 @pytest.mark.parametrize('failed_rank', [None, 0, 1])
 def test_port_exchange_after_address_selection(monkeypatch, failed_rank):
     addresses = [ip_address('10.0.0.1'), ip_address('10.0.0.2')]
-    monkeypatch.setattr(transport, 'exchange_addresses', Mock(return_value=(42, addresses)))
+    monkeypatch.setattr(transport, 'exchange_addresses', Mock(return_value=(42, addresses, [0, 1])))
     factory = Mock()
     monkeypatch.setattr(transport.socket, 'socket', factory)
     sock = factory.return_value
@@ -133,7 +146,8 @@ def test_port_exchange_after_address_selection(monkeypatch, failed_rank):
 
     monkeypatch.setattr(transport.dist, 'all_gather_into_tensor', gather)
     if failed_rank is None:
-        magic, listener, endpoints = transport.bootstrap(None, 'cpu', 0, 2)
+        magic, listener, endpoints, node_id_by_rank = transport.bootstrap(None, 'cpu', 0, 2)
+        assert node_id_by_rank == [0, 1]
         assert magic == 42 and listener is sock
         assert endpoints == [('10.0.0.1', 2100), ('10.0.0.2', 2101)]
         sock.close.assert_not_called()
@@ -154,12 +168,13 @@ def test_borrowed_communicator(monkeypatch):
     monkeypatch.setattr(transport.dist, 'get_rank', Mock(return_value=0))
     monkeypatch.setattr(transport.dist, 'get_world_size', Mock(return_value=2))
     sock = Mock()
-    bootstrap = Mock(return_value=(-1, sock, [('127.0.0.1', 2100), ('127.0.0.1', 2101)]))
+    bootstrap = Mock(return_value=(-1, sock, [('127.0.0.1', 2100), ('127.0.0.1', 2101)], [0, 0]))
     monkeypatch.setattr(transport, 'bootstrap', bootstrap)
     monkeypatch.setattr(torch.cuda, 'current_stream', Mock())
     instance = transport.Transport(parent, torch.device('cpu'))
     bootstrap.assert_called_once_with(parent, torch.device('cpu'), 0, 2)
     assert instance.session_id == 'ffffffffffffffff' and instance.listener is sock
+    assert instance.node_id_by_rank == [0, 0]
     assert instance.communicator == 123 and instance.backend is backend
     backend.shutdown.assert_not_called()
     backend.abort.assert_not_called()

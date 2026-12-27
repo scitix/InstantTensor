@@ -8,14 +8,14 @@ storage reads, GPU operations, scheduling and completion tracking.
 ## Tasks and selection
 
 All ranks have identical file layouts and metadata. During preparation,
-Python negotiates the transfer backend, checks that all ranks have the same
+Python negotiates the transfer backend and policy, checks that all ranks have the same
 tensor count, then gathers their selection masks. Masks can differ across
 ranks. Each tensor gets a sorted list of target ranks. Global size statistics
 count the selected union once when sizing the pools.
 
 Immediately before constructing the native loader, Python checks the page
 size, resolved pool sizes, aligned maximum tensor size, IO configuration,
-selected transfer backend and a SHA-256 digest of the tensor file ranges.
+transfer backend, transfer policy and a SHA-256 digest of the tensor file ranges.
 With `load_now=False`, this final check runs on context entry.
 
 The internal `distributed_metadata_read` flag defaults to `False`: each rank
@@ -179,8 +179,12 @@ to the chosen IP on an ephemeral port and calls `listen()` before exchanging
 ports with `all_gather_into_tensor`. A peer can connect while this rank is
 still opening files or allocating buffers. If listener setup fails, that
 rank reports port zero so all ranks close their sockets and fail together.
-Python passes the listener's file descriptor, magic, endpoints and abort
-callback to `_C.Loader` in one call. Python retains the socket and closes it
+The address exchange also provides each rank's host boot ID. Python assigns
+consecutive node IDs starting at zero in order of first appearance in the
+group. For hosts A, B, A, C, the group-local `node_id_by_rank` is
+`[0, 1, 0, 2]`. The native loader derives the group size from this vector.
+Python passes it with the listener's file descriptor, magic, endpoints and
+abort callback to `_C.Loader` in one call. Python retains the socket and closes it
 after native close joins the TCP worker, or immediately if construction fails.
 
 The loader filters listener addresses using `NCCL_SOCKET_IFNAME` and supports prefix,
@@ -200,7 +204,10 @@ queues records in order while connecting and during partial writes. After the
 handshake, control traffic uses the socket in one direction only. The reverse
 direction opens independently on first use. When tracing is enabled, the TCP
 worker records each control header once in the loader's `Recorder`. Assignment
-events record the position of each tensor in its batch. The trace viewer
+events record the position of each tensor in its batch. Version 2 traces
+include both data endpoints in coordinator events so that two sends of
+one tensor can be distinguished even when the control recipient is the
+same MSN manager. The viewer also reads version 1 traces. The trace viewer
 matches requests and responses to batches in assignment order per rank,
 so every tensor in a batch shares the same request and response times.
 After the worker joins, `take_trace()` exports the records as JSON
@@ -236,10 +243,11 @@ The staging allocator and claim budget use the current loader's
 Releasing the allocation unregisters only the chunks that succeeded.
 CUFILE and FGDS use GPU staging memory and skip host registration.
 
-The final GPU pool consists of b0, b1, and shared capacity. Each reserved region
+The final GPU pool consists of b0, b1, an additional b2 for `NETWORK_FIRST`,
+and shared capacity. Each reserved region
 fits the largest selected tensor, rounded up to 16 bytes. Best-fit allocation
 splits free ranges and coalesces adjacent releases. Shared space may supplement
-either phase; neither phase borrows the other's reserved capacity.
+any phase. A phase never borrows another phase's reserved capacity.
 The aligned value is named `aligned_maximum_tensor_size` in Python and C++;
 `IOContext.staging_size` describes only the staging pool.
 
@@ -252,8 +260,9 @@ rounded down to a page. The largest page-aligned tensor interval determines
 the minimum, which can exceed this cap. Explicit sizes can also exceed the
 cap. The negotiated staging budget remains a hard limit in both cases.
 
-The default final device pool size is
-`2 * align_up(M, 16) + min(512 MiB, device_budget - 2 * align_up(M, 16))`.
+For nonempty payloads, the reserved capacity is
+`R = phase_count * align_up(M, 16)`. The default final device pool size is
+`R + min(512 MiB, device_budget - R)`, rounded down to alignment.
 
 For host staging, budgets are negotiated available host and device memory.
 CUFILE/FGDS give each pool half the available device budget. The negotiated
@@ -262,8 +271,8 @@ Defaults respect budgets; explicit sizes are honored and checked for feasibility
 Staging capacity is a positive multiple of the page size; each reserved device
 region and shared capacity is a positive multiple of the tensor alignment.
 Defaults round budgets down to complete alignment units. Explicit sizes must
-satisfy these constraints. Empty payloads default to one staging page and three
-device alignment units. Allocation rounds each request up to at least one
+satisfy these constraints. Empty payloads default to one staging page and
+`phase_count + 1` device alignment units. Allocation rounds each request up to at least one
 alignment unit, so every free range starts and ends at an aligned offset.
 Empty tensors keep zero read and transfer sizes.
 
@@ -326,15 +335,45 @@ finished reading it.
 
 ## Forwarding and transfer backends
 
-A tensor initially enters b0 on its storage-reading rank. Demanders form an
-increasing-rank ring. The tensor visits each demander once, stopping before it
-returns to its origin. On the sole high-to-low transition the destination uses
-b1; later hops remain in b1. This makes buffer dependencies increase rank within
-each phase, with only b0-to-b1 crossings, preventing a circular allocation wait.
+### Per-tensor forwarding
+
+Python reads `INSTANTTENSOR_EXP_TRANSFER_POLICY` during preparation and
+checks agreement across ranks before sizing the device pool. The default
+is `MEMORY_FIRST`. Both Python and C++ use the native
+`reserved_buffer_count(policy)` to size the reserved regions.
+
+The device manager derives each tensor's route from its actual storage reader,
+target ranks and the group-wide node mapping. A rank's local index counts
+earlier group ranks on its node. Logical rank is
+`local_rank * node_count + node_id`. On a single node this gives the
+original group-rank ring.
+
+1. Sort the targets by logical rank and rotate to the reader. The first
+   target on each node becomes its receiver. Their order defines the
+   inter-node path, skipping nodes without targets.
+2. Each node sends to the next node from its last target preceding that
+   receiver in the rotated list. The last node has no remote send.
+3. `MEMORY_FIRST` keeps these receivers. `NETWORK_FIRST` scans the
+   inter-node hops from the reader. On the first mismatched hop where the
+   receiving node has a target with the sender's local index, it switches
+   to that target and stops. All senders and the node order stay fixed.
+4. Each node also forwards locally in cyclic local rank order starting at
+   its receiver and stopping before returning to it. Only targets participate.
+   A sender with two children issues the remote request first and retains its
+   allocation until both sends and local consumption have completed.
+
+The reader starts in b0. Each edge to a smaller logical rank increments
+the destination's phase. Every path in `MEMORY_FIRST` is a subsequence of
+the rotated target list and wraps at most once. Changing one receiver can
+add one wrap inside that node's local ring, so `NETWORK_FIRST` needs at
+most three phases. Dependencies increase strictly in (phase, logical rank)
+order, preventing circular buffer waits.
+
+### Transfer backend selection
 
 Both backends borrow the caller's NCCL communicator exclusively until close.
 The metadata collective initializes the communicator. Transfer negotiation
-uses its own all-gather to compare the requested backend and exchange host
+uses its own all-gather to compare the requested backend and policy and exchange host
 RMA support. Ranks explicitly requesting two-sided transfers skip the
 capability query and still participate in the all-gather.
 By default, the group uses one-sided transfers if all ranks support them

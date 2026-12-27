@@ -4,6 +4,7 @@
 #include <instant_tensor/pipeline/channel.hpp>
 #include <instant_tensor/pipeline/tcp_transport.hpp>
 #include <instant_tensor/pipeline/scheduling.hpp>
+#include <instant_tensor/pipeline/transfer_topology.hpp>
 #include <array>
 #include <mutex>
 
@@ -33,11 +34,12 @@ struct RankTransferTask {
 
 class Loader {
 public:
-    Loader(const vector<string>& filenames, int device, int rank, int world_size,
+    Loader(const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
                  size_t communicator, size_t staging_size, size_t device_buffer_size,
                  size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
                  int backend, vector<TensorInfo> tensors, bool trace_enabled = false,
                  TransferBackend transfer_backend = TransferBackend::NCCL_TWO_SIDED,
+                 TransferPolicy transfer_policy = TransferPolicy::MEMORY_FIRST,
                  TCPBootstrap tcp = {});
     ~Loader();
     UserReadyTensor next();
@@ -67,8 +69,10 @@ private:
     IOContext io_context;
     vector<TensorInfo> tensors;
     int rank, world_size;
+    const vector<int> node_id_by_rank; // Indexed by process-group rank.
     ncclComm_t communicator;
     TransferBackend transfer_backend;
+    TransferPolicy transfer_policy;
     ncclWindow_t transfer_window = nullptr;
     std::atomic<bool> transfer_window_ready{false};
     void register_transfer_window(cudaStream_t stream, cudaEvent_t initialized);

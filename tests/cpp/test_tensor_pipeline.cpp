@@ -95,7 +95,7 @@ static void test_fewest_pending_chunks_first() {
     submissions = 0;
     submitted_offsets.clear();
     allow_first = true;
-    Loader loader({"unused"}, 0, 0, 1, 0, 24576, 32768, 12288, 4096, 2, Backend::MMAP,
+    Loader loader({"unused"}, 0, 0, {0}, 0, 24576, 32768, 12288, 4096, 2, Backend::MMAP,
                   {{0, 0, 12288, {0}}, {0, 12288, 12288, {0}}});
     loader.close();
     assert((submitted_offsets == std::vector<size_t>{0, 12288, 16384, 20480, 4096, 8192}));
@@ -113,7 +113,7 @@ static void test_tensor_submission_limit() {
     hold_completions_until = io_depth;
     std::vector<TensorInfo> tensors;
     for (size_t id = 0; id < tensor_count; ++id) tensors.push_back({0, id * 8192, 8192, {0}});
-    Loader loader({"unused"}, 0, 0, 1, 0, tensor_count * 8192, 32768, 8192, 4096, io_depth,
+    Loader loader({"unused"}, 0, 0, {0}, 0, tensor_count * 8192, 32768, 8192, 4096, io_depth,
                   Backend::MMAP, std::move(tensors));
     loader.close();
     hold_completions_until = 0;
@@ -127,7 +127,7 @@ static void test_staging_claims() {
     nccl_binding::lib_handle = reinterpret_cast<void*>(2);
     submissions = 0;
     allow_first = false;
-    Loader loader({"unused"}, 0, 1, 2, 1, 16384, 32768, 12288, 4096, 2, Backend::MMAP,
+    Loader loader({"unused"}, 0, 1, {0, 1}, 1, 16384, 32768, 12288, 4096, 2, Backend::MMAP,
                   {{0, 0, 12288, {1}}, {0, 12288, 4096, {1}}});
     MockControlTransport transport(loader);
     auto first = transport.pop_outgoing().message;
@@ -181,7 +181,7 @@ static void test_pipelined_receives() {
     };
 
     // Rank 1 claims from rank 0 but requests transfer MSNs from rank 2.
-    Loader receiver({"unused"}, 0,1,3,1,4096,4096,16,4096,2,Backend::MMAP,
+    Loader receiver({"unused"}, 0, 1, {0, 1, 0}, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
                     std::vector<TensorInfo>(tensor_count, {0,0,16,{0,1}}));
     MockControlTransport transport(receiver);
     auto claim = transport.pop_outgoing();
@@ -213,7 +213,7 @@ static void test_pipelined_receives() {
 static void test_release_after_close_reclaims_slot() {
     cudaEventRecord_fn = [](cudaEvent_t, cudaStream_t) { return cudaSuccess; };
     cudaEventQuery_fn = [](cudaEvent_t) { return cudaSuccess; };
-    Loader receiver({"unused"}, 0, 1, 3, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+    Loader receiver({"unused"}, 0, 1, {0, 1, 0}, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
                     std::vector<TensorInfo>(3, {0, 0, 16, {0, 1}}));
     MockControlTransport transport(receiver);
     assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
@@ -251,7 +251,7 @@ static void test_failure_during_transfer_poll() {
         while (!aborted) std::this_thread::yield();
         return cudaErrorNotReady;
     };
-    Loader receiver({"unused"}, 0, 1, 3, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
+    Loader receiver({"unused"}, 0, 1, {0, 1, 0}, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
                     std::vector<TensorInfo>(3, {0, 0, 16, {0, 1}}));
     MockControlTransport transport(receiver);
     assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
@@ -277,7 +277,7 @@ static void test_failure_during_transfer_poll() {
     assert(receives == 1);
 }
 
-// Rank 1 receives from rank 0 and forwards to rank 2. Reverse both control
+// Rank 1 receives from rank 0 and forwards to ranks 2 and 3. Reverse both control
 // streams and hold each pair of GPU events until both slots are in flight.
 static void test_one_sided_forwarding() {
     constexpr int64_t count = 8;
@@ -312,15 +312,15 @@ static void test_one_sided_forwarding() {
         return ncclSuccess;
     };
     ncclCommWindowDeregister_fn = [](ncclComm_t, ncclWindow_t window) {
-        assert(puts_complete == count && waits_complete == count && window == pool);
+        assert(puts_complete == 2 * count && waits_complete == count && window == pool);
         pool = nullptr;
         return ncclSuccess;
     };
     ncclPutSignal_fn = [](const void *src, size_t size, ncclDataType_t, int peer, ncclWindow_t window,
                            size_t offset, int signal, int ctx, unsigned flags, ncclComm_t, cudaStream_t stream) {
         assert(std::this_thread::get_id() == registration_thread && stream == setup_stream);
-        assert(peer == 2 && window == pool && size == 16 && !signal && !ctx && !flags);
-        const int64_t id = count - 1 - puts;
+        assert(peer == 2 + puts / count && window == pool && size == 16 && !signal && !ctx && !flags);
+        const int64_t id = count - 1 - puts % count;
         assert(offset == 256 + 16 * id && static_cast<char*>(pool) + offset != src);
         assert(*static_cast<const char*>(src) == id + 1);
         assert(stream != wait_stream && (!put_stream || put_stream == stream));
@@ -369,8 +369,8 @@ static void test_one_sided_forwarding() {
         return cudaSuccess;
     };
 
-    Loader middle({"unused"}, 0, 1, 3, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
-                  std::vector<TensorInfo>(count, {0,0,16,{0,1,2}}), false, TransferBackend::NCCL_ONE_SIDED);
+    Loader middle({"unused"}, 0, 1, {0, 1, 2, 1}, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
+                  std::vector<TensorInfo>(count, {0,0,16,{0,1,2,3}}), false, TransferBackend::NCCL_ONE_SIDED);
     MockControlTransport transport(middle);
     assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
     transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
@@ -389,21 +389,26 @@ static void test_one_sided_forwarding() {
         auto tensor = middle.next();
         assert(waits_complete > id && tensor.tensor_id == static_cast<size_t>(id));
         middle.release(id);
-        auto request = transport.pop_outgoing();
-        assert(request.peer_rank == 2 && request.message.kind == TRANSFER_REQUEST && request.message.tensor_id == id);
+        for (int peer : {2, 3}) {
+            auto request = transport.pop_outgoing();
+            assert(request.peer_rank == peer && request.message.kind == TRANSFER_REQUEST && request.message.tensor_id == id);
+        }
     }
     assert(puts == 0);
-    // READY has no sequence. The sender numbers puts in reverse tensor order here.
-    for (int64_t id = count - 1; id >= 0; --id) {
-        ControlMessage ready{TRANSFER_READY, id, 1, 2};
-        ready.destination_offset = 256 + 16 * id;
-        transport.push_incoming(ready);
-    }
-    for (int64_t sequence = 0; sequence < count; ++sequence) {
-        auto written = transport.pop_outgoing();
-        assert(written.peer_rank == 2 && written.message.kind == TRANSFER_WRITTEN);
-        assert(written.message.tensor_id == count - 1 - sequence);
-        assert(written.message.peer_sequence == sequence && puts_complete > sequence);
+    // Delay the local branch until every remote put has completed. The source
+    // must remain live, and both peer sequences must start at zero.
+    for (int peer : {2, 3}) {
+        for (int64_t id = count - 1; id >= 0; --id) {
+            ControlMessage ready{TRANSFER_READY, id, 1, peer};
+            ready.destination_offset = 256 + 16 * id;
+            transport.push_incoming(ready);
+        }
+        for (int64_t sequence = 0; sequence < count; ++sequence) {
+            auto written = transport.pop_outgoing();
+            assert(written.peer_rank == peer && written.message.kind == TRANSFER_WRITTEN);
+            assert(written.message.tensor_id == count - 1 - sequence);
+            assert(written.message.peer_sequence == sequence && puts_complete > (peer - 2) * count + sequence);
+        }
     }
     assert(transport.pop_outgoing().message.kind == RANK_DONE);
     transport.push_incoming({FINISHED});
@@ -444,7 +449,7 @@ static void test_failed_rma_teardown(bool abort_succeeds) {
     cudaEventRecord_fn = [](cudaEvent_t, cudaStream_t) { return cudaSuccess; };
     cudaEventQuery_fn = [](cudaEvent_t) { return cudaErrorNotReady; };
     {
-        Loader receiver({"unused"}, 0, 1, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+        Loader receiver({"unused"}, 0, 1, {0, 1}, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
                         {{0, 0, 16, {0, 1}}}, false, TransferBackend::NCCL_ONE_SIDED);
         MockControlTransport transport(receiver);
         assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
@@ -540,7 +545,7 @@ static void test_one_sided_startup() {
         allow_registration = test != Scenario::Success && test != Scenario::PeerFailure;
         std::string error;
         try {
-            Loader loader({"unused"}, 0, 1, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+            Loader loader({"unused"}, 0, 1, {0, 1}, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
                           {}, false, TransferBackend::NCCL_ONE_SIDED);
             MockControlTransport transport(loader);
             loader.request_close();
@@ -592,7 +597,7 @@ static void test_one_sided_startup() {
         setenv("INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN", window ? "1" : "0", 1);
         eager_window = window;
         host_chunks = registrations = signals = waits = deregistrations = frees = 0;
-        Loader loader({"unused"}, 0, 1, 2, 1, chunk + PAGE_SIZE, 48, 16, 4096, 2, Backend::MMAP,
+        Loader loader({"unused"}, 0, 1, {0, 1}, 1, chunk + PAGE_SIZE, 48, 16, 4096, 2, Backend::MMAP,
                       {}, false, TransferBackend::NCCL_ONE_SIDED);
         assert(host_chunks == (host ? 2 : 0));
         if (window) assert(registrations == 1 && signals == 1 && waits == 1);
@@ -611,7 +616,7 @@ static void test_one_sided_startup() {
     eager_window = true;
     frees = 0;
     try {
-        Loader loader({"unused"}, 0, 1, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+        Loader loader({"unused"}, 0, 1, {0, 1}, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
                       {}, false, TransferBackend::NCCL_ONE_SIDED);
         assert(false);
     } catch (const std::runtime_error &error) {
@@ -655,8 +660,8 @@ static void test_tcp_buffer_init_failure() {
     ncclGetErrorString_fn = [](ncclResult_t) { return "injected allocation failure"; };
     ncclMemAlloc_fn = [](void**, size_t) { return static_cast<ncclResult_t>(1); };
     try {
-        Loader loader({"unused"}, 0, 0, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
-                      {}, false, TransferBackend::NCCL_ONE_SIDED, std::move(tcp));
+        Loader loader({"unused"}, 0, 0, {0, 1}, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                      {}, false, TransferBackend::NCCL_ONE_SIDED, TransferPolicy::MEMORY_FIRST, std::move(tcp));
         assert(false);
     } catch (const std::runtime_error &error) {
         assert(string(error.what()).find("injected allocation failure") != string::npos);
@@ -702,8 +707,8 @@ static void test_native_tcp_abort(bool abort_fails) {
         if (abort_fails) throw std::runtime_error("injected abort failure");
         abort_completed = true;
     };
-    Loader loader({"unused"}, 0, 0, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
-                  {}, false, TransferBackend::NCCL_ONE_SIDED, std::move(tcp));
+    Loader loader({"unused"}, 0, 0, {0, 1}, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                  {}, false, TransferBackend::NCCL_ONE_SIDED, TransferPolicy::MEMORY_FIRST, std::move(tcp));
     registered.wait(false);
     loader.fail("injected pipeline failure");
     std::thread closing([&] {
@@ -756,7 +761,7 @@ static void test_demand_host_registration() {
     // Two distinct end offsets in the same chunk need only one registration.
     // Reopening the cached pool must also leave the unused tail untouched.
     for (int i = 0; i < 2; ++i) {
-        Loader loader({"unused"}, 0, 0, 1, 0, capacity, 64, 16, 4096, 2, Backend::MMAP,
+        Loader loader({"unused"}, 0, 0, {0}, 0, capacity, 64, 16, 4096, 2, Backend::MMAP,
                       {{0, 4096, 16, {0}}, {0, 8192, 16, {0}}});
         loader.release(loader.next().tensor_id);
         loader.release(loader.next().tensor_id);
@@ -772,7 +777,7 @@ static void test_demand_host_registration() {
     // registration and propagate its failure before any copy is submitted.
     allow_first = false;
     submissions = 0;
-    Loader loader({"unused"}, 0, 0, 1, 0, capacity, 2 * capacity + 16, capacity, capacity, 2,
+    Loader loader({"unused"}, 0, 0, {0}, 0, capacity, 2 * capacity + 16, capacity, capacity, 2,
                   Backend::MMAP, {{0, 0, capacity, {0}}});
     try {
         loader.next();
@@ -787,7 +792,7 @@ static void test_demand_host_registration() {
     eager_host = true;
     registrations = releases = 0;
     try {
-        Loader eager({"unused"}, 0, 0, 1, 0, capacity, 64, 16, 4096, 2, Backend::MMAP, {});
+        Loader eager({"unused"}, 0, 0, {0}, 0, capacity, 64, 16, 4096, 2, Backend::MMAP, {});
         assert(false);
     } catch (const std::runtime_error &error) {
         assert(string(error.what()).find("injected registration error") != string::npos);
@@ -822,7 +827,7 @@ int main() {
     for (bool early_close : {false, true}) {
         submissions = maximum_active = 0;
         allow_first = early_close;
-        Loader loader({"unused"}, 0,0,1,0,16384,24592,12288,4096,2,Backend::MMAP,
+        Loader loader({"unused"}, 0, 0, {0}, 0, 16384, 24592, 12288, 4096, 2, Backend::MMAP,
                       {{0,0,12288,{0}},{0,12288,4096,{0}}});
         if (!early_close) {
             auto first = loader.next();
@@ -844,7 +849,7 @@ int main() {
     test_staging_claims();
     test_demand_host_registration();
     inject_error = true;
-    Loader loader({"unused"}, 0,0,1,0,16384,24592,12288,4096,2,Backend::MMAP,
+    Loader loader({"unused"}, 0, 0, {0}, 0, 16384, 24592, 12288, 4096, 2, Backend::MMAP,
                   {{0,0,12288,{0}}});
     bool caught = false;
     try { loader.next(); } catch (const std::runtime_error &e) {

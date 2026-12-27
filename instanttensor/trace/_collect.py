@@ -56,9 +56,9 @@ def read_session(directory):
     ranks.sort(key=lambda r: r['rank'])
     first = ranks[0]
     for rank in ranks:
-        if rank['version'] != 1:
+        if rank['version'] not in (1, 2):
             raise ValueError(f"Unsupported trace version {rank['version']}")
-        if any(rank[key] != first[key] for key in ('session', 'world_size', 'tensors')):
+        if any(rank[key] != first[key] for key in ('version', 'session', 'world_size', 'tensors')):
             raise ValueError("Inconsistent session, world size or tensor metadata")
     if [r['rank'] for r in ranks] != list(range(first['world_size'])):
         raise ValueError(f"Expected one file per rank for a group of size {first['world_size']}")
@@ -96,23 +96,24 @@ def collect(directory):
                    for kind in (CLAIM_REQUEST, CLAIM_RESPONSE)
                    for step in ('route', 'dispatch', 'tx', 'rx')}
 
-    def observe(rank, step, kind, index, source, receiver, timestamp, returned=None):
+    def observe(rank, step, kind, index, source, receiver, timestamp, returned=None, destination=None):
         if kind in (CLAIM_REQUEST, CLAIM_RESPONSE):
             owner = source if kind == CLAIM_REQUEST else receiver
             # The final empty response and its request have no assigned tensors.
             for tensor_id in next(claim_order[kind, step][owner], ()):
                 observe_tensor(rank, step, kind, tensor_id, source, receiver, timestamp, returned)
         elif kind in MESSAGE_NAMES and index >= 0:
-            observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned)
+            observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned, destination)
 
-    def observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned):
-        # The transfer source identifies a hop, even for grants from the MSN
-        # manager. The two grants for a hop have different control recipients.
-        key = index, kind, source, receiver
+    def observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned, destination=None):
+        # A sender can have two children. Both MSN grants to that sender
+        # share a control recipient but have distinct data destinations.
+        key = index, kind, source, receiver, destination
         if key not in messages:
             msg = dict(kind=MESSAGE_NAMES[kind], dst=receiver)
             if kind not in (CLAIM_REQUEST, CLAIM_RESPONSE):
                 msg['transfer_src'] = source
+                msg['transfer_dst'] = destination
             messages[key] = msg
             tensor(index)['messages'].append(msg)
         msg = messages[key]
@@ -133,7 +134,7 @@ def collect(directory):
 
         configs.append(dict(**record['config'], host=record['host'], start=ms(record['clock'][0]),
                             stop=ms(record['closed'])))
-        for kind, index, timestamp, _, x, y, peer in record['coordinator']:
+        for kind, index, timestamp, _, x, y, peer, *destination in record['coordinator']:
             if kind == 'assigned':
                 row = tensor(index)
                 row.update(owner=rank, assigned=ms(timestamp))
@@ -141,11 +142,11 @@ def collect(directory):
                 if 'tensor_files' in record:
                     row['filename'] = record['filenames'][record['tensor_files'][index]]
             elif kind in ('route', 'dispatch'):
-                observe(rank, kind, x, index, y, peer, ms(timestamp))
+                observe(rank, kind, x, index, y, peer, ms(timestamp), destination=destination[0] if destination else None)
         for packet, peer, start, end in record['sent']:
-            observe(rank, 'tx', *packet[:3], peer, ms(start), ms(end))
+            observe(rank, 'tx', *packet[:3], peer, ms(start), ms(end), packet[3] if record['version'] >= 2 else None)
         for packet, received in record['received']:
-            observe(rank, 'rx', *packet[:3], rank, ms(received))
+            observe(rank, 'rx', *packet[:3], rank, ms(received), destination=packet[3] if record['version'] >= 2 else None)
 
         workers = {}
         for kind, index, start, end, x, y, _ in record['io']:

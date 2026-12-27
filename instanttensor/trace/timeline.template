@@ -316,8 +316,8 @@ $('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')
 $('metrics').innerHTML = metric('Unique payload', bytes(data.rows.reduce((n,t)=>n+t.size,0)))+
     metric('Transfers',data.rows.reduce((n,t)=>n+t.gpu.filter(op=>op.kind==='send'||op.kind==='put').length,0))+
     metric('Session span',fmt(maxTime,2)+' ms');
-$('config').innerHTML = table(['Rank','Host','Device','IO backend','Transfer backend','IO depth','Chunk','Staging pool','Device pool','Copy','Open to close (ms)'],
-    data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.transfer_backend??"NCCL_TWO_SIDED",r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
+$('config').innerHTML = table(['Rank','Host','Device','IO backend','Transfer backend','Transfer policy','IO depth','Chunk','Staging pool','Device pool','Copy','Open to close (ms)'],
+    data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.transfer_backend??"NCCL_TWO_SIDED",r.transfer_policy??'Single ring',r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
         bytes(r.device_buffer_size),r.copy,fmt(r.stop-r.start)]));
 if (data.rows.some(row=>row.owner===0&&!row.messages.some(m=>m.sender==='pool'))) {
     $('info').textContent += ' · This trace lacks local task claims on R0.';
@@ -735,7 +735,8 @@ function diagram(lanes,messages=[]) {
 }
 const messagePath = m=>laneName(m.sender)+' → '+laneName(m.receiver);
 // A transfer hop uses either READY/WRITTEN or the two MSN grants.
-// Use the data sender instead of timestamp proximity to pair forwarded hops.
+// A data sender can have both a local and a remote child. Older traces
+// have a single successor and only record the data sender.
 function controlFlow(row) {
     const labels={TENSOR_CLAIM_REQUEST:'Claim request', TENSOR_CLAIM_RESPONSE:'Claim response',
         TRANSFER_REQUEST:'Transfer request', TRANSFER_READY:'Ready', TRANSFER_WRITTEN:'Written',
@@ -754,7 +755,7 @@ function controlFlow(row) {
     const response=row.messages.find(m=>m.kind==='TENSOR_CLAIM_RESPONSE');
     if(claim&&response)flows.push('<div class="flow"><div>Assignment</div>'+node(claim)+next+node(response)+'</div>');
     for(const op of row.gpu.filter(op=>op.kind==='send'||op.kind==='put')) {
-        const messages=row.messages.filter(m=>m.transfer_src===op.rank);
+        const messages=row.messages.filter(m=>m.transfer_src===op.rank&&(m.transfer_dst==null||m.transfer_dst===op.peer));
         const request=messages.find(m=>m.kind==='TRANSFER_REQUEST');
         if(op.kind==='put') {
             const ready=messages.find(m=>m.kind==='TRANSFER_READY');

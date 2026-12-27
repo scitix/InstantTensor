@@ -5,7 +5,7 @@ from instanttensor._internal.buffers import TENSOR_ALIGNMENT, resolve_buffer_siz
 
 
 def resolve(sizes, **kwargs):
-    options = dict(page_size=4096, chunk_size=4096, io_depth=2, max_local_world_size=1,
+    options = dict(page_size=4096, chunk_size=4096, io_depth=2, max_local_world_size=1, reserved_region_count=2,
                    staging_budget=1 << 30, device_budget=1 << 30,
                    staging_size=None, device_size=None)
     options.update(kwargs)
@@ -52,11 +52,18 @@ def test_staging_capped_by_budget_without_changing_io_depth():
 def test_padding_and_dtype_alignment_are_part_of_minimum():
     with pytest.raises(ValueError, match='staging_buffer_size'):
         resolve_buffer_sizes([(0,4095,4097)], [[0]], page_size=4096, chunk_size=4096, max_local_world_size=1,
-            io_depth=1, staging_budget=1<<20, device_budget=1<<20,
+            io_depth=1, staging_budget=1<<20, device_budget=1<<20, reserved_region_count=2,
             staging_size=4096, device_size=None)
     assert resolve([17], device_size=80).aligned_maximum_tensor_size == 32
-    with pytest.raises(ValueError, match='b0 and b1'):
+    with pytest.raises(ValueError, match='2 reserved regions'):
         resolve([17], device_size=64)
+
+
+def test_network_first_reserves_a_third_aligned_region():
+    assert resolve([17], reserved_region_count=3).device == 96 + (512 << 20)
+    assert resolve([17], reserved_region_count=3, device_budget=112).device == 112
+    with pytest.raises(ValueError, match='3 reserved regions'):
+        resolve([17], reserved_region_count=3, device_size=96)
 
 
 def test_explicit_sizes_are_preserved():
@@ -88,7 +95,7 @@ def test_budget_must_fit_both_aligned_regions_and_shared_capacity(sizes, staging
 
 
 def test_union_does_not_count_filtered_or_duplicate_requests():
-    options=dict(page_size=4096,chunk_size=4096,max_local_world_size=1,io_depth=1,staging_budget=1<<30,
+    options=dict(page_size=4096,chunk_size=4096,max_local_world_size=1,io_depth=1,reserved_region_count=2,staging_budget=1<<30,
                  device_budget=1<<30,staging_size=None,device_size=None)
     a=resolve_buffer_sizes([(0,4096,4096),(0,8192,1<<29)],[[0,1],[]],**options)
     b=resolve([4096],io_depth=1)
@@ -115,6 +122,18 @@ def prepared_loader(monkeypatch, filename='unused', **kwargs):
         {'w': {'dtype': 'I8', 'shape': [16], 'data_offsets': [0,16]}}, 128))
     return impl.safe_open(filename, 'pt', 'cuda:0', backend=impl.Backend.MMAP,
                           load_now=False, **kwargs)
+
+
+def test_transfer_policy_environment_controls_reserved_capacity(monkeypatch):
+    monkeypatch.delenv('INSTANTTENSOR_EXP_TRANSFER_POLICY', raising=False)
+    assert prepared_loader(monkeypatch, device_buffer_size=48).device_buffer_size == 48
+    monkeypatch.setenv('INSTANTTENSOR_EXP_TRANSFER_POLICY', 'NETWORK_FIRST')
+    with pytest.raises(ValueError, match='3 reserved regions'):
+        prepared_loader(monkeypatch, device_buffer_size=48)
+    assert prepared_loader(monkeypatch, device_buffer_size=64).device_buffer_size == 64
+    monkeypatch.setenv('INSTANTTENSOR_EXP_TRANSFER_POLICY', 'invalid')
+    with pytest.raises(ValueError, match='INSTANTTENSOR_EXP_TRANSFER_POLICY'):
+        prepared_loader(monkeypatch)
 
 
 def test_legacy_buffer_alias_and_precedence(monkeypatch):

@@ -15,7 +15,7 @@ class BufferSizes:
 
 
 def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_depth, max_local_world_size,
-                         staging_budget, device_budget, staging_size, device_size):
+                         reserved_region_count, staging_budget, device_budget, staging_size, device_size):
     selected = [(offset, size) for (_, offset, size), ranks in zip(ranges, target_ranks) if ranks]
     sizes = sorted(size for _, size in selected)
     maximum = sizes[-1] if sizes else 0
@@ -42,17 +42,18 @@ def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_dept
                                staging_budget // page_size * page_size)
         else:
             staging_size = staging_minimum
-    reserved = 2 * maximum_aligned
+    reserved_bytes = reserved_region_count * maximum_aligned
     if device_size is None:
-        if device_budget < reserved + TENSOR_ALIGNMENT:
-            raise ValueError(f"device_buffer_size requires a resource budget of at least {reserved + TENSOR_ALIGNMENT} B")
-        shared = min(512 << 20, device_budget - reserved) if total else TENSOR_ALIGNMENT
+        if device_budget < reserved_bytes + TENSOR_ALIGNMENT:
+            raise ValueError(f"device_buffer_size requires a resource budget of at least {reserved_bytes + TENSOR_ALIGNMENT} B")
+        shared = min(512 << 20, device_budget - reserved_bytes) if total else TENSOR_ALIGNMENT
         shared = shared // TENSOR_ALIGNMENT * TENSOR_ALIGNMENT
-        device_size = reserved + shared
+        device_size = reserved_bytes + shared
     if staging_size < staging_minimum:
         raise ValueError(f"staging_buffer_size must be at least {staging_minimum} B")
-    if device_size < reserved + TENSOR_ALIGNMENT:
-        raise ValueError(f"device_buffer_size must be at least {reserved + TENSOR_ALIGNMENT} B for b0 and b1 plus {TENSOR_ALIGNMENT} B of shared capacity")
+    if device_size < reserved_bytes + TENSOR_ALIGNMENT:
+        raise ValueError(f"device_buffer_size must be at least {reserved_bytes + TENSOR_ALIGNMENT} B for "
+                         f"{reserved_region_count} reserved regions plus {TENSOR_ALIGNMENT} B of shared capacity")
     if staging_size > staging_budget:
         raise ValueError("staging_buffer_size exceeds its resource budget")
     if device_size > device_budget:

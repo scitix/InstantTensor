@@ -36,12 +36,13 @@ class TraceSession:
             directory = self.directory / self.session
             target = directory / f'rank_{loader.rank}.json'
             record = {
-                'version': 1, 'session': self.session, 'rank': loader.rank,
+                'version': 2, 'session': self.session, 'rank': loader.rank,
                 'world_size': loader.world_size, 'host': socket.gethostname(),
                 'clock': [self.start, self.wall], 'closed': closed,
                 'config': {
                     'device': loader.device_idx, 'backend': loader.backend.name,
                     'transfer_backend': loader.transfer_backend.name,
+                    'transfer_policy': loader.transfer_policy.name,
                     'io_depth': loader.io_depth, 'chunk_size': loader.chunk_size,
                     'page_size': os.sysconf('SC_PAGE_SIZE'), 'tensor_alignment': TENSOR_ALIGNMENT,
                     'staging_buffer_size': loader.staging_buffer_size,

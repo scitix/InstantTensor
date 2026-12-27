@@ -124,11 +124,15 @@ def exchange_addresses(group, device, rank):
         record = [0, 0, 0, 0]  # All ranks must still enter the collective.
 
     rows = gather_records(record, group, device)
-    hosts, candidates = [], []
+    node_id_by_boot_id = {}
+    node_id_by_rank, candidates = [], []
     for peer, (_, host_hi, host_lo, count, *values) in enumerate(rows):
         if not count:
             raise RuntimeError(f"No usable TCP address on rank {peer}. Check NCCL_SOCKET_IFNAME and NCCL_SOCKET_FAMILY")
-        hosts.append((host_hi, host_lo))
+        # The gather is ordered by group rank, so every peer assigns the same
+        # dense IDs even when ranks on a node are interleaved.
+        node_id = node_id_by_boot_id.setdefault((host_hi, host_lo), len(node_id_by_boot_id))
+        node_id_by_rank.append(node_id)
         addresses = []
         for offset in range(0, count * 3, 3):
             version, high, low = values[offset:offset + 3]
@@ -140,15 +144,15 @@ def exchange_addresses(group, device, rank):
         ips = [addresses[0] for addresses in candidates]
         if len({ip.version for ip in ips}) != 1:
             raise RuntimeError("TCP addresses must use the same IP family across ranks. Check NCCL_SOCKET_FAMILY")
-        if not unique_ip_owners(hosts, ips):
+        if not unique_ip_owners(node_id_by_rank, ips):
             raise RuntimeError("Different hosts selected the same TCP address. Check NCCL_SOCKET_IFNAME")
-        return rows[0][0], ips
-
-    return rows[0][0], exchange_routes(group, device, rank, hosts, candidates)
+    else:
+        ips = exchange_routes(group, device, rank, node_id_by_rank, candidates)
+    return rows[0][0], ips, node_id_by_rank
 
 
 def bootstrap(group, device, rank, world_size):
-    magic, addresses = exchange_addresses(group, device, rank)
+    magic, addresses, node_id_by_rank = exchange_addresses(group, device, rank)
     local_ip = addresses[rank]
     family = socket.AF_INET6 if local_ip.version == 6 else socket.AF_INET
     listener = None
@@ -172,7 +176,8 @@ def bootstrap(group, device, rank, world_size):
         if 0 in ports:
             peer = ports.index(0)
             raise RuntimeError(f"TCP listener setup failed on rank {peer} ({addresses[peer]})") from error
-        return magic, listener, [(str(ip), port) for ip, port in zip(addresses, ports)]
+        endpoints = [(str(ip), port) for ip, port in zip(addresses, ports)]
+        return magic, listener, endpoints, node_id_by_rank
     except BaseException:
         if listener is not None:
             listener.close()
@@ -185,7 +190,8 @@ class Transport:
     def __init__(self, parent, device):
         self.rank = dist.get_rank(parent)
         self.world_size = dist.get_world_size(parent)
-        self.magic, self.listener, self.endpoints = bootstrap(parent, device, self.rank, self.world_size)
+        self.magic, self.listener, self.endpoints, self.node_id_by_rank = bootstrap(
+            parent, device, self.rank, self.world_size)
         try:
             self.session_id = struct.pack('!q', self.magic).hex()
             self.backend = parent._get_backend(device)
