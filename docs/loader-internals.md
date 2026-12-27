@@ -119,6 +119,10 @@ flowchart LR
     Loader <-->|queues| TCP[TCP control worker]
 ```
 
+The native loader constructor opens files, allocates buffers and starts
+the workers on each rank independently. Single-rank loading skips socket
+setup and the TCP and P2P workers.
+
 Rank zero handles tensor claims and coordinates global completion. Only
 two-sided transfers use the last rank in the group (`world_size - 1`) to
 assign message sequence numbers (MSNs).
@@ -169,12 +173,14 @@ the highest-scoring IP for each listener, preserving interface order on ties.
 All ranks choose the family with the best minimum score, breaking ties by
 rank 0's interface order. Open fails if no family can serve the whole group.
 
-The selection process sends no TCP probes. Each rank creates a listener on
-its chosen IP and lets the OS pick an ephemeral port. A final
-`all_gather_into_tensor` exchanges the ports. A rank that cannot start its
-listener reports port zero so all ranks close their listeners and fail before
-starting the transport. Firewall rules and actual connectivity are checked
-only by the on-demand connections.
+The selection process sends no TCP probes. Python binds a nonblocking socket
+to the chosen IP on an ephemeral port and calls `listen()` before exchanging
+ports with `all_gather_into_tensor`. A peer can connect while this rank is
+still opening files or allocating buffers. If listener setup fails, that
+rank reports port zero so all ranks close their sockets and fail together.
+Python passes the listener's file descriptor, magic, endpoints and abort
+callback to `_C.Loader` in one call. Python retains the socket and closes it
+after native close joins the TCP worker, or immediately if construction fails.
 
 The loader filters listener addresses using `NCCL_SOCKET_IFNAME` and supports prefix,
 exact (`=`) and exclusion (`^`) filters. `NCCL_SOCKET_FAMILY` can restrict the
@@ -184,8 +190,8 @@ the order returned by `psutil.net_if_addrs()`. Automatic selection skips
 link-local addresses. Scoped IPv6 link-local addresses are unsupported.
 This selection is independent of the NCCL bootstrap ID.
 
-A single thread enters C++ and releases the GIL. It waits in `epoll` for the
-listener, peer sockets and `eventfd` notifications from the coordinator. The
+The native TCP thread borrows the listener and owns the peer sockets. It waits in
+`epoll` for socket activity and `eventfd` notifications from the coordinator. The
 first outgoing control record for a peer starts a nonblocking connection to
 that peer's listener. The source IP may differ from the sender's listener
 IP. Both ends check the magic and group rank. The sender
@@ -358,12 +364,19 @@ The capability check uses `ncclGetVersion` (minimum 2.29.7) and reads
 properties layout and ABI version even on newer runtimes. An unsupported
 configuration leaves the borrowed process group usable.
 
-Every rank allocates its final device pool with `ncclMemAlloc`. After all
-ranks report successful local initialization, they register equal-sized
-`NCCL_WIN_COLL_SYMMETRIC` windows in the same collective order. The source
-address and destination offset can differ. NCCL 2.29 registers an internal
-signal window on first RMA use, so every rank signals itself and consumes
-that signal during setup, including ranks with no tensors to forward.
+Each rank allocates its final device pool with `ncclMemAlloc`. Its P2P
+worker registers the pool with
+`NCCL_WIN_COLL_SYMMETRIC` while the TCP worker handles control messages.
+The windows have equal sizes across ranks. Source and destination offsets can
+differ. Open returns without waiting for registration, so claims, storage IO
+and local tensor delivery can progress during setup.
+
+NCCL 2.29 registers an internal signal window on first RMA use. Each P2P
+worker signals itself and consumes that signal on the put stream, including
+on ranks with no transfers. Until the CUDA event confirms completion, the
+device manager queues incoming transfer requests and defers `RANK_DONE`.
+Registration or warmup failures follow the runtime error path, including
+communicator abort. Iteration or close reports the error.
 
 1. The sender issues `TRANSFER_REQUEST` once its tensor is ready.
 2. The receiver reserves a slot and replies with `TRANSFER_READY` and its byte offset.
@@ -408,12 +421,18 @@ connections. The worker drains outgoing writes and waits for a terminal record
 on each accepted stream before exiting. Normal close preserves the borrowed
 NCCL backend. Empty-selection ranks still participate in claims and completion.
 
-Distributed close first calls `request_close` so the coordinator can drain.
-Python joins the TCP thread before native close joins the pipeline workers,
-releases the buffers and closes the files. This also waits for an in-progress
-communicator abort. A successful abort invalidates the RMA window handle.
+`Loader::close()` requests a drain and joins the coordinator, then the TCP
+worker, then the remaining workers before releasing buffers and closing
+files. Joining the TCP worker also waits for an in-progress communicator
+abort. The Python binding releases the GIL while waiting so the TCP worker
+can invoke the borrowed backend's abort callback. A successful abort
+invalidates the RMA window handle.
 If abort fails, close reports the error and retains the registered allocation
 because the window may still be in use.
+
+Local initialization errors propagate directly to the caller. Other ranks
+may already be loading and can detect a failure through a disconnect or
+timeout. The borrowed group may become unusable.
 
 Runtime failures propagate over existing connections. The TCP thread marks the
 pipeline failed before attempting to abort the borrowed NCCL backend. It does

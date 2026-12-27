@@ -1,10 +1,7 @@
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from ipaddress import ip_address
 from pathlib import Path
 import socket
 import subprocess
-from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -122,105 +119,50 @@ def test_port_exchange_after_address_selection(monkeypatch, failed_rank):
     monkeypatch.setattr(transport, 'exchange_addresses', Mock(return_value=(42, addresses)))
     factory = Mock()
     monkeypatch.setattr(transport.socket, 'socket', factory)
-    listener = factory.return_value
-    listener.getsockname.return_value = ('10.0.0.1', 2100)
+    sock = factory.return_value
+    sock.getsockname.return_value = ('10.0.0.1', 2100)
     if failed_rank == 0:
-        listener.bind.side_effect = OSError('bind failed')
+        sock.bind.side_effect = OSError('bind failed')
 
     def gather(output, local, group):
+        factory.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
+        sock.bind.assert_called_once_with(('10.0.0.1', 0))
         assert local.tolist() == [0 if failed_rank == 0 else 2100]
-        if failed_rank != 0:
-            listener.listen.assert_called_once_with(2)
         output[0] = local[0]
         output[1] = 0 if failed_rank == 1 else 2101
 
     monkeypatch.setattr(transport.dist, 'all_gather_into_tensor', gather)
     if failed_rank is None:
-        magic, sock, endpoints = transport.bootstrap(None, 'cpu', 0, 2)
-        assert magic == 42 and sock is listener
+        magic, listener, endpoints = transport.bootstrap(None, 'cpu', 0, 2)
+        assert magic == 42 and listener is sock
         assert endpoints == [('10.0.0.1', 2100), ('10.0.0.2', 2101)]
-        listener.close.assert_not_called()
+        sock.close.assert_not_called()
     else:
-        with pytest.raises(RuntimeError, match=f'listen failed on rank {failed_rank}'):
+        with pytest.raises(RuntimeError, match=f'listener setup failed on rank {failed_rank}'):
             transport.bootstrap(None, 'cpu', 0, 2)
-        listener.close.assert_called_once()
-    factory.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind.assert_called_once_with(('10.0.0.1', 0))
+        sock.close.assert_called_once()
+    if failed_rank == 0:
+        sock.listen.assert_not_called()
+    else:
+        sock.listen.assert_called_once_with(2)
 
 
-@pytest.fixture
-def borrowed_transport(monkeypatch):
+def test_borrowed_communicator(monkeypatch):
     parent = Mock()
     backend = parent._get_backend.return_value
     backend._comm_ptr.return_value = 123
     monkeypatch.setattr(transport.dist, 'get_rank', Mock(return_value=0))
     monkeypatch.setattr(transport.dist, 'get_world_size', Mock(return_value=2))
-    listener = Mock()
-    bootstrap = Mock(return_value=(-1, listener, [('127.0.0.1', 2100), ('127.0.0.1', 2101)]))
+    sock = Mock()
+    bootstrap = Mock(return_value=(-1, sock, [('127.0.0.1', 2100), ('127.0.0.1', 2101)]))
     monkeypatch.setattr(transport, 'bootstrap', bootstrap)
     monkeypatch.setattr(torch.cuda, 'current_stream', Mock())
     instance = transport.Transport(parent, torch.device('cpu'))
     bootstrap.assert_called_once_with(parent, torch.device('cpu'), 0, 2)
-    assert instance.session_id == 'ffffffffffffffff' and instance.listener is listener
-    assert instance.communicator == 123
-    return instance
-
-
-def test_borrowed_communicator(borrowed_transport):
-    instance = borrowed_transport
-    backend = instance.backend
-    instance.close()
-    instance.listener.close.assert_called_once()
+    assert instance.session_id == 'ffffffffffffffff' and instance.listener is sock
+    assert instance.communicator == 123 and instance.backend is backend
     backend.shutdown.assert_not_called()
     backend.abort.assert_not_called()
-    instance.abort()
-    instance.abort()
-    backend.abort.assert_called_once()
-
-
-@pytest.mark.parametrize('abort_fails', [False, True])
-def test_close_waits_for_communicator_abort(borrowed_transport, monkeypatch, abort_fails):
-    from instanttensor._internal.loader import safe_open
-
-    instance = borrowed_transport
-    native = Mock()
-    loader = Mock(_invalidated=False, loader_handle=native, transport=instance,
-                  borrowed_stream=None, trace=None)
-    monkeypatch.setattr(torch.cuda, 'device', nullcontext)
-    monkeypatch.delenv('INSTANTTENSOR_DEBUG', raising=False)
-    close_requested, abort_started, allow_abort = Event(), Event(), Event()
-    native.request_close.side_effect = close_requested.set
-
-    def run_tcp(listener, magic, endpoints, abort):
-        # Delay processing FAILED until the foreground has entered close.
-        assert close_requested.wait(5)
-        abort()
-
-    def abort_backend():
-        abort_started.set()
-        assert allow_abort.wait(5)
-        if abort_fails:
-            raise RuntimeError('injected abort failure')
-
-    instance.backend.abort.side_effect = abort_backend
-    native.run_tcp.side_effect = run_tcp
-    instance.start(native)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        closing = pool.submit(safe_open._close, loader)
-        try:
-            assert abort_started.wait(5)
-            assert not instance.aborted
-            native.close.assert_not_called()
-        finally:
-            allow_abort.set()
-        if abort_fails:
-            with pytest.raises(RuntimeError, match='injected abort failure'):
-                closing.result(timeout=5)
-            native.fail.assert_called_once()
-        else:
-            closing.result(timeout=5)
-    native.close.assert_called_once_with(not abort_fails)
-    instance.backend.abort.assert_called_once()
 
 
 def test_native_tcp_transport(tmp_path):

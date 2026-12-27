@@ -1,9 +1,8 @@
-"""Exchange TCP listeners on the parent group. C++ connects on first send."""
+"""Select TCP addresses and exchange bound ports on the parent group."""
 from ipaddress import ip_address, IPv4Address, IPv6Address
 import os
 import socket
 import struct
-import threading
 import uuid
 
 import psutil
@@ -151,15 +150,15 @@ def exchange_addresses(group, device, rank):
 def bootstrap(group, device, rank, world_size):
     magic, addresses = exchange_addresses(group, device, rank)
     local_ip = addresses[rank]
+    family = socket.AF_INET6 if local_ip.version == 6 else socket.AF_INET
     listener = None
     error = None
     try:
         try:
-            family = socket.AF_INET6 if local_ip.version == 6 else socket.AF_INET
-            listener = socket.socket(family, socket.SOCK_STREAM)
+            listener = socket.socket(family, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
             listener.bind((str(local_ip), 0))
+            # Peers may connect as soon as they finish the final parameter check.
             listener.listen(world_size)
-            listener.setblocking(False)
             port = listener.getsockname()[1]
         except OSError as exc:
             # Port zero signals failure to all peers in the port exchange.
@@ -172,7 +171,7 @@ def bootstrap(group, device, rank, world_size):
         ports = ports.tolist()
         if 0 in ports:
             peer = ports.index(0)
-            raise RuntimeError(f"TCP listen failed on rank {peer} ({addresses[peer]})") from error
+            raise RuntimeError(f"TCP listener setup failed on rank {peer} ({addresses[peer]})") from error
         return magic, listener, [(str(ip), port) for ip, port in zip(addresses, ports)]
     except BaseException:
         if listener is not None:
@@ -181,58 +180,17 @@ def bootstrap(group, device, rank, world_size):
 
 
 class Transport:
+    """Bootstrap the native TCP worker and borrow the parent's NCCL communicator."""
+
     def __init__(self, parent, device):
         self.rank = dist.get_rank(parent)
         self.world_size = dist.get_world_size(parent)
         self.magic, self.listener, self.endpoints = bootstrap(parent, device, self.rank, self.world_size)
-        self.session_id = struct.pack('!q', self.magic).hex()
-        self.connected_peers = []
-        self.thread = None
-        self.abort_error = None
-        self.aborted = False
-        self.error = None
         try:
-            # The address collective initialized the parent's communicator.
+            self.session_id = struct.pack('!q', self.magic).hex()
             self.backend = parent._get_backend(device)
             torch.cuda.current_stream(device).synchronize()
             self.communicator = self.backend._comm_ptr()
         except BaseException:
-            self.close()
+            self.listener.close()
             raise
-
-    def abort(self):
-        # Only the TCP thread aborts the borrowed group, on runtime failure.
-        if self.aborted or self.abort_error is not None:
-            return
-        try:
-            self.backend.abort()
-        except BaseException as error:
-            self.abort_error = f"NCCL communicator abort failed: {error}"
-        else:
-            self.aborted = True
-
-    def start(self, native):
-        def run():
-            try:
-                self.connected_peers = native.run_tcp(
-                    self.listener.fileno(), self.magic, self.endpoints, self.abort)
-            except BaseException as error:
-                self.error = f"TCP control transport failed: {error}"
-                native.fail(self.error)
-                self.abort()
-            finally:
-                if self.abort_error is not None:
-                    native.fail(self.abort_error)
-                self.listener.close()
-
-        self.thread = threading.Thread(target=run, daemon=True)
-        self.thread.start()
-
-    def close(self):
-        if self.thread:
-            self.thread.join()
-        self.listener.close()
-        if self.abort_error is not None:
-            raise RuntimeError(self.abort_error)
-        if self.error:
-            raise RuntimeError(self.error)

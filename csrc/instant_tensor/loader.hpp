@@ -10,8 +10,14 @@
 namespace instanttensor {
 
 enum class TransferBackend { NCCL_TWO_SIDED = 1, NCCL_ONE_SIDED };
-
 string nccl_one_sided_unavailable_reason(size_t communicator);
+
+struct TCPBootstrap {
+    int listener_fd = -1; // Borrowed from Python until Loader::close() joins the TCP worker.
+    int64_t magic = 0;
+    vector<TCPEndpoint> endpoints;
+    std::function<void()> abort;
+};
 
 struct UserReadyTensor { size_t tensor_id; void *data; size_t size; };
 // Staging is host memory for ordinary IO, device memory for cuFile/FGDS.
@@ -31,16 +37,18 @@ public:
                  size_t communicator, size_t staging_size, size_t device_buffer_size,
                  size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
                  int backend, vector<TensorInfo> tensors, bool trace_enabled = false,
-                 TransferBackend transfer_backend = TransferBackend::NCCL_TWO_SIDED);
+                 TransferBackend transfer_backend = TransferBackend::NCCL_TWO_SIDED,
+                 TCPBootstrap tcp = {});
     ~Loader();
-    void register_transfer_window();
-    void cancel_open();
     UserReadyTensor next();
     void release(size_t tensor_id);
     void request_close() { this->user_close_requested = true; }
-    void close(bool communicator_aborted = false);
-    vector<int> run_tcp(int listener, int64_t magic, const vector<TCPEndpoint> &endpoints,
-                        const std::function<void()> &abort);
+    void close();
+    const vector<int> &connected_peers() const {
+        if (!this->cleaned) throw std::logic_error("TCP peers are available after close");
+        return this->tcp_peers;
+    }
+    bool communicator_aborted() const { return this->aborted.load(); }
     void fail(const string& message);
     void check_error();
     size_t storage_reads() const { return this->storage_read_tensor_count.load(); }
@@ -62,6 +70,8 @@ private:
     ncclComm_t communicator;
     TransferBackend transfer_backend;
     ncclWindow_t transfer_window = nullptr;
+    std::atomic<bool> transfer_window_ready{false};
+    void register_transfer_window(cudaStream_t stream, cudaEvent_t initialized);
     bool one_sided() const {
         return this->world_size > 1 && this->transfer_backend == TransferBackend::NCCL_ONE_SIDED;
     }
@@ -73,6 +83,10 @@ private:
     QueueStatistics<2> cuda_statistics;
     bool backend_buffer_initialized = false, files_open = false;
     std::thread coordinator_thread, storage_io_thread, device_manager_thread, staging_to_device_copy_thread, p2p_transfer_thread;
+    std::thread tcp_thread;
+    vector<int> tcp_peers;
+    std::atomic<bool> aborted{false};
+    string abort_error;
     std::atomic<bool> user_close_requested{false}, pipeline_failed{false}, distributed_loading_finished{false}, worker_stop_requested{false};
     std::atomic<bool> storage_io_drained{false}, device_tensors_drained{false};
     std::atomic<size_t> storage_read_tensor_count{0};
@@ -103,11 +117,12 @@ private:
     void run_storage_io();
     void run_device_manager();
     void run_staging_to_device_copy();
+    void run_tcp(TCPBootstrap tcp);
     void run_p2p_transfer();
     void record_error(std::exception_ptr error);
     void init_buffer();
     void destroy_buffer();
-    void init_threads();
+    void init_threads(TCPBootstrap tcp);
     void destroy_threads();
     void open_files();
     void close_files();

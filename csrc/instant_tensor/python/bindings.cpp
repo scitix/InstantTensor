@@ -63,13 +63,17 @@ PYBIND11_MODULE(_C, m) {
     using std::vector;
     using std::string;
     using instanttensor::Loader;
-    py::class_<Loader>(m, "Loader")
+    py::class_<Loader>(m, "Loader", py::release_gil_before_calling_cpp_dtor{})
         .def(py::init([](const vector<string>& filenames, int device, int rank, int world_size,
                         size_t communicator, size_t staging_size, size_t device_buffer_size,
                         size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
                         int backend,
                         const vector<std::tuple<size_t, size_t, size_t>>& tensor_ranges,
-                        vector<vector<int>> tensor_target_ranks, bool trace_enabled, int transfer_backend) {
+                        vector<vector<int>> tensor_target_ranks, bool trace_enabled, int transfer_backend,
+                        int listener_fd, int64_t magic, vector<instanttensor::TCPEndpoint> endpoints,
+                        std::function<void()> abort) {
+            if (world_size > 1 && listener_fd < 0) throw std::invalid_argument("Missing TCP listener");
+            instanttensor::TCPBootstrap tcp{listener_fd, magic, std::move(endpoints), std::move(abort)};
             if (tensor_ranges.size() != tensor_target_ranks.size())
                 throw std::invalid_argument("tensor ranges and target ranks must have the same length");
             vector<instanttensor::TensorInfo> tensors;
@@ -82,7 +86,7 @@ PYBIND11_MODULE(_C, m) {
             return std::make_unique<Loader>(filenames, device, rank, world_size, communicator,
                 staging_size, device_buffer_size, aligned_maximum_tensor_size,
                 chunk_size, io_depth, backend, std::move(tensors), trace_enabled,
-                static_cast<instanttensor::TransferBackend>(transfer_backend));
+                static_cast<instanttensor::TransferBackend>(transfer_backend), std::move(tcp));
         }), py::call_guard<py::gil_scoped_release>())
         .def("next", [](Loader &loader) {
             instanttensor::UserReadyTensor result;
@@ -91,12 +95,8 @@ PYBIND11_MODULE(_C, m) {
                 instanttensor::pack_dlpack(reinterpret_cast<uint64_t>(result.data),
                     {static_cast<int64_t>(result.size)}, "int8", loader.device()));
         })
-        .def("register_transfer_window", &Loader::register_transfer_window, py::call_guard<py::gil_scoped_release>())
-        .def("cancel_open", &Loader::cancel_open, py::call_guard<py::gil_scoped_release>())
         .def("release", &Loader::release)
-        .def("request_close", &Loader::request_close)
-        .def("close", &Loader::close, py::arg("communicator_aborted") = false,
-             py::call_guard<py::gil_scoped_release>())
+        .def("close", &Loader::close, py::call_guard<py::gil_scoped_release>())
         .def("take_trace", [](Loader &loader) {
             auto recorder = loader.take_trace();
             py::dict result;
@@ -133,7 +133,8 @@ PYBIND11_MODULE(_C, m) {
         .def("check_error", &Loader::check_error)
         .def("fail", &Loader::fail)
         .def_property_readonly("storage_reads", &Loader::storage_reads)
-        .def("run_tcp", &Loader::run_tcp, py::call_guard<py::gil_scoped_release>());
+        .def_property_readonly("connected_peers", &Loader::connected_peers)
+        .def_property_readonly("communicator_aborted", &Loader::communicator_aborted);
 
     m.def("nccl_one_sided_unavailable_reason", &instanttensor::nccl_one_sided_unavailable_reason,
           py::call_guard<py::gil_scoped_release>());

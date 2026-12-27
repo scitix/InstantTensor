@@ -489,7 +489,8 @@ class safe_open:
             with identical file metadata and configuration, except for their
             tensor selections and local GPU indices. Loading exclusively borrows
             its NCCL communicator until close; do not use this group for other
-            communication during loading. A runtime abort invalidates the group.
+            communication during loading. A failure during initialization or
+            loading can invalidate the group.
         buffer_size: Deprecated alias for ``device_buffer_size``.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
             from tensor sizes, chunk size, IO depth and the memory budget.
@@ -524,7 +525,9 @@ class safe_open:
             ``TransferBackend.NCCL_ONE_SIDED`` (put/wait) if every rank has
             NCCL 2.29.7 or newer and reports host RMA support. Otherwise use
             ``TransferBackend.NCCL_TWO_SIDED`` (send/receive). Explicitly
-            requesting an unavailable backend raises an error. Ignored for a single rank.
+            requesting an unavailable backend raises an error. Window registration
+            runs asynchronously. Failures surface during iteration or close
+            and can invalidate the process group. Ignored for a single rank.
         tensor_filter: Optional name-pattern list interpreted using
             ``tensor_name_match_mode``. None selects all, [] selects none.
             Selections may differ across ranks. Each needed tensor is read once
@@ -842,56 +845,32 @@ class safe_open:
     def _open(self):
         open_started_at = time.perf_counter()
         self.borrowed_stream = None
-        self._check_open_params()
-
-        def check_initialization(error):
-            if self.world_size == 1:
-                if error is not None:
-                    raise error
-                return
-            success = torch.tensor(int(error is None), dtype=torch.int32, device=self.device)
-            dist.all_reduce(success, op=dist.ReduceOp.MIN, group=self.process_group)
-            if not success.item():
-                detail = f": {error}" if error is not None else " on another rank"
-                raise RuntimeError("Distributed loader initialization failed" + detail) from error
-
+        self.trace = None
+        if self.world_size > 1:
+            self.transport = Transport(self.process_group, self.device)
+        transport = self.transport
         try:
-            error = None
-            try:
-                if self.world_size > 1:
-                    self.transport = Transport(self.process_group, self.device)
-                self.trace = None
-                if directory := env_trace_dir():
-                    from instanttensor.trace._recorder import TraceSession
-                    self.trace = TraceSession(directory, self.transport)
-                communicator = self.transport.communicator if self.transport is not None else 0
-                self.loader_handle = _C.Loader(
-                    self.filename, self.device_idx, self.rank, self.world_size, communicator,
-                    self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
-                    self.chunk_size, self.io_depth, self.backend.value, self.tensor_ranges,
-                    self.tensor_target_ranks, self.trace is not None, self.transfer_backend.value)
-            except Exception as exc:
-                error = exc
-            check_initialization(error)
-            if self.world_size > 1 and self.transfer_backend == TransferBackend.NCCL_ONE_SIDED:
-                # Registration is collective. Enter it only after every rank has a pool.
-                try:
-                    self.loader_handle.register_transfer_window()
-                except Exception as exc:
-                    error = exc
-                check_initialization(error)
-        except Exception:
-            try:
-                if self.loader_handle is not None:
-                    self.loader_handle.cancel_open()
-            finally:
-                self.loader_handle = None
-                if self.transport is not None:
-                    self.transport.close()
-            raise
-        if self.transport is not None:
-            debug_log("TCP control listener: %s", self.transport.endpoints[self.rank])
-            self.transport.start(self.loader_handle)
+            if transport is not None:
+                debug_log("Using transfer backend %s", self.transfer_backend.name)
+                debug_log("TCP control listener: %s", transport.endpoints[self.rank])
+            if directory := env_trace_dir():
+                from instanttensor.trace._recorder import TraceSession
+                self.trace = TraceSession(directory, transport)
+
+            self._check_open_params()
+            self.loader_handle = _C.Loader(
+                self.filename, self.device_idx, self.rank, self.world_size,
+                transport.communicator if transport else 0,
+                self.staging_buffer_size, self.device_buffer_size, self.aligned_maximum_tensor_size,
+                self.chunk_size, self.io_depth, self.backend.value, self.tensor_ranges,
+                self.tensor_target_ranks, self.trace is not None, self.transfer_backend.value,
+                transport.listener.fileno() if transport else -1,
+                transport.magic if transport else 0,
+                transport.endpoints if transport else [],
+                transport.backend.abort if transport else None)
+        finally:
+            if transport is not None and self.loader_handle is None:
+                transport.listener.close()
         self.open_seconds = time.perf_counter() - open_started_at
 
     def __enter__(self) -> 'safe_open':
@@ -921,16 +900,12 @@ class safe_open:
                 self.trace.finish_user()
             load_finished_at = time.perf_counter()
         finally:
-            if self.transport is None:
+            try:
                 self.loader_handle.close()
-            else:
-                # Let the coordinator drain before joining TCP. The worker may
-                # still be aborting NCCL while the native pipeline unwinds.
-                self.loader_handle.request_close()
-                try:
-                    self.transport.close()
-                finally:
-                    self.loader_handle.close(self.transport.aborted)
+            finally:
+                # The TCP worker borrows the fd until native close joins it.
+                if self.transport is not None:
+                    self.transport.listener.close()
 
         closed_at = time.perf_counter()
         if self.trace is not None:

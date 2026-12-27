@@ -63,6 +63,16 @@ class MockControlTransport {
 public:
     explicit MockControlTransport(Loader &loader) : loader(loader) {}
 
+    void mark_aborted() { this->loader.aborted = true; }
+
+    void wait_for_empty_storage() {
+        while (!this->loader.storage_io_drained) {
+            this->loader.check_error();
+            std::this_thread::yield();
+        }
+        assert(!this->loader.device_tensors_drained);
+    }
+
     RoutedControlMessage pop_outgoing() {
         RoutedControlMessage message;
         while (!this->loader.control_send_queue.pop(message)) {
@@ -258,7 +268,8 @@ static void test_failure_during_transfer_poll() {
     receiver.fail("injected P2P failure");
     aborted = true;
     try {
-        receiver.close(true);
+        transport.mark_aborted();
+        receiver.close();
         assert(false);
     } catch (const std::runtime_error &error) {
         assert(std::string(error.what()) == "injected P2P failure");
@@ -271,7 +282,9 @@ static void test_failure_during_transfer_poll() {
 static void test_one_sided_forwarding() {
     constexpr int64_t count = 8;
     static void *pool = nullptr;
-    static cudaStream_t put_stream = nullptr, wait_stream = nullptr;
+    static const auto caller = std::this_thread::get_id();
+    static std::thread::id registration_thread;
+    static cudaStream_t setup_stream = nullptr, put_stream = nullptr, wait_stream = nullptr;
     static std::atomic<int64_t> puts{0}, waits{0}, puts_complete{0}, waits_complete{0};
     struct Event { bool put; int64_t sequence; };
     ncclGetVersion_fn = [](int *version) { *version = 23207; return ncclSuccess; };
@@ -292,6 +305,8 @@ static void test_one_sided_forwarding() {
         return ncclSuccess;
     };
     ncclCommWindowRegister_fn = [](ncclComm_t, void *ptr, size_t bytes, ncclWindow_t *window, int flags) {
+        registration_thread = std::this_thread::get_id();
+        assert(registration_thread != caller);
         assert(ptr == pool && bytes == 4096 && flags == NCCL_WIN_COLL_SYMMETRIC);
         *window = ptr;
         return ncclSuccess;
@@ -303,6 +318,7 @@ static void test_one_sided_forwarding() {
     };
     ncclPutSignal_fn = [](const void *src, size_t size, ncclDataType_t, int peer, ncclWindow_t window,
                            size_t offset, int signal, int ctx, unsigned flags, ncclComm_t, cudaStream_t stream) {
+        assert(std::this_thread::get_id() == registration_thread && stream == setup_stream);
         assert(peer == 2 && window == pool && size == 16 && !signal && !ctx && !flags);
         const int64_t id = count - 1 - puts;
         assert(offset == 256 + 16 * id && static_cast<char*>(pool) + offset != src);
@@ -313,13 +329,14 @@ static void test_one_sided_forwarding() {
         assert(puts - puts_complete <= 2);
         return ncclSuccess;
     };
-    static cudaStream_t setup_stream = nullptr;
     ncclSignal_fn = [](int peer, int signal, int ctx, unsigned flags, ncclComm_t, cudaStream_t stream) {
+        assert(std::this_thread::get_id() == registration_thread);
         assert(peer == 1 && !signal && !ctx && !flags);
         setup_stream = stream;
         return ncclSuccess;
     };
     ncclWaitSignal_fn = [](int n, ncclWaitSignalDesc_t *desc, ncclComm_t, cudaStream_t stream) {
+        assert(std::this_thread::get_id() == registration_thread);
         assert(n == 1 && desc->opCnt == 1 && !desc->sigIdx && !desc->ctx);
         if (desc->peer == 1) {
             assert(stream == setup_stream);
@@ -355,9 +372,7 @@ static void test_one_sided_forwarding() {
     Loader middle({"unused"}, 0, 1, 3, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
                   std::vector<TensorInfo>(count, {0,0,16,{0,1,2}}), false, TransferBackend::NCCL_ONE_SIDED);
     MockControlTransport transport(middle);
-    // The coordinator can queue its first claim before the window is registered.
     assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
-    middle.register_transfer_window();
     transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
     for (int64_t id = 0; id < count; ++id)
         transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
@@ -432,7 +447,6 @@ static void test_failed_rma_teardown(bool abort_succeeds) {
         Loader receiver({"unused"}, 0, 1, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
                         {{0, 0, 16, {0, 1}}}, false, TransferBackend::NCCL_ONE_SIDED);
         MockControlTransport transport(receiver);
-        receiver.register_transfer_window();
         assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
         transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
         transport.push_incoming({TRANSFER_REQUEST, 0, 0, 1});
@@ -443,7 +457,8 @@ static void test_failed_rma_teardown(bool abort_succeeds) {
         receiver.request_close();
         if (abort_succeeds) wait_pending = false;
         try {
-            receiver.close(abort_succeeds);
+            if (abort_succeeds) transport.mark_aborted();
+            receiver.close();
             assert(false);
         } catch (const std::runtime_error &error) {
             assert(std::string(error.what()) == "injected RMA failure");
@@ -471,6 +486,163 @@ static void test_one_sided_preflight() {
     assert(nccl_one_sided_unavailable_reason(1).find("host RMA support on this communicator") != string::npos);
     ncclGetVersion_fn = get_version;
     ncclCommQueryProperties_fn = query;
+}
+
+// No payloads. The coordinator must keep TCP alive until the asynchronous
+// registration either succeeds or fails, even on immediate close.
+static void test_one_sided_startup() {
+    enum class Scenario { StreamError, NullWindow, SignalError, PeerFailure, Success };
+    static Scenario scenario;
+    static int signals, waits, deregistrations, frees;
+    static std::atomic<int> registrations;
+    static std::atomic<bool> allow_registration{false};
+    const auto create_stream = cudaStreamCreateWithFlags_fn;
+    const auto cuda_error = cudaGetErrorString_fn;
+    const auto nccl_error = ncclGetErrorString_fn;
+    cudaGetErrorString_fn = [](cudaError_t) { return "mock stream failure"; };
+    ncclGetErrorString_fn = [](ncclResult_t) { return "mock signal failure"; };
+    cudaStreamCreateWithFlags_fn = [](cudaStream_t *stream, unsigned) {
+        // Only the one-sided worker needs a second stream.
+        static thread_local int streams = 0;
+        if (++streams == 2 && scenario == Scenario::StreamError) return static_cast<cudaError_t>(1);
+        *stream = new int;
+        return cudaSuccess;
+    };
+    ncclMemAlloc_fn = [](void **ptr, size_t bytes) { *ptr = malloc(bytes); return ncclSuccess; };
+    ncclMemFree_fn = [](void *ptr) { ++frees; free(ptr); return ncclSuccess; };
+    ncclCommWindowRegister_fn = [](ncclComm_t, void *ptr, size_t, ncclWindow_t *window, int) {
+        ++registrations;
+        registrations.notify_one();
+        allow_registration.wait(false);
+        *window = scenario == Scenario::NullWindow ? nullptr : ptr;
+        return ncclSuccess;
+    };
+    ncclCommWindowDeregister_fn = [](ncclComm_t, ncclWindow_t) {
+        ++deregistrations;
+        return ncclSuccess;
+    };
+    ncclSignal_fn = [](int, int, int, unsigned, ncclComm_t, cudaStream_t) {
+        ++signals;
+        return scenario == Scenario::SignalError ? static_cast<ncclResult_t>(1) : ncclSuccess;
+    };
+    ncclWaitSignal_fn = [](int, ncclWaitSignalDesc_t*, ncclComm_t, cudaStream_t) {
+        ++waits;
+        return ncclSuccess;
+    };
+    for (auto test : {Scenario::StreamError, Scenario::NullWindow,
+                      Scenario::SignalError, Scenario::PeerFailure, Scenario::Success}) {
+        scenario = test;
+        registrations = signals = waits = deregistrations = frees = 0;
+        allow_registration = test != Scenario::Success && test != Scenario::PeerFailure;
+        std::string error;
+        try {
+            Loader loader({"unused"}, 0, 1, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                          {}, false, TransferBackend::NCCL_ONE_SIDED);
+            MockControlTransport transport(loader);
+            loader.request_close();
+            if (test == Scenario::Success || test == Scenario::PeerFailure) {
+                registrations.wait(0);
+                assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
+                transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
+                transport.wait_for_empty_storage();
+                if (test == Scenario::PeerFailure) loader.fail("peer failed during registration");
+                allow_registration = true;
+                allow_registration.notify_one();
+            }
+            if (test == Scenario::Success) {
+                assert(transport.pop_outgoing().message.kind == RANK_DONE);
+                transport.push_incoming({FINISHED});
+            }
+            // In failure cases the TCP worker aborts before native close.
+            if (test != Scenario::Success) transport.mark_aborted();
+            loader.close();
+        } catch (const std::runtime_error &e) {
+            error = e.what();
+        }
+        if (test == Scenario::StreamError) assert(error.find("mock stream failure") != std::string::npos);
+        else if (test == Scenario::NullWindow) assert(error.find("host RMA") != std::string::npos);
+        else if (test == Scenario::SignalError) assert(error.find("mock signal failure") != std::string::npos);
+        else if (test == Scenario::PeerFailure) assert(error == "peer failed during registration");
+        else assert(error.empty());
+        assert(registrations == int(test != Scenario::StreamError));
+        assert(signals == int(test == Scenario::SignalError || test == Scenario::Success));
+        assert(waits == int(test == Scenario::Success));
+        assert(deregistrations == int(test == Scenario::Success) && frees == 1);
+    }
+    cudaStreamCreateWithFlags_fn = create_stream;
+    cudaGetErrorString_fn = cuda_error;
+    ncclGetErrorString_fn = nccl_error;
+}
+
+// Run the native TCP worker with a local failure and no peer connections.
+// Its abort callback must finish before close can release the RMA pool.
+static void test_native_tcp_abort(bool abort_fails) {
+    static std::atomic<bool> registered, abort_completed, freed;
+    static void *allocation;
+    registered = abort_completed = freed = false;
+    ncclMemAlloc_fn = [](void **ptr, size_t bytes) {
+        *ptr = allocation = malloc(bytes);
+        return ncclSuccess;
+    };
+    ncclMemFree_fn = [](void *ptr) {
+        assert(abort_completed && ptr == allocation);
+        free(ptr);
+        freed = true;
+        return ncclSuccess;
+    };
+    ncclCommWindowRegister_fn = [](ncclComm_t, void *ptr, size_t, ncclWindow_t *window, int) {
+        *window = ptr;
+        registered = true;
+        registered.notify_one();
+        return ncclSuccess;
+    };
+    ncclCommWindowDeregister_fn = [](ncclComm_t, ncclWindow_t) {
+        assert(false && "a failed pipeline must not deregister the window");
+        return ncclSuccess;
+    };
+    std::atomic<bool> abort_started{false}, allow_abort{false}, closed{false};
+    int listener_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    assert(listener_fd >= 0);
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(local);
+    assert(bind(listener_fd, reinterpret_cast<sockaddr*>(&local), length) == 0);
+    assert(listen(listener_fd, 2) == 0);
+    assert(getsockname(listener_fd, reinterpret_cast<sockaddr*>(&local), &length) == 0);
+    TCPBootstrap tcp;
+    tcp.listener_fd = listener_fd;
+    tcp.endpoints = {{"127.0.0.1", ntohs(local.sin_port)}, {"127.0.0.1", 1}};
+    tcp.magic = 42;
+    tcp.abort = [&] {
+        assert(!abort_started.exchange(true));
+        abort_started.notify_one();
+        allow_abort.wait(false);
+        if (abort_fails) throw std::runtime_error("injected abort failure");
+        abort_completed = true;
+    };
+    Loader loader({"unused"}, 0, 0, 2, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
+                  {}, false, TransferBackend::NCCL_ONE_SIDED, std::move(tcp));
+    registered.wait(false);
+    loader.fail("injected pipeline failure");
+    std::thread closing([&] {
+        try {
+            loader.close();
+            assert(false);
+        } catch (const std::runtime_error &error) {
+            auto reason = abort_fails ? "injected abort failure" : "injected pipeline failure";
+            assert(string(error.what()).find(reason) != string::npos);
+        }
+        closed = true;
+    });
+    abort_started.wait(false);
+    assert(!closed && !freed && !loader.communicator_aborted());
+    allow_abort = true;
+    allow_abort.notify_one();
+    closing.join();
+    assert(closed && freed == !abort_fails && loader.communicator_aborted() == !abort_fails);
+    assert(::close(listener_fd) == 0); // Native close must leave the caller's listener open.
+    if (abort_fails) free(allocation);
 }
 
 static void test_demand_host_registration() {
@@ -592,4 +764,7 @@ int main() {
     test_one_sided_preflight();
     test_failed_rma_teardown(true);
     test_failed_rma_teardown(false);
+    test_one_sided_startup();
+    test_native_tcp_abort(false);
+    test_native_tcp_abort(true);
 }

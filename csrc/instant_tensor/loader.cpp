@@ -108,7 +108,8 @@ string nccl_one_sided_unavailable_reason(size_t communicator) {
 Loader::Loader(const vector<string>& filenames, int device, int rank, int world_size,
     size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_maximum_tensor_size,
     size_t chunk_size, size_t io_depth, int backend,
-    vector<TensorInfo> tensors, bool trace_enabled, TransferBackend transfer_backend)
+    vector<TensorInfo> tensors, bool trace_enabled, TransferBackend transfer_backend,
+    TCPBootstrap tcp)
     : tensors(std::move(tensors)), rank(rank), world_size(world_size),
       communicator(reinterpret_cast<ncclComm_t>(communicator)), transfer_backend(transfer_backend),
       device_buffer_size(device_buffer_size), aligned_maximum_tensor_size(aligned_maximum_tensor_size),
@@ -116,6 +117,8 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
     if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
     if (this->world_size > 1 && (!this->communicator || !nccl_binding::init()))
         throw std::invalid_argument("distributed loading requires a NCCL communicator");
+    if (tcp.listener_fd >= 0 && (tcp.endpoints.size() != size_t(this->world_size) || !tcp.abort))
+        throw std::invalid_argument("Incomplete TCP bootstrap");
     if (transfer_backend != TransferBackend::NCCL_TWO_SIDED && transfer_backend != TransferBackend::NCCL_ONE_SIDED)
         throw std::invalid_argument("invalid transfer backend");
     if (this->one_sided() && !nccl_binding::has_host_rma_api())
@@ -159,14 +162,17 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, int world_
         this->uses_host_staging = context.io_backend->needs_host_buffer();
         this->open_files();
         this->init_buffer();
-        // Local IO and copies can overlap window registration. Peer transfers
-        // require the TCP transport, which Python starts afterward.
-        this->init_threads();
     } catch (...) {
-        this->worker_stop_requested = true;
-        this->destroy_threads();
         this->destroy_buffer();
         this->close_files();
+        throw;
+    }
+    try {
+        this->init_threads(std::move(tcp));
+    } catch (...) {
+        this->record_error(std::current_exception());
+        if (!this->coordinator_thread.joinable()) this->finish_control();
+        this->close();
         throw;
     }
 }
@@ -207,10 +213,7 @@ void Loader::init_buffer() {
     this->backend_buffer_initialized = true;
 }
 
-// Window registration is collective. Python first checks that every rank has
-// opened its files and allocated its pool, including ranks with no local demand.
-void Loader::register_transfer_window() {
-    if (!this->one_sided() || this->transfer_window) throw std::logic_error("invalid window registration");
+void Loader::register_transfer_window(cudaStream_t stream, cudaEvent_t initialized) {
     // NCCL_WIN_COLL_SYMMETRIC describes the registered pool. Source and
     // destination offsets within it can differ. Without a symmetric source
     // window ncclPutSignal returns ncclInvalidArgument (NCCL 2.29).
@@ -222,34 +225,34 @@ void Loader::register_transfer_window() {
     // NCCL 2.29 lazily registers its internal signal window collectively
     // on the first RMA operation. Even ranks without transfers must enter it.
     // Signal and consume our own slot on one stream, leaving peer FIFOs untouched.
-    GPUStream setup;
-    GPUEvent initialized;
-    NCCL_CHECK(ncclSignal(this->rank, this->communicator, setup.stream));
-    NCCL_CHECK(ncclWaitSignal(this->rank, this->communicator, setup.stream));
-    CUDA_CHECK(cudaEventRecord(initialized.event, setup.stream));
-    CUDA_CHECK(cudaEventSynchronize(initialized.event));
+    // A remote failure can trigger abort while a setup call is blocked.
+    if (this->pipeline_failed) return;
+    NCCL_CHECK(ncclSignal(this->rank, this->communicator, stream));
+    if (this->pipeline_failed) return;
+    NCCL_CHECK(ncclWaitSignal(this->rank, this->communicator, stream));
+    CUDA_CHECK(cudaEventRecord(initialized, stream));
+    CUDA_CHECK(cudaEventSynchronize(initialized));
+    this->transfer_window_ready = true;
 }
 
-// No transport worker has started. Stop locally without waiting for peers.
-void Loader::cancel_open() {
-    this->worker_stop_requested = true;
-    this->close();
-}
-
-void Loader::init_threads() {
+void Loader::init_threads(TCPBootstrap tcp) {
+    if (tcp.listener_fd >= 0)
+        this->tcp_thread = std::thread(&Loader::run_tcp, this, std::move(tcp));
     auto &context = this->io_context;
     context.io_backend->init_threads();
     this->storage_io_thread = this->start_worker_thread(&Loader::run_storage_io, false);
     this->staging_to_device_copy_thread = this->start_worker_thread(&Loader::run_staging_to_device_copy, true);
-    this->p2p_transfer_thread = this->start_worker_thread(&Loader::run_p2p_transfer, true);
     this->device_manager_thread = this->start_worker_thread(&Loader::run_device_manager, false);
     this->coordinator_thread = this->start_worker_thread(&Loader::run_coordinator, false);
+    if (this->world_size > 1)
+        this->p2p_transfer_thread = this->start_worker_thread(&Loader::run_p2p_transfer, true);
 }
 
 void Loader::destroy_threads() {
-    // Normal close lets the coordinator finish the distributed drain first.
-    // Initialization failure sets worker_stop_requested before joining here.
+    // The coordinator sends the terminal control record. TCP must finish
+    // any communicator abort before we join P2P and reclaim registered memory.
     if (this->coordinator_thread.joinable()) this->coordinator_thread.join();
+    if (this->tcp_thread.joinable()) this->tcp_thread.join();
     this->worker_stop_requested = true;
     for (auto *thread : {&this->storage_io_thread, &this->device_manager_thread,
                          &this->staging_to_device_copy_thread, &this->p2p_transfer_thread})
@@ -291,7 +294,11 @@ UserReadyTensor Loader::next() {
     for (;;) {
         this->check_error();
         if (this->user_ready_tensors.pop(ready_tensor)) return ready_tensor;
-        if (this->distributed_loading_finished || this->user_close_requested) throw std::runtime_error("No more tensors");
+        if (this->distributed_loading_finished || this->user_close_requested) {
+            // A worker can fail and finish the coordinator after the first check.
+            this->check_error();
+            throw std::runtime_error("No more tensors");
+        }
         std::this_thread::yield();
     }
 }
@@ -302,21 +309,34 @@ void Loader::finish_control() {
     this->distributed_loading_finished = true;
 }
 
-vector<int> Loader::run_tcp(int listener, int64_t magic, const vector<TCPEndpoint> &endpoints,
-                            const std::function<void()> &abort) {
-    if (endpoints.size() != size_t(this->world_size)) throw std::invalid_argument("Invalid TCP peer count");
-    // Every allocation, including an empty tensor, occupies at least one page.
-    size_t max_claim_count = std::min(this->tensors.size(), this->io_context.staging_size / PAGE_SIZE);
-    TCPTransport transport(this->rank, listener, magic, endpoints,
-                           this->recorder ? &this->recorder->control : nullptr, max_claim_count);
-    auto on_failure = [this, &abort](int failed_rank) {
+void Loader::run_tcp(TCPBootstrap tcp) {
+    // Local failure, peer failure and a disconnect can all report the same
+    // fault. Only this thread calls the borrowed backend's abort callback.
+    auto abort_once = [&]() {
+        if (this->aborted || !this->abort_error.empty()) return;
+        try {
+            tcp.abort();
+            this->aborted = true;
+        } catch (const std::exception &error) {
+            this->abort_error = string("NCCL communicator abort failed: ") + error.what();
+        }
+    };
+    auto on_failure = [&](int failed_rank) {
         if (!this->pipeline_failed)
             this->fail("Distributed tensor loading failed on rank " + std::to_string(failed_rank));
-        // Abort is best effort. Joining the P2P thread here could hang inside a
-        // blocking NCCL call. The borrowed communicator cannot be reused.
-        abort();
+        // A blocking NCCL call may need abort to return.
+        abort_once();
     };
-    return transport.run(this->control_send_queue, this->control_recv_queue, on_failure, this->tensor_claim_rank());
+    try {
+        size_t max_claim_count = std::min(this->tensors.size(), this->io_context.staging_size / PAGE_SIZE);
+        TCPTransport transport(this->rank, tcp.listener_fd, tcp.magic, tcp.endpoints,
+                               this->recorder ? &this->recorder->control : nullptr, max_claim_count);
+        this->tcp_peers = transport.run(this->control_send_queue, this->control_recv_queue,
+                                        on_failure, this->tensor_claim_rank());
+    } catch (const std::exception &error) {
+        this->fail(string("TCP control transport failed: ") + error.what());
+        abort_once();
+    }
 }
 
 unique_ptr<tracing::Recorder> Loader::take_trace() {
@@ -325,13 +345,13 @@ unique_ptr<tracing::Recorder> Loader::take_trace() {
     return std::move(this->recorder);
 }
 
-void Loader::close(bool communicator_aborted) {
+void Loader::close() {
     this->request_close();
     if (!this->cleaned) {
         this->destroy_threads();
         // The TCP worker has joined and no transfer thread can still read
         // this handle. A completed abort has torn down the registration.
-        if (communicator_aborted) this->transfer_window = nullptr;
+        if (this->aborted) this->transfer_window = nullptr;
         this->destroy_buffer();
         this->close_files();
         this->cleaned = true;
@@ -342,6 +362,7 @@ void Loader::close(bool communicator_aborted) {
                       io_depths[0], device_depths[0], device_depths[1]);
         }
     }
+    if (!this->abort_error.empty()) throw std::runtime_error(this->abort_error);
     this->check_error();
 }
 
@@ -637,6 +658,11 @@ void Loader::run_p2p_transfer() {
             wait_log, waits->stream.stream, this->transfer_depth);
     }
 
+    if (this->one_sided()) {
+        if (this->pipeline_failed) return;
+        this->register_transfer_window(transfers.stream.stream, transfers.slots.front().completion.event);
+    }
+
     auto progress = [&](StreamQueue &queue, Channel<RankTransferTask> &submissions) {
         bool made_progress = false;
         // Only the oldest event on each stream needs polling.
@@ -893,11 +919,15 @@ void Loader::run_device_manager() {
         }
         return made_progress;
     };
+    // Local delivery can proceed during registration. Do not advertise a
+    // destination or report an empty rank drained before the window is ready.
+    bool transfers_ready = !this->one_sided();
     auto process_transfers = [&]() {
         bool made_progress = false;
         made_progress |= process_transfer_completions();
         made_progress |= process_transfer_controls();
-        made_progress |= process_pending_transfer_requests();
+        if (!transfers_ready) transfers_ready = this->transfer_window_ready.load();
+        if (transfers_ready) made_progress |= process_pending_transfer_requests();
         return made_progress;
     };
 
@@ -925,7 +955,7 @@ void Loader::run_device_manager() {
             } else ++it;
         }
         if (_env_debug()) this->cuda_statistics.observe({copies_awaiting_device_memory.size(), pending_staging_copy_count + pending_transfer_count});
-        if (delivered_tensor_count == expected_tensor_count && device_tensors.empty()) {
+        if (transfers_ready && delivered_tensor_count == expected_tensor_count && device_tensors.empty()) {
             this->device_tensors_drained = true;
             return;
         }

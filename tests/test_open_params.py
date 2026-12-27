@@ -88,6 +88,7 @@ class OpenParamsTest(unittest.TestCase):
         gather.assert_not_called()
         self.assertIs(loader.transfer_backend, impl.TransferBackend.NCCL_TWO_SIDED)
         native_open.assert_called_once()
+        native_open.return_value.start.assert_not_called()
         self.assertIs(loader.loader_handle, native_open.return_value)
         with mock.patch.object(torch.cuda, "device"), mock.patch.object(torch.cuda, "current_stream"):
             loader._close()

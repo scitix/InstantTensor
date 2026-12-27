@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 import torch
@@ -45,7 +46,7 @@ def worker():
     from instanttensor import safe_open, Backend, TransferBackend
     transfer_backend = {'one-sided': TransferBackend.NCCL_ONE_SIDED,
                         'two-sided': TransferBackend.NCCL_TWO_SIDED}.get(sys.argv[-1])
-    from instanttensor._internal.transport import Transport
+    from instanttensor import _C
     from unittest.mock import patch
     rank = int(os.environ['LOCAL_RANK'])
     torch.cuda.set_device(rank)
@@ -62,7 +63,13 @@ def worker():
         # Runtime failure aborts WORLD, so it must be the final scenario.
         for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'empty-msn-rank',
                          'early-close', 'all-empty', 'subgroup', 'forced-wrap', 'init-failure', 'failure'):
-            group = dist.new_group([0, 2], backend='nccl') if scenario == 'subgroup' else dist.group.WORLD
+            if scenario == 'subgroup':
+                group = dist.new_group([0, 2], backend='nccl')
+            elif scenario == 'init-failure':
+                # Peers can abort this group when the failed rank closes its listener.
+                group = dist.new_group(backend='nccl')
+            else:
+                group = dist.group.WORLD
             if scenario == 'subgroup' and rank == 1:
                 dist.barrier(coordination)
                 continue
@@ -81,23 +88,24 @@ def worker():
             else:
                 names = list(data)
             caught = False
-            original_start = Transport.start
+            native_loader = _C.Loader
 
-            def start_with_wrap_source(transport, native):
+            def construct_with_wrap_source(*args):
                 if scenario != 'forced-wrap':
-                    return original_start(transport, native)
-                if local_rank != 1:
-                    original_start(transport, native)
+                    return native_loader(*args)
                 # Rank 0 has no demand. Admit rank 2's claim before rank 1 starts
                 # its transport, guaranteeing a real b0(rank2) -> b1(rank1) hop.
-                while True:
-                    claimed = torch.tensor(int(local_rank == 2 and native.storage_reads > 0))
-                    dist.all_reduce(claimed, op=dist.ReduceOp.MAX, group=coordination)
-                    if claimed.item():
-                        break
                 if local_rank == 1:
-                    original_start(transport, native)
+                    dist.barrier(coordination)
+                    return native_loader(*args)
+                native = native_loader(*args)
+                while local_rank == 2 and not native.storage_reads:
+                    native.check_error()
+                    time.sleep(0.001)
+                dist.barrier(coordination)
+                return native
 
+            loader = None
             try:
                 loader = safe_open(path, 'pt', rank, process_group=group, tensor_filter=names,
                     backend=Backend.URING, transfer_backend=transfer_backend, chunk_size=16384, io_depth=3, load_now=False,
@@ -107,7 +115,8 @@ def worker():
                     if local_rank == 0:
                         Path(path).write_bytes(b'')
                     dist.barrier(group)
-                with patch.object(Transport, 'start', start_with_wrap_source), loader:
+                with patch.object(_C, 'Loader', construct_with_wrap_source), loader:
+                    assert loader.transport.listener.fileno() >= 0
                     assert len(loader.transport.endpoints) == world
                     assert loader.transport.backend is group._get_backend(loader.device)
                     assert loader.transport.communicator == loader.transport.backend._comm_ptr()
@@ -126,37 +135,46 @@ def worker():
                     if scenario != 'early-close' or local_rank != 0:
                         assert seen == set(names)
             except RuntimeError as error:
-                if scenario == 'overlap' and transfer_backend == TransferBackend.NCCL_ONE_SIDED and 'host RMA' in str(error):
-                    # An unavailable window must fail before the borrowed group is aborted.
-                    marker = torch.tensor(1, device=rank)
-                    dist.all_reduce(marker, group=group)
-                    assert marker.item() == world
-                    print("SKIP: host RMA unavailable")
-                    break
+                if scenario == 'overlap' and transfer_backend == TransferBackend.NCCL_ONE_SIDED:
+                    # A peer can observe FAILED before its own registration returns.
+                    # The borrowed NCCL group may already have been aborted.
+                    unavailable = torch.tensor(int('host RMA' in str(error)))
+                    dist.all_reduce(unavailable, op=dist.ReduceOp.MAX, group=coordination)
+                    if unavailable.item():
+                        if loader is not None and loader.loader_handle is not None:
+                            assert loader.loader_handle.communicator_aborted
+                        else:
+                            # Preflight rejection leaves the borrowed group usable.
+                            marker = torch.tensor(1, device=rank)
+                            dist.all_reduce(marker, group=group)
+                            assert marker.item() == world
+                        print("SKIP: host RMA unavailable")
+                        break
                 if scenario not in ('failure', 'init-failure'):
                     raise
-                assert 'fail' in str(error).lower(), str(error)
+                if scenario == 'init-failure' and local_rank == 0:
+                    assert 'Tensor extends beyond end of file' in str(error), str(error)
+                else:
+                    assert 'fail' in str(error).lower(), str(error)
                 caught = True
+            assert loader.transport.listener.fileno() == -1
             if scenario in ('failure', 'init-failure'):
                 assert caught
-                if scenario == 'failure':
-                    assert loader.transport.aborted
-                else:
-                    # Failure before transport startup leaves the parent usable.
-                    marker = torch.tensor(1, device=rank)
-                    dist.all_reduce(marker, group=group)
-                    assert marker.item() == world
+                if scenario == 'init-failure' and local_rank == 0:
+                    assert loader.loader_handle is None
                     save_file(data, path)
+                else:
+                    assert loader.loader_handle.communicator_aborted
             else:
                 if scenario in ('all-empty', 'exclusive'):
                     expected_peers = set(range(1, world)) if local_rank == 0 else {0}
-                    assert set(loader.transport.connected_peers) == expected_peers
+                    assert set(loader.loader_handle.connected_peers) == expected_peers
                 count = torch.tensor(loader.loader_handle.storage_reads, device=rank)
                 dist.all_reduce(count, group=group)
                 selected = [None] * world
                 dist.all_gather_object(selected, names, group=group)
                 assert count.item() == len(set().union(*map(set, selected)))
-            if scenario == 'subgroup':
+            if scenario in ('subgroup', 'init-failure'):
                 dist.destroy_process_group(group)
             dist.barrier(coordination)
     dist.destroy_process_group()

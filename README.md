@@ -91,7 +91,8 @@ InstantTensor can use a `torch.distributed` NCCL process group to coordinate loa
 
 Loading exclusively borrows that group's NCCL communicator until the context
 closes. Do not run other communication on the group during loading. Normal close
-preserves the group. A runtime abort makes it unusable.
+preserves the group. If initialization fails on one rank, peers may already
+be loading and can abort the group. An aborted group cannot be reused.
 
 Control messages use TCP connections opened on demand, one per active
 direction. Allow connections on ephemeral ports between workers. With one
@@ -107,8 +108,10 @@ To require a specific mode, import `TransferBackend` from `instanttensor` and
 set `transfer_backend` to `TransferBackend.NCCL_ONE_SIDED` or
 `TransferBackend.NCCL_TWO_SIDED` on every rank.
 
-An unavailable backend explicitly requested by the caller fails at open.
-The storage `backend` is independent of the transfer backend.
+One-sided transfers register a symmetric window in the background. If
+registration fails, the loader reports the error during iteration or close
+and attempts to abort the borrowed process group. The storage `backend` is
+independent of the transfer backend.
 
 Passing all files in a single `safe_open` call lets the backend plan reads across files and typically provides higher throughput than loading each file separately. This applies to both single-GPU and distributed loading.
 
