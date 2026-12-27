@@ -1,6 +1,39 @@
 """Join rank-local records by tensor ID and transfer hop, without importing the loader."""
 import json
+from collections import defaultdict
+from math import ceil
 from pathlib import Path
+
+
+BANDWIDTH_WINDOW_MS = 10
+
+
+def tensor_bandwidth(row):
+    """Precompute sparse GB/s contributions so the viewer can filter individual tensors."""
+    rates = defaultdict(float)
+    window = BANDWIDTH_WINDOW_MS
+
+    def add(rank, kind, size, start, stop):
+        if not size:
+            return
+        first = int(start // window)
+        # Spread the bytes uniformly over the observed span. A span shorter
+        # than the timer resolution still contributes all bytes to one bin.
+        rate = size / (window * 1e6)
+        if stop <= (first + 1) * window:
+            rates[rank, kind, first] += rate
+            return
+        for i in range(first, ceil(stop / window)):
+            overlap = min(stop, (i + 1) * window) - max(start, i * window)
+            rates[rank, kind, i] += rate * overlap / (stop - start)
+
+    for _, size, start, stop, *_ in row['reads']:
+        add(row['owner'], 'io', size, start, stop)
+    for op in row['gpu']:
+        # WaitSignal only observes a remote write. PutSignal carries the data.
+        if op['kind'] != 'wait':
+            add(op['rank'], op['kind'], op['size'], op['start'], op['stop'])
+    return [[rank, kind, i, rate] for (rank, kind, i), rate in rates.items()]
 
 
 # Wire values of ControlKind in pipeline/control.hpp.
@@ -134,7 +167,7 @@ def collect(directory):
                 for read in row['reads']:
                     read.extend(workers.get((index, read[0]), [None, None]))
                 row['events'].append([rank, 'io', min(r[2] for r in row['reads']),
-                                      max(r[3] for r in row['reads'])])
+                                      max(r[3] for r in row['reads']), row['size']])
 
         allocated = {}
         transfers = {}
@@ -165,7 +198,7 @@ def collect(directory):
                         info.update(local=y, msn=sequence)
                 row['gpu'].append(dict(rank=rank, kind=kind, submit=ms(submit), enqueued=ms(enqueued),
                                        start=ms(start), stop=ms(stop), observed=ms(observed), **info))
-                row['events'].append([rank, kind, ms(start), ms(stop)])
+                row['events'].append([rank, kind, ms(start), ms(stop), info['size']])
         for index, start, resumed, released in record['users']:
             tensor(index)['events'].append([rank, 'user', ms(start), ms(released),
                                             ms(resumed) if resumed is not None else None])
@@ -179,6 +212,8 @@ def collect(directory):
         row['messages'].sort(key=lambda m: m['tx'])
         row['events'].sort(key=lambda e: e[2])
         row['gpu'].sort(key=lambda op: op['submit'])
+        row['bandwidth'] = tensor_bandwidth(row)
         row['end'] = max(e[3] for e in row['events'])
     return dict(session=ranks[0]['session'], multiHost=multi_host, ranks=configs,
+                bandwidthWindowMs=BANDWIDTH_WINDOW_MS,
                 rows=sorted(rows.values(), key=lambda t: t['id']))

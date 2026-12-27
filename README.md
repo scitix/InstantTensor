@@ -338,6 +338,17 @@ see tensor counts, payload bytes and allocated bytes including padding.
 **Ready** marks when the tensor can be used. Click a tensor to inspect its
 filename, chunks, transfers and the physical ranks behind each message.
 
+Hover over an IO, GPU copy or NCCL bar to see effective bandwidth in GB/s.
+Tensor IO uses the payload size and the time from the first submission to
+the last completion. GPU bars use the bytes and GPU time of each operation.
+
+Each rank's IO, GPU copy and NCCL lanes show the combined bandwidth of the
+selected tensors below their event bars. The report generator distributes
+bytes across fixed 10 ms windows in proportion to the time each operation
+spends in each window. Idle time counts as zero, including
+the unused part of the last window. NCCL sends and receives appear separately.
+For one-sided transfers, only PutSignal carries data.
+
 Tracing adds timing events and retains records until close. Leave it disabled
 for throughput benchmarks. Traces include tensor names, sizes, source file
 basenames and hostnames, but no tensor contents.

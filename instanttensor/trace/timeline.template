@@ -346,14 +346,20 @@ function eventName([r,k,a,b,info]) {
     return laneName(r)+' · '+kinds[k][0]+(typeof info==='string'?' · '+info:'');
 }
 function eventTip(e) {
-    const [,k,a,b]=e;
+    const [,k,a,b,size]=e;
     const interval=fmt(a,5)+(a===b?' ms':' → '+fmt(b,5)+' ms · '+fmt(b-a,5)+' ms');
     if(k==='user') {
         const resumed=e[4];
         return eventName(e)+'\n'+interval+'\nYielded to caller · '+
             (resumed==null?'closed before iterator resumed':'iterator resumed at '+fmt(resumed,5)+' ms');
     }
-    return eventName(e)+'\n'+interval;
+    let text=eventName(e)+'\n'+interval;
+    if(k==='wait')return text+'\nSignal only';
+    if(typeof size==='number') {
+        const rate=b>a?fmt(size/((b-a)*1e6))+' GB/s':'—';
+        text+='\n'+bytes(size)+' · Effective bandwidth '+rate;
+    }
+    return text;
 }
 // Count [start, stop) intervals. Apply all changes at a timestamp together so
 // that immediate reuse of a slot does not produce a transient peak.
@@ -400,6 +406,17 @@ function stepPlot(track,key,bottom,peak,color) {
 }
 let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,currentRow=null;
 let filtered=[],visible=[],overviewTracks=[];
+const windowMs=data.bandwidthWindowMs;
+function bandwidthPlot(track,peak) {
+    const bottom=track.bottom-5,color=kinds[track.op][1];
+    let path='M0 '+bottom,previous=0;
+    for(const [i,value] of track.bandwidth.entries()) {
+        if(value===previous)continue;
+        previous=value;
+        path+=' H'+i*windowMs+' V'+(bottom-32*value/peak);
+    }
+    return '<path d="'+path+' H'+maxTime+' V'+bottom+'" fill="'+color+'" fill-opacity=".08" stroke="'+color+'" stroke-width="1.5"/>';
+}
 const isMemory=op=>op==='stage'||op==='device';
 const hasUsage=op=>isMemory(op)||op==='io';
 function ioDepth(rank,count) {
@@ -450,14 +467,23 @@ function buildOverviewTracks() {
         const lanes=new Map();
         for(const rank of laneOrder) {
             if(!selectedRanks.has(rank)||(managers[rank]&&op!=='control'))continue;
-            const items=[];
-            tracks.push({rank,op,items});
-            lanes.set(rank,items);
+            const track={rank,op,items:[]};
+            tracks.push(track);
+            lanes.set(rank,track);
         }
         byOp.set(op,lanes);
     }
-    for(const {row,events} of filtered)for(const e of events)
-        byOp.get(channelKind(e[1])).get(e[0]).push([row,e]);
+    for(const {row,events} of filtered) {
+        for(const e of events)byOp.get(channelKind(e[1])).get(e[0]).items.push([row,e]);
+        // Each rank and operation gets its own sum of the selected tensors'
+        // precomputed window contributions.
+        for(const [rank,kind,i,rate] of row.bandwidth) {
+            const track=byOp.get(kind)?.get(rank);
+            if(!track)continue;
+            track.bandwidth??=new Float64Array(Math.ceil(maxTime/windowMs));
+            track.bandwidth[i]+=rate;
+        }
+    }
     for(const track of tracks) {
         if(!track.op)continue;
         const {rank,op,items}=track;
@@ -495,6 +521,7 @@ function overviewLabel() {
     const memory=overviewTracks.filter(t=>isMemory(t.op));
     const showIO=overviewTracks.some(t=>t.op==='io');
     const metrics=[];
+    if(overviewTracks.some(t=>t.bandwidth))metrics.push(windowMs+' ms bandwidth');
     if(showIO)metrics.push('IO depth');
     if(memory.length)metrics.push('live tensor counts and bytes');
     let hint=metrics.length?'Hover for '+metrics.join(', ')+'.':'Each bar is an event. Click to inspect a tensor.';
@@ -515,9 +542,15 @@ function renderOverview() {
         const {op}=track;
         track.top=height;
         height+=isMemory(op)?104:op==='io'?64:op?48:43;
+        track.barBottom=height;
+        if(track.bandwidth)height+=40;
         track.bottom=height;
-        if(!scales.has(op))scales.set(op,{count:1,bytes:1});
+        if(!scales.has(op))scales.set(op,{count:1,bytes:1,bandwidth:0});
         const scale=scales.get(op);
+        if(track.bandwidth) {
+            track.peakBandwidth=track.bandwidth.reduce((a,b)=>Math.max(a,b),0);
+            scale.bandwidth=Math.max(scale.bandwidth,track.peakBandwidth);
+        }
         scale.count=Math.max(scale.count,op?track.peak:Math.max(track.local.peak,track.remote.peak));
         if(isMemory(op))scale.bytes=Math.max(scale.bytes,track.hasAllocation?track.peakAllocated:track.peakPayload);
     }
@@ -558,8 +591,14 @@ function renderOverview() {
         }
         const coverage=!track.items.length?'No events':track.peak?fmt(100*track.covered/maxTime,1)+'% covered':track.items.length+' markers';
         if(!usage)svg+=svgText(12,y+18,managers[track.rank]?label:label+' · '+channelNames.get(op));
-        svg+=svgText(12,track.bottom-(usage?8:14),coverage);
-        const barTop=usage?track.bottom-21:y+9;
+        svg+=svgText(12,track.barBottom-(usage?8:14),coverage);
+        if(track.bandwidth) {
+            svg+=svgText(12,track.barBottom+12,'Bandwidth · '+windowMs+' ms')+
+                svgText(12,track.barBottom+28,'Peak '+fmt(track.peakBandwidth,2)+' GB/s');
+            svg+=svgLine(labelWidth,track.bottom-5,labelWidth+w,track.bottom-5,'#dde6ed');
+            plots+=bandwidthPlot(track,scale.bandwidth);
+        }
+        const barTop=usage?track.barBottom-21:y+9;
         for(const [row,e] of track.items) {
             const [,k,a,b]=e;
             const [dy,h]=eventBand(k,usage?14:30);
@@ -572,7 +611,7 @@ function renderOverview() {
     }
     svg+='<clipPath id="plotClip"><rect x="'+labelWidth+'" width="'+w+'" height="'+height+'"/></clipPath>'+
          '<g clip-path="url(#plotClip)"><g id="overviewData">'+plots+'</g></g>';
-    if(overviewTracks.some(t=>hasUsage(t.op)))
+    if(overviewTracks.some(t=>hasUsage(t.op)||t.bandwidth))
         svg+='<line id="usageCursor" y1="0" y2="'+height+'" stroke="#173f60" visibility="hidden" pointer-events="none"/>';
     el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="1" height="'+(height-2)+'"/>';
 }
@@ -776,7 +815,12 @@ function inspect(row) {
         }));
     if(row.reads.length) {
         html+='<h3>IO chunks</h3><p class="note">Each bar spans submission to observed completion. A darker stripe shows synchronous worker time when available.</p>';
-        html+=diagram(row.reads.map(([,n,a,b,c,d],i)=>['#'+i+' · '+bytes(n),c==null?[['io',a,b]]:[['io',a,b],['worker',c,d]]]));
+        html+=diagram(row.reads.map(([,n,a,b,c,d],i)=>{
+            const bar=(kind,start,end)=>[kind,start,end,eventTip([row.owner,kind,start,end,n])];
+            const parts=[bar('io',a,b)];
+            if(c!=null)parts.push(bar('worker',c,d));
+            return ['#'+i+' · '+bytes(n),parts];
+        }));
         html+='<details><summary class="pad">Chunk timestamps</summary>'+table(
             ['File offset (B)','Bytes','Submitted','Worker start','Worker stop','Completion','Elapsed (μs)'],
             row.reads.map(([offset,n,a,b,c,d])=>[offset,n,fmt(a,5),fmt(c,5),fmt(d,5),fmt(b,5),fmt(1000*(b-a),2)]))+'</details>';
@@ -937,18 +981,25 @@ for(const id of ['overview','overviewTicks','axis','rows']) {
             const y=e.clientY-el.getBoundingClientRect().top;
             const track=overviewTracks.find(track=>y>=track.top&&y<track.bottom);
             if(!track)return hide();
+            const chart=y>=track.barBottom;
+            const cursor=$('usageCursor');
+            if(chart||hasUsage(track.op)) {
+                cursor.setAttribute('x1',labelWidth+x);
+                cursor.setAttribute('x2',labelWidth+x);
+                cursor.setAttribute('visibility','visible');
+            } else cursor?.setAttribute('visibility','hidden');
+            if(chart) {
+                const i=Math.min(Math.floor(t/windowMs),track.bandwidth.length-1);
+                return hint(e,laneName(track.rank)+' · '+channelNames.get(track.op)+'\n'+
+                    i*windowMs+' → '+(i+1)*windowMs+' ms · '+fmt(track.bandwidth[i])+' GB/s');
+            }
             const stamp=fmt(t,5)+' ms · '+laneName(track.rank);
-            if(!hasUsage(track.op))$('usageCursor')?.setAttribute('visibility','hidden');
             if(!track.op) {
                 hint(e,stamp+' · Local '+usageAt(track.local,t).count+' · Remote '+usageAt(track.remote,t).count);
                 return;
             }
             if(!hasUsage(track.op))return hint(e,e.target.dataset.tip||stamp+' · '+channelNames.get(track.op));
             const {count,payload,allocated}=usageAt(track,t);
-            const cursor=$('usageCursor');
-            cursor.setAttribute('x1',labelWidth+x);
-            cursor.setAttribute('x2',labelWidth+x);
-            cursor.setAttribute('visibility','visible');
             const total=n=>n.toLocaleString('en-US')+' B'+(n>=1024?' ('+bytes(n)+')':'');
             const name=e.target.dataset.id!=null?'\n'+e.target.dataset.tip:'';
             if(track.op==='io')return hint(e,stamp+' · IO depth '+ioDepth(track.rank,count)+name);

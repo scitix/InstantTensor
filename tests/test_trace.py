@@ -44,6 +44,36 @@ def test_render_escapes_tensor_names():
     assert r'\u003c/script>' in html
 
 
+def test_bandwidth_windows(tmp_path):
+    a, b = (empty_record(i, 2) for i in range(2))
+    for record in (a, b):
+        record.update(clock=[0, 0], closed=35_000_000, tensors=[['weight', 20_000_000]])
+    a['config']['backend'] = 'MMAP'
+    a['coordinator'] = [['assigned', 0, 0, 0, 0, 0, 0]]
+    a['io'] = [
+        ['stage', 0, 0, 0, 0, 20_000_000, 0],
+        ['read', 0, 5_000_000, 25_000_000, 0, 16_000_000, 0],
+        ['read', 0, 8_000_000, 10_000_000, 16_000_000, 4_000_000, 0],
+    ]
+    a['copy'] = [
+        [0, 0, 0, 25_000_000, 30_000_000, 0, 0, 16_000_000],
+        [0, 0, 0, 30_000_000, 30_000_000, 0, 16_000_000, 4_000_000],
+    ]
+    for record, kind in ((a, 'send'), (b, 'recv')):
+        record['device'] = [[kind, 0, 0, 0, 0, 0, 0]]
+        record['transfer'] = [[0, 0, 0, 31_000_000, 34_000_000, 0, 1-record['rank'], 0]]
+        (tmp_path / f"rank_{record['rank']}.json").write_text(json.dumps(record))
+    report = collect(tmp_path)
+    assert report['bandwidthWindowMs'] == 10
+    row, = report['rows']
+    assert row['bandwidth'] == [
+        [0, 'io', 0, 0.8], [0, 'io', 1, 0.8], [0, 'io', 2, 0.4],
+        [0, 'h2d', 2, 1.6], [0, 'h2d', 3, 0.4],
+        [0, 'send', 3, 2.0], [1, 'recv', 3, 2.0],
+    ]
+    assert [e[4] for e in row['events']] == [20_000_000, 16_000_000, 4_000_000, 20_000_000, 20_000_000]
+
+
 def test_join_remote_and_local_control(tmp_path):
     a, b = (empty_record(i, 2) for i in range(2))
     a['tensors'] = b['tensors'] = [['weight', 16]]
@@ -152,6 +182,7 @@ def test_one_sided_transfer_trace(tmp_path):
     assert request['transfer_src'] == ready['transfer_src'] == written['transfer_src'] == 0
     put, wait = row['gpu']
     assert (put['kind'], wait['kind']) == ('put', 'wait')
+    assert row['bandwidth'] == [[0, 'put', 0, 32 / 10_000_000]]
     assert put['peer_sequence'] == wait['peer_sequence'] == 2
     assert 'msn' not in put and 'msn' not in wait
     assert ready['rx'] < put['queued'] < put['observed'] < written['tx'] < written['rx'] < wait['queued']
