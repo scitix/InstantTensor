@@ -46,7 +46,7 @@ public:
     }
 };
 
-// Python retains the listener. The transport thread owns all data sockets.
+// The caller owns the listener. The transport owns all peer sockets.
 // Data flows in one direction per connection, including the terminal record.
 // Only the handshake uses both directions.
 using TCPEndpoint = std::pair<std::string, int>;
@@ -84,10 +84,10 @@ class TCPTransport {
     tracing::ControlTrace *trace;
     size_t max_claim_count;
     int poll_fd;
-    std::unordered_map<int, Connection> connections; // fd -> state
-    std::unordered_map<int, int> outgoing; // destination rank -> fd
+    std::unordered_map<int, Connection> connections_by_socket;
+    std::unordered_map<int, int> send_socket_by_dst_rank;
     std::unordered_set<int> sources;
-    std::vector<int> destinations;
+    std::vector<int> dst_ranks;
     int handshakes = 0;
     bool closing = false, failed = false;
 
@@ -117,7 +117,7 @@ class TCPTransport {
     }
 
     Connection &add_socket(int fd, int peer) {
-        auto &conn = this->connections.try_emplace(fd, fd, peer).first->second;
+        auto &conn = this->connections_by_socket.try_emplace(fd, fd, peer).first->second;
         int enabled = 1;
         if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) < 0)
             throw std::system_error(errno, std::generic_category(), "TCP_NODELAY");
@@ -127,8 +127,8 @@ class TCPTransport {
     }
 
     Connection &sender(int peer) {
-        auto existing = this->outgoing.find(peer);
-        if (existing != this->outgoing.end()) return this->connections.at(existing->second);
+        auto existing = this->send_socket_by_dst_rank.find(peer);
+        if (existing != this->send_socket_by_dst_rank.end()) return this->connections_by_socket.at(existing->second);
         auto remote = address(this->endpoints.at(peer));
         auto length = remote.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
         int fd = socket(remote.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -137,8 +137,8 @@ class TCPTransport {
         // Let Linux select the source IP for this destination, as in the route lookup.
         if (connect(fd, reinterpret_cast<sockaddr*>(&remote), length) < 0 && errno != EINPROGRESS)
             throw std::system_error(errno, std::generic_category(), "TCP connect to rank " + std::to_string(peer));
-        this->outgoing.emplace(peer, fd);
-        this->destinations.push_back(peer);
+        this->send_socket_by_dst_rank.emplace(peer, fd);
+        this->dst_ranks.push_back(peer);
         return conn;
     }
 
@@ -228,15 +228,17 @@ class TCPTransport {
                 return;
             }
             if (packet[0] == SHUTDOWN || packet[0] == FAILED) {
-                this->outgoing.erase(conn.peer);
-                this->connections.erase(conn.fd);
+                this->send_socket_by_dst_rank.erase(conn.peer);
+                this->connections_by_socket.erase(conn.fd);
                 return;
             }
             if (this->trace) this->trace->record_send(packet, conn.peer, conn.send_start, tracing::now());
             conn.pending.pop_front();
             conn.send_start = 0;
         }
-        // The normal immediate-send path needs no epoll_ctl.
+        // With the queue empty, drop EPOLLOUT to avoid repeated level-triggered
+        // wakeups while the socket stays writable. Keep EPOLLIN to detect peer
+        // shutdown on this send-only connection. Immediate sends already watch EPOLLIN.
         if (watching_writes) this->watch(EPOLL_CTL_MOD, conn.fd, EPOLLIN);
     }
 
@@ -257,7 +259,7 @@ class TCPTransport {
             if (ids.size() > 1 && !progress(conn, std::span(ids).subspan(1), false)) return;
             if (message.kind == SHUTDOWN || message.kind == FAILED) {
                 if (message.kind == FAILED) on_failure(conn.peer);
-                this->connections.erase(conn.fd);
+                this->connections_by_socket.erase(conn.fd);
                 return;
             }
             if (this->trace) this->trace->record_receive(conn.incoming_header, tracing::now());
@@ -279,8 +281,8 @@ class TCPTransport {
             this->closing = true;
             this->failed = item.message.kind == FAILED;
             this->watch(EPOLL_CTL_DEL, this->listener, 0);
-            for (int peer : this->destinations)
-                this->enqueue(this->connections.at(this->outgoing.at(peer)), item.message);
+            for (int peer : this->dst_ranks)
+                this->enqueue(this->connections_by_socket.at(this->send_socket_by_dst_rank.at(peer)), item.message);
             if (this->failed) on_failure(this->rank);
             return;
         }
@@ -305,7 +307,8 @@ public:
         auto start = Clock::now();
         auto next_timeout_check = start + std::chrono::seconds(1);
         epoll_event events[64];
-        while (!this->closing || (this->failed ? !this->outgoing.empty() : !this->connections.empty())) {
+        while (!this->closing || (this->failed ? !this->send_socket_by_dst_rank.empty()
+                                              : !this->connections_by_socket.empty())) {
             bool awaiting_claims = !this->closing && this->rank == claim_rank &&
                                    this->sources.size() + 1 < this->endpoints.size();
             int count = epoll_wait(this->poll_fd, events, 64, this->handshakes || awaiting_claims ? 1000 : -1);
@@ -319,8 +322,8 @@ public:
                 else if (fd == this->listener) {
                     if (!this->closing) this->accept_connections();
                 } else {
-                    auto it = this->connections.find(fd);
-                    if (it == this->connections.end()) continue;
+                    auto it = this->connections_by_socket.find(fd);
+                    if (it == this->connections_by_socket.end()) continue;
                     auto &conn = it->second;
                     if (conn.handshaking()) {
                         try {
@@ -329,7 +332,7 @@ public:
                             if (conn.outgoing || conn.peer >= 0) throw;
                             // Discard unrelated incoming connections before admission.
                             --this->handshakes;
-                            this->connections.erase(it);
+                            this->connections_by_socket.erase(it);
                         }
                     } else if (!conn.outgoing) this->receive(conn, inbox, on_failure);
                     else if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLIN))
@@ -345,7 +348,7 @@ public:
                 now - start > std::chrono::seconds(30))
                 throw std::runtime_error("Timed out waiting for initial TCP connections to the tensor claim rank");
             if (this->handshakes) {
-                for (auto it = this->connections.begin(); it != this->connections.end();) {
+                for (auto it = this->connections_by_socket.begin(); it != this->connections_by_socket.end();) {
                     auto &conn = it->second;
                     if (!conn.handshaking() || conn.deadline > now) {
                         ++it;
@@ -354,11 +357,11 @@ public:
                     if (conn.outgoing || conn.peer >= 0)
                         throw std::runtime_error("TCP handshake timeout for rank " + std::to_string(conn.peer));
                     --this->handshakes;
-                    it = this->connections.erase(it);
+                    it = this->connections_by_socket.erase(it);
                 }
             }
         }
-        return std::move(this->destinations);
+        return std::move(this->dst_ranks);
     }
 };
 

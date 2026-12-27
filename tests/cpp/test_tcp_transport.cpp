@@ -56,8 +56,8 @@ static void test_lazy_connections() {
     ControlOutbox outbox(true);
     Channel<ControlMessage> inbox;
     TCPTransport transport(0, local.fd, magic, endpoints, nullptr, 32768);
-    std::vector<int> destinations;
-    std::thread worker([&] { destinations = transport.run(outbox, inbox, [](int) { assert(false); }, 0); });
+    std::vector<int> dst_ranks;
+    std::thread worker([&] { dst_ranks = transport.run(outbox, inbox, [](int) { assert(false); }, 0); });
 
     // The first peer delays its handshake. Its FIFO must not stall the second.
     constexpr int count = 4096;
@@ -102,7 +102,7 @@ static void test_lazy_connections() {
     for (int id = 1; id < count; ++id) assert(read_record<ControlPacket>(from_delayed)[1] == id);
     assert(read_record<ControlPacket>(from_delayed)[0] == SHUTDOWN);
     worker.join();
-    assert((destinations == std::vector<int>{1, 2}));
+    assert((dst_ranks == std::vector<int>{1, 2}));
     assert(accept(unused.fd, nullptr, nullptr) < 0 && errno == EAGAIN);
     for (int fd : {from_fast, from_delayed, to_local}) close(fd);
 }
