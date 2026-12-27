@@ -91,9 +91,10 @@ At the Python/C++ boundary, file ranges and target ranks become one `TensorInfo`
 per tensor, with `file_index`, `file_offset`, `size`, and `target_ranks` fields.
 Control messages use named fields internally. Each TCP record starts with
 nine native-endian int64 values, as defined in `pipeline/control.hpp`.
-A claim request carries its byte budget. A response carries the batch count
-and first tensor ID (−1 for an empty batch), followed by any remaining IDs
-as consecutive int64 values.
+A claim request carries its byte budget. A response sets `tensor_id` to
+`-1` and carries the batch count in the header. All tensor IDs follow as
+consecutive int64 values. A zero count ends the stream of claims for that
+rank and has no payload. All ranks must use the same message format.
 
 ## Threads and ownership
 
@@ -188,9 +189,10 @@ queues records in order while connecting and during partial writes. After the
 handshake, control traffic uses the socket in one direction only. The reverse
 direction opens independently on first use. When tracing is enabled, the TCP
 worker records each control header once in the loader's `Recorder`. Assignment
-events record the position of each tensor in its batch. The trace viewer uses
-these positions to show the same request and response times for every tensor
-in a batch. After the worker joins, `take_trace()` exports the records as JSON
+events record the position of each tensor in its batch. The trace viewer
+matches requests and responses to batches in assignment order per rank,
+so every tensor in a batch shares the same request and response times.
+After the worker joins, `take_trace()` exports the records as JSON
 arrays alongside the other pipeline events.
 
 Native scheduling loops poll and yield when idle.

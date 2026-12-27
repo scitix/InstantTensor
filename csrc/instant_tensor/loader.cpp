@@ -928,8 +928,7 @@ void Loader::run_coordinator() {
     std::set<int> drained_ranks;
     bool reported_rank_drained = false;
     auto trace_control = [&](const char *event, const ControlMessage &message, int recipient) {
-        if (message.kind == TENSOR_CLAIM_REQUEST ||
-            (message.kind == TENSOR_CLAIM_RESPONSE && message.tensor_id >= 0) ||
+        if (message.kind == TENSOR_CLAIM_REQUEST || message.kind == TENSOR_CLAIM_RESPONSE ||
             message.kind == TRANSFER_REQUEST || message.kind == TRANSFER_MSN_REQUEST || message.kind == TRANSFER_MSN_GRANT ||
             message.kind == TRANSFER_READY || message.kind == TRANSFER_WRITTEN)
             this->recorder->coordinator.mark(event, message.tensor_id, message.kind, message.source_rank, recipient);

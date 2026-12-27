@@ -23,7 +23,7 @@ def test_asymmetric_distributed_loading(one_sided, tmp_path):
     if one_sided and "SKIP: host RMA unavailable" in result.stdout:
         pytest.skip("NCCL host RMA unavailable on this communicator")
 
-    from instanttensor.trace._collect import read_session
+    from instanttensor.trace._collect import CLAIM_RESPONSE, collect, read_session
     sessions = list(tmp_path.iterdir())
     assert sessions
     for session in sessions:
@@ -32,6 +32,11 @@ def test_asymmetric_distributed_loading(one_sided, tmp_path):
         received = Counter((r['rank'], tuple(packet)) for r in ranks for packet, timestamp in r['received'])
         assert sent and sent == received
         assert all(len(packet) == 9 for _, packet in sent)
+        assert all(packet[1] == -1 for _, packet in sent if packet[0] == CLAIM_RESPONSE)
+        for row in collect(session)['rows']:
+            response, = [m for m in row['messages'] if m['kind'] == 'TENSOR_CLAIM_RESPONSE']
+            assert response['dst'] == row['owner']
+            assert response['route'] <= response['tx'] <= response['rx'] <= response['dispatch'] <= row['assigned']
 
 
 def worker():

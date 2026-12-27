@@ -104,13 +104,14 @@ def test_control_roles_and_claim_order(tmp_path):
         (1, 'tx'), ('pool', 'rx'), ('pool', 'tx'), (1, 'rx'), ('msn', 'tx'), (1, 'rx')]
 
 
-def test_batched_claim_trace(tmp_path):
+@pytest.mark.parametrize('inline_first_id', [False, True], ids=['payload', 'legacy-inline'])
+def test_batched_claim_trace(tmp_path, inline_first_id):
     pool, worker = [empty_record(i, 2) for i in range(2)]
     for record in (pool, worker):
         record['tensors'] = [['a', 16], ['b', 16], ['c', 16]]
     for start, ids in ((200, [2, 0]), (300, [1]), (400, [])):
         request = [1, 0, 1, 0, 8192, 0, 0, 0, 0]
-        response = [2, ids[0] if ids else -1, 0, 1, len(ids), 0, 0, 0, 0]
+        response = [2, ids[0] if inline_first_id and ids else -1, 0, 1, len(ids), 0, 0, 0, 0]
         worker['sent'].append([request, 0, start, start + 10])
         pool['received'].append([request, start + 20])
         pool['sent'].append([response, 1, start + 30, start + 40])
@@ -125,6 +126,7 @@ def test_batched_claim_trace(tmp_path):
     request, response = a['messages']
     assert request['tx'] == 0.0001 and response['rx'] == 0.00015
     assert len(b['messages']) == 2 and b['messages'][0]['tx'] == 0.0002
+    assert b['messages'][1]['rx'] == 0.00025
 
 
 def test_one_sided_transfer_trace(tmp_path):
@@ -184,6 +186,9 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
         directory = root / loader.trace.session
         record = json.loads((directory / 'rank_0.json').read_text())
         assert record['sent'] == record['received'] == []
+        response_ids = [index for kind, index, _, _, op, *_ in record['coordinator']
+                        if kind == 'route' and op == 2]
+        assert response_ids == [-1, -1]  # One assignment and the final empty response.
         report = collect(directory)
         assert report['ranks'][0]['page_size'] == os.sysconf('SC_PAGE_SIZE')
         assert report['ranks'][0]['tensor_alignment'] == TENSOR_ALIGNMENT

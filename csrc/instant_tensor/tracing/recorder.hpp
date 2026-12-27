@@ -16,18 +16,18 @@ inline int64_t now() {
 // Only the owning pipeline thread appends to its log. Read after Loader::close.
 struct Event {
     const char *kind;
-    size_t tensor_id;
+    int64_t tensor_id; // Batch-level claim responses use -1.
     int64_t start, end, arg0, arg1, arg2;
 };
 
 struct alignas(64) Log {
     std::deque<Event> events;
 
-    void mark(const char *kind, size_t tensor_id, int64_t arg0 = 0, int64_t arg1 = 0, int64_t arg2 = 0) {
+    void mark(const char *kind, int64_t tensor_id, int64_t arg0 = 0, int64_t arg1 = 0, int64_t arg2 = 0) {
         this->events.push_back({kind, tensor_id, now(), 0, arg0, arg1, arg2});
     }
 
-    void span(const char *kind, size_t tensor_id, int64_t start, int64_t end,
+    void span(const char *kind, int64_t tensor_id, int64_t start, int64_t end,
               int64_t arg0 = 0, int64_t arg1 = 0) {
         this->events.push_back({kind, tensor_id, start, end, arg0, arg1, 0});
     }

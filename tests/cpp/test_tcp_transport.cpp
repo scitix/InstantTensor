@@ -120,38 +120,49 @@ static void test_claim_frames() {
     int sender = local.dial();
     write_record(sender, Hello{magic, 1});
     assert((read_record<Hello>(sender) == Hello{magic, 0}));
-    // Pause in the middle of an ID while the opposite direction progresses.
+    // Pause in the middle of the first ID while the opposite direction progresses.
     write_record(sender, ControlMessage::claim_response(1, 0, {8, 3, 7}).pack());
-    int64_t suffix[] = {3, 7};
-    auto bytes = reinterpret_cast<const char*>(suffix);
+    int64_t payload[] = {8, 3, 7};
+    auto bytes = reinterpret_cast<const char*>(payload);
     assert(write(sender, bytes, 5) == 5);
 
     // Queue enough variable-length frames to back up the sender's socket.
     constexpr int frames = 24;
     for (int i = 0; i < frames; ++i) outbox.push({1, ControlMessage::claim_response(0, 1, ids)});
+    outbox.push({1, ControlMessage::claim_response(0, 1, {9})});
+    outbox.push({1, ControlMessage::claim_response(0, 1, {})});
     int receiver = remote.accept_sender();
     assert((read_record<Hello>(receiver) == Hello{magic, 0}));
     write_record(receiver, Hello{magic, 1});
     auto header = read_record<ControlPacket>(receiver);
     ControlMessage message;
     assert(!inbox.pop(message));
-    assert(write(sender, bytes + 5, 11) == 11);
+    constexpr size_t rest = sizeof(payload) - 5;
+    assert(write(sender, bytes + 5, rest) == rest);
     write_record(sender, ControlMessage::claim_response(1, 0, {9}).pack());
+    using SingleID = std::array<int64_t, 1>;
+    write_record(sender, SingleID{9});
     write_record(sender, ControlMessage::claim_response(1, 0, {}).pack());
     for (std::vector<int64_t> expected : std::vector<std::vector<int64_t>>{{8, 3, 7}, {9}, {}}) {
         while (!inbox.pop(message)) std::this_thread::yield();
-        assert(message.kind == TENSOR_CLAIM_RESPONSE && message.claimed_tensor_ids == expected);
+        assert(message.kind == TENSOR_CLAIM_RESPONSE && message.tensor_id == -1);
+        assert(message.claimed_tensor_ids == expected);
     }
     write_record(sender, ControlMessage{SHUTDOWN}.pack());
     outbox.push({-1, {SHUTDOWN}});
-    std::vector<int64_t> tail(ids.size() - 1);
-    size_t length = tail.size() * sizeof(int64_t);
+    std::vector<int64_t> received_ids(ids.size());
+    size_t length = received_ids.size() * sizeof(int64_t);
     for (int i = 0; i < frames; ++i) {
         if (i) header = read_record<ControlPacket>(receiver);
-        assert(header[0] == TENSOR_CLAIM_RESPONSE && header[1] == ids.front() && header[4] == ids.size());
-        assert(recv(receiver, tail.data(), length, MSG_WAITALL) == length);
-        assert(std::equal(tail.begin(), tail.end(), ids.begin() + 1));
+        assert(header[0] == TENSOR_CLAIM_RESPONSE && header[1] == -1 && header[4] == ids.size());
+        assert(recv(receiver, received_ids.data(), length, MSG_WAITALL) == length);
+        assert(received_ids == ids);
     }
+    auto single = read_record<ControlPacket>(receiver);
+    assert(single[0] == TENSOR_CLAIM_RESPONSE && single[1] == -1 && single[4] == 1);
+    assert(read_record<SingleID>(receiver)[0] == 9);
+    auto empty = read_record<ControlPacket>(receiver);
+    assert(empty[0] == TENSOR_CLAIM_RESPONSE && empty[1] == -1 && empty[4] == 0);
     assert(read_record<ControlPacket>(receiver)[0] == SHUTDOWN);
     worker.join();
     close(sender);
@@ -163,6 +174,14 @@ static void test_claim_frames() {
         assert(false);
     } catch (const std::runtime_error &error) {
         assert(std::string(error.what()).find("claim response length") != std::string::npos);
+    }
+    // Accepting a legacy inline ID would consume the start of the next frame.
+    single[1] = 9;
+    try {
+        ControlMessage::unpack(single, ids.size());
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(std::string(error.what()).find("inline tensor ID") != std::string::npos);
     }
 }
 

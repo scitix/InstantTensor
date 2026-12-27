@@ -48,30 +48,28 @@ def collect(directory):
             rows[index] = dict(id=index, name=name, size=size, events=[], reads=[], gpu=[], messages=[])
         return rows[index]
 
-    # Each response header identifies its first tensor. Assignment events
-    # carry the position in the batch (always zero in older traces).
+    # Each rank has one outstanding claim at a time. Its assignment order
+    # matches both requests and responses, including in older traces.
     batches = []
     for record in ranks:
-        by_first_id = {}
+        rank_batches = []
         for kind, index, _, _, position, *_ in record['coordinator']:
             if kind == 'assigned':
                 if position == 0:
-                    batch = by_first_id[index] = []
-                batch.append(index)
-        batches.append(by_first_id)
-    claim_order = {step: [iter(groups) for groups in batches] for step in ('route', 'dispatch', 'tx', 'rx')}
+                    rank_batches.append([])
+                rank_batches[-1].append(index)
+        batches.append(rank_batches)
+    claim_order = {(kind, step): [iter(groups) for groups in batches]
+                   for kind in (CLAIM_REQUEST, CLAIM_RESPONSE)
+                   for step in ('route', 'dispatch', 'tx', 'rx')}
 
     def observe(rank, step, kind, index, source, receiver, timestamp, returned=None):
-        if kind == CLAIM_REQUEST:
-            # One outstanding request per rank. The last one has no assignment.
-            index = next(claim_order[step][source], -1)
-        if kind not in MESSAGE_NAMES or index < 0:
-            return
         if kind in (CLAIM_REQUEST, CLAIM_RESPONSE):
             owner = source if kind == CLAIM_REQUEST else receiver
-            for tensor_id in batches[owner].get(index, (index,)):
+            # The final empty response and its request have no assigned tensors.
+            for tensor_id in next(claim_order[kind, step][owner], ()):
                 observe_tensor(rank, step, kind, tensor_id, source, receiver, timestamp, returned)
-        else:
+        elif kind in MESSAGE_NAMES and index >= 0:
             observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned)
 
     def observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned):

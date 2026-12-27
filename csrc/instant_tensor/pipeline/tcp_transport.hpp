@@ -220,10 +220,8 @@ class TCPTransport {
         while (!conn.pending.empty()) {
             auto &frame = conn.pending.front();
             auto &packet = frame.header;
-            std::span<int64_t> suffix;
-            if (frame.claim_ids.size() > 1) suffix = std::span(frame.claim_ids).subspan(1);
             if (this->trace && !conn.send_start) conn.send_start = tracing::now();
-            if (!progress(conn, packet, true, suffix)) {
+            if (!progress(conn, packet, true, frame.claim_ids)) {
                 if (!watching_writes) this->watch(EPOLL_CTL_MOD, conn.fd, EPOLLOUT);
                 return;
             }
@@ -255,8 +253,7 @@ class TCPTransport {
                 conn.incoming = ControlMessage::unpack(conn.incoming_header, this->max_claim_count);
             }
             auto &message = *conn.incoming;
-            auto &ids = message.claimed_tensor_ids;
-            if (ids.size() > 1 && !progress(conn, std::span(ids).subspan(1), false)) return;
+            if (!progress(conn, message.claimed_tensor_ids, false)) return;
             if (message.kind == SHUTDOWN || message.kind == FAILED) {
                 if (message.kind == FAILED) on_failure(conn.peer);
                 this->connections_by_socket.erase(conn.fd);
