@@ -29,8 +29,15 @@ class HostBufferCache {// NOTE: do not cache too many entries since get() is O(n
     vector<HostBufferCacheEntry> cached_host_buffers;
 public:
     ~HostBufferCache() {
-        std::lock_guard<std::mutex> lock(this->mutex);
-        for(auto& entry : this->cached_host_buffers) {
+        this->clear();
+    }
+    void clear() {
+        vector<HostBufferCacheEntry> to_release;
+        {
+            std::lock_guard<std::mutex> lock(this->mutex);
+            to_release.swap(this->cached_host_buffers);
+        }
+        for (auto& entry : to_release) {
             entry.release();
         }
     }
@@ -57,7 +64,9 @@ auto host_buffer_cache = std::make_unique<HostBufferCache>();
 
 void cleanup() {
     cleanup_io_backends();
-    host_buffer_cache.reset();
+    if (host_buffer_cache) {
+        host_buffer_cache->clear();
+    }
 }
 
 namespace {

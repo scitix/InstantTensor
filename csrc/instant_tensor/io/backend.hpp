@@ -60,12 +60,17 @@ std::unique_ptr<IOBackend> make_uring_backend(IOContext &context);
 std::unique_ptr<IOBackend> make_mmap_backend(IOContext &context);
 std::unique_ptr<IOBackend> make_cufile_backend(IOContext &context);
 std::unique_ptr<IOBackend> make_fgds_backend(IOContext &context);
+std::unique_ptr<IOBackend> make_hdfs_backend(IOContext &context);
 
 // Release process-wide backend resources at module shutdown.
 void cleanup_io_backends();
+void cleanup_hdfs();
 
 BackendStatus uring_status();
+BackendStatus hdfs_status();
 bool cufile_available();
 bool fgds_available();
+bool hdfs_available();
+std::pair<int64_t, string> hdfs_read_header_bytes(const string &filename);
 
 } // namespace instanttensor
