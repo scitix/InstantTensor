@@ -7,12 +7,16 @@ storage reads, GPU operations, scheduling and completion tracking.
 
 ## Tasks and selection
 
-All ranks have identical file layouts and metadata. Python checks page size,
-IO configuration, transfer backend, explicit pool sizes and a SHA-256 digest of tensor file
-ranges before gathering selection masks. Selection masks may differ: an
-all-gather determines each tensor's sorted target ranks. Global size statistics
-count the selected union once. Default pool sizes are deterministic from these
-shared inputs and negotiated resource budgets, so no second check is needed.
+All ranks have identical file layouts and metadata. During preparation,
+Python checks that all ranks have the same tensor count before gathering
+their selection masks. Masks can differ across
+ranks. Each tensor gets a sorted list of target ranks. Global size statistics
+count the selected union once when sizing the pools.
+
+Immediately before constructing the native loader, Python checks the page
+size, resolved pool sizes, aligned maximum tensor size, IO configuration,
+selected transfer backend and a SHA-256 digest of the tensor file ranges.
+With `load_now=False`, this final check runs on context entry.
 
 The internal `distributed_metadata_read` flag defaults to `False`: each rank
 reads all metadata in a local thread pool. Enabling it partitions files across

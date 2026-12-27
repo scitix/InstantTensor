@@ -32,7 +32,7 @@ class LoaderTimingTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=False))
             stack.enter_context(mock.patch.object(impl, "negotiate_resources",
                 side_effect=timed(2, ResourceBudget(8, 1 << 30, 1 << 30, 1))))
-            stack.enter_context(mock.patch.object(impl, "select_distributed_backend",
+            stack.enter_context(mock.patch.object(impl, "negotiate_backend",
                 side_effect=timed(3, impl.Backend.URING)))
             stack.enter_context(mock.patch.object(impl.safe_open, "_read_metadata",
                 side_effect=timed(5, [(None, metadata, 8)])))
@@ -48,7 +48,7 @@ class LoaderTimingTest(unittest.TestCase):
             loader = impl.safe_open("unused.safetensors", "pt", "cuda:0",
                 backend=impl.Backend.URING, load_now=load_now, chunk_size=4096,
                 io_depth=1, buffer_size=4096)
-            self.assertEqual(check.call_count, 1)
+            self.assertEqual(check.call_count, int(load_now))
             yield loader, log
             self.assertEqual(check.call_count, 1)
 
@@ -69,16 +69,16 @@ class LoaderTimingTest(unittest.TestCase):
                         self.assertTrue(fail)
                         self.assertEqual(str(error), "consumer failed")
                     total, prepare, outside, opened, load, closed = self.logged_values(log, "Time:")
-                    self.assertEqual((prepare, outside, opened, load, closed), (14, 100, 7, 30, 11))
+                    self.assertEqual((prepare, outside, opened, load, closed), (10, 100, 11, 30, 11))
                     self.assertEqual(total, prepare + outside + opened + load + closed)
-                    self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 4))
+                    self.assertEqual(self.logged_values(log, "Prepare time:"), (2, 3, 5, 0))
 
     def test_close_without_enter_reports_available_timings(self):
         with self.timed_loader(True) as (loader, log):
             self.now += 100
             loader._close()
             total, prepare, outside, opened, load, closed = self.logged_values(log, "Time:")
-            self.assertEqual((total, prepare, opened, closed), (145, 14, 7, 11))
+            self.assertEqual((total, prepare, opened, closed), (145, 10, 11, 11))
             self.assertTrue(math.isnan(outside))
             self.assertTrue(math.isnan(load))
             throughput, load_throughput, yielded = self.logged_values(log, "Throughput:")

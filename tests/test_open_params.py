@@ -51,18 +51,33 @@ class OpenParamsTest(unittest.TestCase):
         with mock.patch.object(torch.cuda, "device"), mock.patch.object(torch.cuda, "current_stream"):
             loader._close()
 
-    def test_constructor_rejects_before_native_open_even_when_deferred(self):
+    def test_final_check_precedes_native_construction(self):
         metadata = {'weight': {'dtype': 'F32', 'shape': [1], 'data_offsets': [0, 4]}}
+
+        def check(loader):
+            self.assertEqual(loader.transfer_backend, impl.TransferBackend.NCCL_TWO_SIDED)
+            self.assertEqual(loader.tensor_target_ranks, [[0]])
+            self.assertGreater(loader.staging_buffer_size, 0)
+            self.assertGreater(loader.device_buffer_size, 0)
+            self.assertEqual(loader.aligned_maximum_tensor_size, 16)
+            raise ValueError('mismatch')
+
         for load_now in (False, True):
             with self.subTest(load_now=load_now), \
                  mock.patch.object(torch.cuda, 'device'), \
-                 mock.patch.object(impl.safe_open, '_determine_io_params'), \
+                 mock.patch.object(impl, 'file_in_memory', return_value=False), \
+                 mock.patch.object(impl, 'negotiate_resources', return_value=mock.Mock(
+                     avail_mem=1 << 30, avail_device_mem=1 << 30, avail_cpus=4, max_local_world_size=1)), \
                  mock.patch.object(impl.safe_open, '_read_metadata', return_value=[(None, metadata, 128)]), \
-                 mock.patch.object(impl.safe_open, '_check_open_params', side_effect=ValueError('mismatch')) as check, \
+                 mock.patch.object(impl.safe_open, '_check_open_params', autospec=True, side_effect=check) as final_check, \
                  mock.patch.object(impl._C, 'Loader') as native_open:
                 with self.assertRaisesRegex(ValueError, 'mismatch'):
-                    impl.safe_open('unused.safetensors', 'pt', 'cuda:0', load_now=load_now)
-                check.assert_called_once()
+                    loader = impl.safe_open('unused.safetensors', 'pt', 'cuda:0',
+                                            backend=impl.Backend.MMAP, load_now=load_now)
+                    final_check.assert_not_called()
+                    with loader:
+                        self.fail('unexpected native open')
+                final_check.assert_called_once()
                 native_open.assert_not_called()
 
     def test_distributed_cpu_validation(self):
@@ -95,8 +110,16 @@ def exercise_distributed(backend):
         loader.tensor_ranges, loader.tensor_keep = [], []
         loader._check_open_params()
 
+        loader.tensor_keep = [True] * rank
+        try:
+            loader._negotiate_tensor_selection()
+        except ValueError as error:
+            assert 'tensor_count' in str(error)
+        else:
+            raise AssertionError(f'Rank {rank} missed a mismatched tensor count')
+
         changes = [
-            ('buffer_size', 1 << 27), ('chunk_size', 1 << 22),
+            ('device_buffer_size', 1 << 27), ('aligned_maximum_tensor_size', 32), ('chunk_size', 1 << 22),
             ('transfer_backend', impl.TransferBackend.NCCL_ONE_SIDED),
             ('io_depth', 3), ('backend', impl.Backend.AIO),
             # Only the upper 32 bits differ, so truncating ranges would miss this.

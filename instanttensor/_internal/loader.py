@@ -170,7 +170,7 @@ def emit_backend_warning(message: str) -> None:
     _emitted_backend_warnings.add(message)
 
 
-def select_distributed_backend(
+def negotiate_backend(
     candidates: list[Backend], device, process_group,
 ) -> Backend:
     statuses = {backend: _C.backend_status(backend.value) for backend in candidates}
@@ -600,8 +600,6 @@ class safe_open:
     @on_loader_device
     def _prepare(self, config, matches_tensor):
         self._determine_io_params(config)
-        requested_device_size = config.device_buffer_size
-        requested_staging_size = config.staging_buffer_size
 
         metadata_started_at = time.perf_counter()
 
@@ -631,12 +629,7 @@ class safe_open:
                                      zip(self.tensor_ranges, self.tensor_keep) if keep)
         self.metadata_seconds = time.perf_counter() - metadata_started_at
 
-        check_started_at = time.perf_counter()
-        # Check metadata and explicit settings before a variable-length gather.
-        # The only rank-dependent input allowed here is the tensor selection.
-        self.buffer_size = -1 if requested_device_size is None else requested_device_size
-        self.staging_buffer_size = -1 if requested_staging_size is None else requested_staging_size
-        self._check_open_params()
+        negotiation_started_at = time.perf_counter()
         self._negotiate_tensor_selection()
         device_staging = self.backend in (Backend.CUFILE, Backend.FGDS)
         device_budget = self.device_memory_budget // 2 if device_staging else self.device_memory_budget
@@ -645,14 +638,12 @@ class safe_open:
             self.tensor_ranges, self.tensor_target_ranks, page_size=os.sysconf('SC_PAGE_SIZE'),
             chunk_size=self.chunk_size, io_depth=self.io_depth, max_local_world_size=self.max_local_world_size,
             staging_budget=staging_budget, device_budget=device_budget,
-            staging_size=requested_staging_size, device_size=requested_device_size)
+            staging_size=config.staging_buffer_size, device_size=config.device_buffer_size)
         self.staging_buffer_size = sizes.staging
         self.device_buffer_size = self.buffer_size = sizes.device
         self.aligned_maximum_tensor_size = sizes.aligned_maximum_tensor_size
-        # Budgets and target ranks are already agreed, so buffer resolution is
-        # deterministic and needs no second parameter collective.
         prepared_at = time.perf_counter()
-        self.check_seconds = prepared_at - check_started_at
+        self.negotiation_seconds = prepared_at - negotiation_started_at
         self.prepare_seconds = prepared_at - self.created_at
 
     def _determine_io_params(self, config: OpenConfig):
@@ -689,7 +680,7 @@ class safe_open:
                   self.cpus, self.host_memory_budget, self.device_memory_budget)
 
         backend_started_at = time.perf_counter()
-        backend = select_distributed_backend(
+        backend = negotiate_backend(
             backend_candidates, self.device, self.process_group,
         )
         self.backend_seconds = time.perf_counter() - backend_started_at
@@ -726,17 +717,28 @@ class safe_open:
 
     def _negotiate_tensor_selection(self):
         if self.world_size == 1:
-            records = [self.tensor_keep]
-        elif not self.tensor_keep:
-            records = [[] for _ in range(self.world_size)]
-        else:
-            rows = torch.empty((self.world_size, len(self.tensor_keep)), dtype=torch.uint8, device=self.device)
-            record = rows[self.rank]
-            record.copy_(torch.tensor(self.tensor_keep, dtype=torch.uint8, device=self.device))
-            dist.all_gather_into_tensor(rows.view(-1), record, group=self.process_group)
-            records = rows.tolist()
+            self.tensor_target_ranks = [[0] if keep else [] for keep in self.tensor_keep]
+            return
+
+        # Every rank must agree on the mask length before any rank skips an empty mask.
+        tensor_count = len(self.tensor_keep)
+        counts = torch.empty(self.world_size, dtype=torch.int64, device=self.device)
+        local_count = counts[self.rank:self.rank + 1]
+        local_count.fill_(tensor_count)
+        dist.all_gather_into_tensor(counts, local_count, group=self.process_group)
+        if any(count != tensor_count for count in counts.tolist()):
+            raise ValueError("tensor_count differs across ranks")
+        if not tensor_count:
+            self.tensor_target_ranks = []
+            return
+
+        rows = torch.empty((self.world_size, tensor_count), dtype=torch.uint8, device=self.device)
+        record = rows[self.rank]
+        record.copy_(torch.tensor(self.tensor_keep, dtype=torch.uint8, device=self.device))
+        dist.all_gather_into_tensor(rows.view(-1), record, group=self.process_group)
+        records = rows.tolist()
         self.tensor_target_ranks = [[rank for rank, record in enumerate(records) if record[tensor_index]]
-                                    for tensor_index in range(len(self.tensor_keep))]
+                                    for tensor_index in range(tensor_count)]
 
     def _read_metadata(self):
         error = None
@@ -773,27 +775,25 @@ class safe_open:
         return results
 
     def _check_open_params(self):
-        if self.process_group is None or self.world_size == 1:
+        if self.world_size == 1:
             return
 
-        # File offsets can exceed 4 GiB; hash uint64 values in a fixed byte order.
+        # File offsets can exceed 4 GiB. Hash uint64 values in a fixed byte order.
         ranges = array.array('Q', (value for region in self.tensor_ranges for value in region))
         if sys.byteorder != 'little':
             ranges.byteswap()
-        values = [os.sysconf('SC_PAGE_SIZE'), self.buffer_size, self.chunk_size,
-                  self.io_depth, self.backend.value]
+        values = [os.sysconf('SC_PAGE_SIZE'), self.device_buffer_size, self.staging_buffer_size,
+                  self.aligned_maximum_tensor_size, self.chunk_size, self.io_depth,
+                  self.backend.value, self.transfer_backend.value]
         values.extend(struct.unpack('<4q', hashlib.sha256(ranges.tobytes()).digest()))
-        values.extend((self.staging_buffer_size, self.transfer_backend.value))
-
         rows = torch.empty((self.world_size, len(values)), dtype=torch.int64, device=self.device)
         record = rows[self.rank]
         record.copy_(torch.tensor(values, dtype=torch.int64, device=self.device))
         dist.all_gather_into_tensor(rows.view(-1), record, group=self.process_group)
         records = rows.tolist()
-        fields = [('page_size', 0, 1), ('buffer_size', 1, 2), ('chunk_size', 2, 3),
-                  ('io_depth', 3, 4), ('backend', 4, 5),
-                  ('tensor_ranges', 5, 9), ('staging_buffer_size', 9, 10),
-                  ('transfer_backend', 10, 11)]
+        fields = [('page_size', 0, 1), ('device_buffer_size', 1, 2), ('staging_buffer_size', 2, 3),
+                  ('aligned_maximum_tensor_size', 3, 4), ('chunk_size', 4, 5), ('io_depth', 5, 6),
+                  ('backend', 6, 7), ('transfer_backend', 7, 8), ('tensor_ranges', 8, 12)]
         mismatched = [name for row in records[1:] if row != records[0]
                       for name, start, end in fields if row[start:end] != records[0][start:end]]
         if mismatched:
@@ -803,6 +803,7 @@ class safe_open:
     def _open(self):
         open_started_at = time.perf_counter()
         self.borrowed_stream = None
+        self._check_open_params()
 
         def check_initialization(error):
             if self.world_size == 1:
@@ -915,11 +916,11 @@ class safe_open:
                 close_seconds,
             )
             debug_log(
-                "Prepare time: resources=%.2fs, backend=%.2fs, metadata=%.2fs, check=%.2fs",
+                "Prepare time: resources=%.2fs, backend=%.2fs, metadata=%.2fs, negotiation=%.2fs",
                 self.resources_seconds,
                 self.backend_seconds,
                 self.metadata_seconds,
-                self.check_seconds,
+                self.negotiation_seconds,
             )
             debug_log(
                 "Throughput: total=%.2fGB/s, load=%.2fGB/s, yielded=%d B",

@@ -38,7 +38,7 @@ class DistributedBackendSelectionTest(unittest.TestCase):
              mock.patch.object(impl.dist, "all_reduce") as reduce, \
              mock.patch.object(impl.dist, "get_rank") as get_rank, \
              mock.patch.object(impl.torch, "tensor") as tensor:
-            backend = impl.select_distributed_backend(
+            backend = impl.negotiate_backend(
                 [Backend.URING, Backend.URING_BUFFERED, Backend.MMAP], "cpu", None,
             )
         self.assertEqual(backend, Backend.URING_BUFFERED)
@@ -61,7 +61,7 @@ class DistributedBackendSelectionTest(unittest.TestCase):
         with mock.patch.object(impl._C, "backend_status", return_value=(True, "", "")), \
              mock.patch.object(impl.dist, "get_rank", return_value=0), \
              mock.patch.object(impl.dist, "all_reduce", side_effect=reduce):
-            result = impl.select_distributed_backend(
+            result = impl.negotiate_backend(
                 [Backend.URING, Backend.MMAP, Backend.URING_BUFFERED],
                 "cpu", group,
             )
@@ -84,7 +84,7 @@ class DistributedBackendSelectionTest(unittest.TestCase):
         with mock.patch.object(impl._C, "backend_status", return_value=(True, "", "")), \
              mock.patch.object(impl.dist, "get_rank", return_value=1), \
              mock.patch.object(impl.dist, "all_reduce", side_effect=reduce):
-            result = impl.select_distributed_backend(
+            result = impl.negotiate_backend(
                 [Backend.URING_BUFFERED, Backend.MMAP], "cpu", object(),
             )
         self.assertEqual(result, Backend.MMAP)
@@ -96,7 +96,7 @@ class DistributedBackendSelectionTest(unittest.TestCase):
                  mock.patch.object(impl._C, "backend_status", return_value=(False, "unavailable", "")), \
                  mock.patch.object(impl.dist, "all_reduce") as reduce:
                 with self.assertRaisesRegex(RuntimeError, "every rank"):
-                    impl.select_distributed_backend(candidates, "cpu", object())
+                    impl.negotiate_backend(candidates, "cpu", object())
                 self.assertEqual(reduce.call_count, 1)
 
 
@@ -147,7 +147,7 @@ class IOParamsTest(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(impl, "file_in_memory", return_value=in_memory))
-            stack.enter_context(mock.patch.object(impl, "select_distributed_backend", return_value=selected_backend))
+            stack.enter_context(mock.patch.object(impl, "negotiate_backend", return_value=selected_backend))
             stack.enter_context(mock.patch.object(impl, "negotiate_resources",
                 return_value=resources.ResourceBudget(cpus, free_bytes, free_bytes,
                     world_size if max_local_world_size is None else max_local_world_size)))
@@ -264,7 +264,7 @@ class IOParamsTest(unittest.TestCase):
             impl._C, "backend_status", backend_status,
         ):
             with self.assertRaises(RuntimeError) as raised:
-                impl.select_distributed_backend([impl.Backend.URING], "cpu", None)
+                impl.negotiate_backend([impl.Backend.URING], "cpu", None)
 
         self.assertEqual(
             str(raised.exception),
@@ -291,7 +291,7 @@ class IOParamsTest(unittest.TestCase):
             ))
 
             with self.assertWarnsRegex(RuntimeWarning, "Linux 5.15 or newer"):
-                backend = impl.select_distributed_backend([impl.Backend.URING], "cpu", None)
+                backend = impl.negotiate_backend([impl.Backend.URING], "cpu", None)
 
         self.assertEqual(backend, impl.Backend.URING)
 
@@ -311,8 +311,8 @@ class IOParamsTest(unittest.TestCase):
             ))
             warn = stack.enter_context(mock.patch.object(impl.warnings, "warn"))
 
-            impl.select_distributed_backend([impl.Backend.URING], "cpu", None)
-            impl.select_distributed_backend([impl.Backend.URING_BUFFERED], "cpu", None)
+            impl.negotiate_backend([impl.Backend.URING], "cpu", None)
+            impl.negotiate_backend([impl.Backend.URING_BUFFERED], "cpu", None)
 
         warn.assert_called_once()
 
@@ -325,7 +325,7 @@ class IOParamsTest(unittest.TestCase):
             ))
             warn = stack.enter_context(mock.patch.object(impl.warnings, "warn"))
 
-            backend = impl.select_distributed_backend([impl.Backend.URING_BUFFERED], "cpu", None)
+            backend = impl.negotiate_backend([impl.Backend.URING_BUFFERED], "cpu", None)
 
         self.assertEqual(backend, impl.Backend.URING_BUFFERED)
         warn.assert_not_called()
@@ -509,7 +509,7 @@ def exercise_distributed():
                 loader = safe_open(str(path), "pt", rank, process_group=dist.group.WORLD,
                                    backend=Backend.MMAP, load_now=False)
             assert reduce.call_count == 4, reduce.call_count
-            # Resource records, open parameters, and tensor selections each gather once.
+            # Resource records, tensor counts and selection masks each gather once.
             assert gather.call_count == 3, gather.call_count
             assert loader.io_depth == 3, loader.io_depth
             assert loader.host_memory_budget == 75 << 19, loader.host_memory_budget

@@ -135,7 +135,7 @@ def test_legacy_buffer_alias_and_precedence(monkeypatch):
 
 def test_device_staging_uses_half_budget(monkeypatch):
     from instanttensor._internal import loader as impl
-    monkeypatch.setattr(impl, 'select_distributed_backend', lambda *a: impl.Backend.CUFILE)
+    monkeypatch.setattr(impl, 'negotiate_backend', lambda *a: impl.Backend.CUFILE)
     loader = prepared_loader(monkeypatch)
     assert loader.device_buffer_size <= 1 << 29
     assert loader.staging_buffer_size <= 1 << 29
