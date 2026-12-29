@@ -1,9 +1,11 @@
-"""Produce a self-contained HTML file, even for untrusted tensor names."""
+"""Assemble the offline viewer. Trace data stays in the selected file."""
 from importlib.resources import files
-import json
 
 
-def render(report):
-    template = files('instanttensor.trace').joinpath('timeline.template').read_text(encoding='utf-8')
-    payload = json.dumps(report, separators=(',', ':'), allow_nan=False).replace('<', r'\u003c')
-    return template.replace('__REPORT__', payload)
+def render():
+    package = files('instanttensor.trace')
+    template = package.joinpath('timeline.template').read_text(encoding='utf-8')
+    for name in ('store', 'overview'):
+        script = package.joinpath(name + '.js').read_text(encoding='utf-8')
+        template = template.replace('__' + name.upper() + '__', script)
+    return template

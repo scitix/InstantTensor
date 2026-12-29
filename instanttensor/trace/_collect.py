@@ -54,6 +54,11 @@ def read_session(directory):
         raise ValueError(f"No rank_*.json in {directory}. Pass the session directory.")
     ranks = [json.loads(path.read_text(encoding='utf-8')) for path in files]
     ranks.sort(key=lambda r: r['rank'])
+    validate_session(ranks)
+    return ranks
+
+
+def validate_session(ranks):
     first = ranks[0]
     for rank in ranks:
         if rank['version'] not in (1, 2):
@@ -62,11 +67,13 @@ def read_session(directory):
             raise ValueError("Inconsistent session, world size or tensor metadata")
     if [r['rank'] for r in ranks] != list(range(first['world_size'])):
         raise ValueError(f"Expected one file per rank for a group of size {first['world_size']}")
-    return ranks
 
 
 def collect(directory):
-    ranks = read_session(directory)
+    return join_ranks(read_session(directory))
+
+
+def join_ranks(ranks):
     # Linux steady_clock and monotonic_ns share a timebase within a host.
     # Across hosts use the wall-clock sample from each rank, with no extra collective.
     multi_host = len({r['host'] for r in ranks}) > 1

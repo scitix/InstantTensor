@@ -55,14 +55,28 @@ input { width:165px }
 #pagination { font-size:12px; color:#40596b }
 #pagination button,#page { min-height:27px; padding:3px 6px }
 #window { font-size:12px; color:#086e71; background:#e7f5f4; border-radius:5px; padding:5px 8px }
-#brush { fill:#099b9133; stroke:#006e69; stroke-width:2; pointer-events:none }
+
 #rowBrush { position:absolute; inset-block:0; background:#099b9133; border-inline:2px solid #006e69; pointer-events:none }
 .dot { display:inline-block; width:9px; height:9px; margin-right:4px; border-radius:2px }
 #count { background:#ecf5f6; color:#086e71; border-radius:6px; padding:4px 8px; font-size:12px }
 svg { display:block; width:100%; min-width:0; overflow:hidden }
 svg text { font:11px system-ui; fill:#50697d }
 #overview,#overviewTicks,#axis,.item svg { touch-action:pan-y; cursor:crosshair; user-select:none }
-#overviewData :is(path,rect) { vector-effect:non-scaling-stroke }
+#overview { position:relative; width:100%; overflow:clip }
+#plot { display:block; width:100%; position:sticky; top:0 }
+#usageCursor,#brush { position:absolute; top:0; bottom:0; pointer-events:none }
+#usageCursor { width:1px; background:#173f60 }
+#brush { background:#099b9133; border-inline:2px solid #006e69 }
+#drop { max-width:650px; margin:12vh auto; padding:56px 28px; text-align:center; border:2px dashed #96bdc4; background:white; border-radius:16px }
+#drop h2 { margin:16px 0 8px; font-size:22px }
+#drop p { margin:0 0 24px; font-size:14px }
+#change { color:#096e70 }
+#drop button { background:#096e70; color:white; padding:10px 18px; font-weight:600 }
+#drop svg { width:52px; margin:auto }
+body.dragging { outline:4px solid #099b91; outline-offset:-4px }
+#notice { color:#ad3c28; padding:12px 3vw; overflow-wrap:anywhere }
+#notice:empty { display:none }
+[hidden] { display:none!important }
 #overviewTicks { height:28px }
 #scale,.item { display:grid; grid-template-columns:var(--column) minmax(0,1fr); align-items:center }
 #scale { position:relative; background:#f4f8fa; padding:0; border-top:1px solid var(--line) }
@@ -128,12 +142,24 @@ footer { margin:18px 0 36px; overflow-wrap:anywhere }
 </svg>
 <header><div class="head row between">
 <div><div class="brand"><svg style="width:30px;height:20px" aria-hidden="true"><path stroke="#72d2c4" stroke-width="3.5" stroke-linecap="round" d="M2 3h13M8 10h18M14 17h8"/></svg>InstantTensor</div>
-<h1>Loading timeline</h1><p id="info"></p></div><div id="metrics"></div>
+<h1>Loading timeline</h1><p id="info"></p></div><div id="metrics"></div><button id="change" hidden>Open another trace</button>
 </div></header>
-<main>
+<input type="file" id="file" accept=".ittrace" hidden>
+<div id="notice" role="alert"></div>
+<div id="drop">
+<svg viewBox="0 0 52 52" aria-hidden="true" fill="none" stroke-linecap="round" stroke-width="5">
+<path stroke="#008778" d="M5 10h23M18 26h27M5 42h12"/>
+<path stroke="#2074cf" d="M36 10h10M5 26h5"/>
+<path stroke="#7345b6" d="M25 42h15"/></svg>
+<h2>Drop a .ittrace file here</h2>
+<p id="status" class="note" role="status">Explore a loading session locally. Your file stays on this device.</p>
+<button id="choose">Choose trace file</button>
+</div>
+<main hidden>
 <section class="panel">
 <div class="row between pad"><h2 id="summary"></h2><span id="stats" class="note"></span></div>
-<div id="overviewScroll"><svg id="overview" aria-label="Timeline overview. Scroll horizontally to pan. Pinch or drag to zoom."></svg></div>
+<div id="overviewScroll"><div id="overview" aria-label="Timeline overview. Scroll horizontally to pan. Pinch or drag to zoom.">
+<canvas id="plot"></canvas><div id="brush" hidden></div><div id="usageCursor" hidden></div></div></div>
 <svg id="overviewTicks" aria-label="Visible time in milliseconds"></svg>
 <div class="row between pad note"><span id="hint"></span><span>Swipe sideways to pan · Pinch or drag to zoom · Double-click to reset</span></div>
 </section>
@@ -184,11 +210,71 @@ With copy=True the loader can release its buffer before user consumption. Shaded
 </main>
 <dialog id="modal"><div class="row between pad dhead"><h2 id="title"></h2><div class="row"><button id="prev">←</button><button id="next">→</button><button id="close">Close ×</button></div></div><div id="detail" class="pad"></div></dialog>
 <div id="tip"></div>
-<script type="application/json" id="data">__REPORT__</script>
+<script type="text/plain" id="store">__STORE__</script>
 <script>
 'use strict';
-const $ = id => document.getElementById(id);
-const data = JSON.parse($('data').textContent);
+const $=id=>document.getElementById(id);
+const main=document.querySelector('main'),original=main.innerHTML;
+const workerURL=URL.createObjectURL(new Blob([$('store').textContent],{type:'text/javascript'}));
+let active,controller;
+function fail(error) {
+    $('notice').textContent=error.message||String(error);
+    $('status').textContent='Unable to open the trace. Choose a valid .ittrace file.';
+}
+window.onunhandledrejection=e=>fail(e.reason);
+$('choose').onclick=$('change').onclick=()=>$('file').click();
+$('file').onchange=e=>openTrace(e.target.files[0]);
+document.ondragover=e=>{e.preventDefault();document.body.classList.add('dragging')};
+document.ondragleave=()=>document.body.classList.remove('dragging');
+document.ondrop=e=>{
+    e.preventDefault();
+    document.body.classList.remove('dragging');
+    openTrace(e.dataTransfer.files[0]);
+};
+async function openTrace(file) {
+    if(!file)return;
+    active?.terminate();
+    controller?.abort();
+    controller=new AbortController();
+    const {signal}=controller;
+    $('file').value='';
+    $('tip').textContent='';
+    document.body.append($('tip'));
+    $('notice').textContent='';
+    $('modal').close();
+    $('detail').replaceChildren();
+    main.hidden=true;
+    main.innerHTML=original;
+    window.scrollTo(0,0);
+    $('change').hidden=true;
+    $('drop').hidden=false;
+    $('info').textContent='';
+    $('metrics').replaceChildren();
+    $('status').textContent='Reading '+file.name+'…';
+    if(!window.DecompressionStream)throw Error('This viewer needs a browser with gzip DecompressionStream support.');
+    const worker=active=new Worker(workerURL);
+    const pending=new Map();
+    let nextID=0,version=0;
+    worker.onerror=fail;
+    worker.onmessage=({data:{id,value,error}})=>{
+        const resolve=pending.get(id);
+        pending.delete(id);
+        if(error)fail(error);
+        resolve(value);
+    };
+    function request(method,args) {
+        return new Promise(resolve=>{
+            const id=nextID++;
+            pending.set(id,resolve);
+            worker.postMessage({id,method,args,version});
+        });
+    }
+    const data=await request('open',file);
+    if(!data||signal.aborted)return;
+    document.title=file.name+' · InstantTensor';
+    $('drop').hidden=true;
+    $('change').hidden=false;
+    main.hidden=false;
 const ranks = data.ranks.map((_,i) => i);
 const maxTime = Math.max(.001,...data.ranks.map(r => r.stop));
 const fmt = (v, precision=3) => v == null ? '—' : v.toFixed(precision);
@@ -206,7 +292,7 @@ function table(headers, rows) {
     return '<div class="scroll"><table><thead><tr>'+headings+'</tr></thead><tbody>'+body+'</tbody></table></div>';
 }
 function metric(label, value) {
-    return '<div class="metric">'+label+'<strong>'+value+'</strong></div>';
+    return '<div class="metric">'+label+'<strong>'+escapeHTML(value)+'</strong></div>';
 }
 const oneSided=data.ranks[0].transfer_backend==='NCCL_ONE_SIDED';
 if(oneSided)$('sort').querySelector('[value="msn"]').remove();
@@ -233,15 +319,8 @@ const channelNames = new Map([['control','Control']]);
 for (const [kind,[label]] of Object.entries(kinds)) {
     if (channelKind(kind)!=='control') channelNames.set(kind,label);
 }
-const present = new Set();
-for (const row of data.rows) {
-    const active = new Set(row.events.map(e=>e[0]));
-    row.lanes = laneOrder.filter(r=>active.has(r));
-    row.msn = row.gpu.find(op=>op.msn!=null)?.msn ?? Infinity;
-    for (const [r,k] of row.events) {
-        present.add(r+'-'+channelKind(k));
-    }
-}
+const channels=new Set(data.channels);
+const present=new Set(data.channels.map(key=>key.replace(':','-')));
 for (const r of ranks) $('owner').add(new Option('Source R'+r,r));
 
 // Filters hold independent sets. NCCL is a shortcut for its two directions,
@@ -312,14 +391,14 @@ const operationOptions=new Map([...channelNames].filter(([k])=>laneOrder.some(r=
 const selectedRanks=picker('rank','Ranks',roleOptions);
 const selectedOps=picker('channel','Operations',operationOptions);
 $('session').textContent = 'Session '+data.session;
-$('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+' · '+data.rows.length+' tensors';
-$('metrics').innerHTML = metric('Unique payload', bytes(data.rows.reduce((n,t)=>n+t.size,0)))+
-    metric('Transfers',data.rows.reduce((n,t)=>n+t.gpu.filter(op=>op.kind==='send'||op.kind==='put').length,0))+
+$('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+' · '+data.count+' tensors';
+$('metrics').innerHTML = metric('Unique payload', bytes(data.totalBytes))+
+    metric('Transfers',data.transfers)+
     metric('Session span',fmt(maxTime,2)+' ms');
 $('config').innerHTML = table(['Rank','Host','Device','IO backend','Transfer backend','Transfer policy','IO depth','Chunk','Staging pool','Device pool','Copy','Open to close (ms)'],
     data.ranks.map((r,i)=>[i,r.host,r.device,r.backend,r.transfer_backend??"NCCL_TWO_SIDED",r.transfer_policy??'Single ring',r.io_depth,bytes(r.chunk_size),bytes(r.staging_buffer_size),
         bytes(r.device_buffer_size),r.copy,fmt(r.stop-r.start)]));
-if (data.rows.some(row=>row.owner===0&&!row.messages.some(m=>m.sender==='pool'))) {
+if (data.missingClaims) {
     $('info').textContent += ' · This trace lacks local task claims on R0.';
 }
 if (data.multiHost) {
@@ -361,152 +440,10 @@ function eventTip(e) {
     }
     return text;
 }
-// Count [start, stop) intervals. Apply all changes at a timestamp together so
-// that immediate reuse of a slot does not produce a transient peak.
-function channelStats(intervals) {
-    const changes=[];
-    for(const [a,b,size=0,reserved=0] of intervals) {
-        if(b>a)changes.push([a,1,size,reserved],[b,-1,-size,-reserved]);
-    }
-    changes.sort((a,b)=>a[0]-b[0]);
-    const points=[];
-    let count=0,payload=0,allocated=0,peak=0,peakPayload=0,peakAllocated=0,covered=0,last=0;
-    for(let i=0;i<changes.length;) {
-        const time=changes[i][0];
-        if(count)covered+=time-last;
-        while(i<changes.length&&changes[i][0]===time) {
-            const [,delta,size,reserved]=changes[i++];
-            count+=delta;
-            payload+=size;
-            allocated+=reserved;
-        }
-        last=time;
-        peak=Math.max(peak,count);
-        peakPayload=Math.max(peakPayload,payload);
-        peakAllocated=Math.max(peakAllocated,allocated);
-        points.push({time,count,payload,allocated});
-    }
-    return {covered,peak,peakPayload,peakAllocated,points};
-}
-function usageAt(track,time) {
-    const points=track.points;
-    let left=0,right=points.length;
-    while(left<right) {
-        const mid=Math.floor((left+right)/2);
-        if(points[mid].time<=time)left=mid+1;
-        else right=mid;
-    }
-    return points[left-1]??{count:0,payload:0,allocated:0};
-}
-function stepPlot(track,key,bottom,peak,color) {
-    let path='M0 '+bottom;
-    const scale=32/Math.max(1,peak);
-    for(const point of track.points)path+=' H'+point.time+' V'+(bottom-point[key]*scale);
-    return '<path d="'+path+'" fill="'+color+'" fill-opacity=".08" stroke="'+color+'" stroke-width="1.5"/>';
-}
 let lo=0,hi=maxTime,width=0,labelWidth=0,page=0,currentRow=null;
-let filtered=[],visible=[],overviewTracks=[];
-const windowMs=data.bandwidthWindowMs;
-function bandwidthPlot(track,peak) {
-    const bottom=track.bottom-5,color=kinds[track.op][1];
-    let path='M0 '+bottom,previous=0;
-    for(const [i,value] of track.bandwidth.entries()) {
-        if(value===previous)continue;
-        previous=value;
-        path+=' H'+i*windowMs+' V'+(bottom-32*value/peak);
-    }
-    return '<path d="'+path+' H'+maxTime+' V'+bottom+'" fill="'+color+'" fill-opacity=".08" stroke="'+color+'" stroke-width="1.5"/>';
-}
-const isMemory=op=>op==='stage'||op==='device';
-const hasUsage=op=>isMemory(op)||op==='io';
-function ioDepth(rank,count) {
-    const limit=data.ranks[rank].io_depth;
-    return limit==null?String(count):count+' / '+limit;
-}
-const allOps=()=>selectedOps.size===operationOptions.size;
+let selection,visible=[],pageRevision=0,detailRevision=0;
 const pageSize=100;
-function selectRows() {
-    const unfiltered=allOps()&&selectedRanks.size===roleOptions.size;
-    const query=$('search').value.toLowerCase().trim(),owner=$('owner').value;
-    filtered=[];
-    for(const row of data.rows) {
-        if(owner!==''&&row.owner!==+owner) continue;
-        if(query&&!row.name.toLowerCase().includes(query)&&String(row.id)!==query) continue;
-        const events=unfiltered?row.events:row.events.filter(([r,k])=>selectedRanks.has(r)&&selectedOps.has(channelKind(k)));
-        if(!events.length)continue;
-        const lanes=unfiltered?row.lanes:row.lanes.filter(r=>events.some(e=>e[0]===r));
-        const start=events[0][2];
-        const stop=unfiltered?row.end:events.reduce((t,e)=>Math.max(t,e[3]),start);
-        const duration=selectedOps.size===1&&selectedRanks.size===1?events.reduce((s,e)=>s+e[3]-e[2],0):stop-start;
-        filtered.push({row,events,lanes,start,stop,duration});
-    }
-    const sort=$('sort').value;
-    filtered.sort((a,b)=>sort==='start'?a.start-b.start:sort==='duration'?b.duration-a.duration:
-                   sort==='msn'?a.row.msn-b.row.msn:a.row.id-b.row.id);
-}
-function buildOverviewTracks() {
-    const tracks=[];
-    const physical=ranks.filter(r=>selectedRanks.has(r));
-    if(!selectedOps.size||!selectedRanks.size)return tracks;
-    if(allOps()&&physical.length) {
-        const series=new Map(physical.map(r=>[r,[[],[]]]));
-        for(const {row,events} of filtered)for(const [r,k,a,b] of events) {
-            if(k!=='device')continue;
-            const local=r===row.owner;
-            series.get(r)[local?0:1].push([local?row.stage:a,b]);
-        }
-        for(const [rank,pair] of series) {
-            const [local,remote]=pair.map(channelStats);
-            tracks.push({rank,local,remote});
-        }
-    }
-    // Keep each operation's ranks adjacent, including ranks with no events.
-    const byOp=new Map();
-    for(const op of operationOptions.keys()) {
-        if(!selectedOps.has(op))continue;
-        const lanes=new Map();
-        for(const rank of laneOrder) {
-            if(!selectedRanks.has(rank)||(managers[rank]&&op!=='control'))continue;
-            const track={rank,op,items:[]};
-            tracks.push(track);
-            lanes.set(rank,track);
-        }
-        byOp.set(op,lanes);
-    }
-    for(const {row,events} of filtered) {
-        for(const e of events)byOp.get(channelKind(e[1])).get(e[0]).items.push([row,e]);
-        // Each rank and operation gets its own sum of the selected tensors'
-        // precomputed window contributions.
-        for(const [rank,kind,i,rate] of row.bandwidth) {
-            const track=byOp.get(kind)?.get(rank);
-            if(!track)continue;
-            track.bandwidth??=new Float64Array(Math.ceil(maxTime/windowMs));
-            track.bandwidth[i]+=rate;
-        }
-    }
-    for(const track of tracks) {
-        if(!track.op)continue;
-        const {rank,op,items}=track;
-        const config=data.ranks[rank];
-        if(op==='io') {
-            // Each tensor contributes one IO bar, but each outstanding chunk
-            // occupies its own slot, including time spent waiting to retry.
-            const chunks=items.flatMap(([row])=>row.reads.map(([,,a,b])=>[a,b]));
-            Object.assign(track,channelStats(chunks));
-            continue;
-        }
-        const alignment=op==='stage'?config?.page_size:config?.tensor_alignment;
-        const intervals=items.map(([row,[,,a,b]])=>{
-            if(!isMemory(op))return [a,b];
-            // BufferAllocator reserves at least one alignment unit.
-            const requested=op==='stage'?row.padded:row.size;
-            const reserved=alignment?Math.max(1,Math.ceil(requested/alignment))*alignment:0;
-            return [a,b,row.size,reserved];
-        });
-        Object.assign(track,channelStats(intervals),{hasAllocation:!!alignment});
-    }
-    return tracks;
-}
+__OVERVIEW__
 function overviewLabel() {
     const first=overviewTracks[0];
     if(!first) {
@@ -521,99 +458,19 @@ function overviewLabel() {
     const memory=overviewTracks.filter(t=>isMemory(t.op));
     const showIO=overviewTracks.some(t=>t.op==='io');
     const metrics=[];
-    if(overviewTracks.some(t=>t.bandwidth))metrics.push(windowMs+' ms bandwidth');
+    if(overviewTracks.some(t=>t.hasRate))metrics.push(windowMs+' ms bandwidth');
     if(showIO)metrics.push('IO depth');
     if(memory.length)metrics.push('live tensor counts and bytes');
     let hint=metrics.length?'Hover for '+metrics.join(', ')+'.':'Each bar is an event. Click to inspect a tensor.';
     if(memory.length)hint+=memory.every(t=>t.hasAllocation)?' Allocated bytes include padding.':' Older traces without alignment data show payload bytes.';
     $('hint').textContent=hint;
     if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length||showIO?'Session peaks and coverage':'Session coverage per lane');
-    else if(!first.peak)$('stats').textContent=first.items.length?first.items.length+' markers':'No events';
-    else $('stats').textContent=fmt(first.covered)+' ms covered · '+fmt(100*first.covered/maxTime,1)+'% of session · peak '+first.peak;
-}
-function renderOverview() {
-    const el=$('overview');
-    overviewTracks=buildOverviewTracks();
-    overviewLabel();
-    const showResidents=overviewTracks.length&&!overviewTracks[0].op;
-    let height=showResidents?28:0;
-    const scales=new Map();
-    for(const track of overviewTracks) {
-        const {op}=track;
-        track.top=height;
-        height+=isMemory(op)?104:op==='io'?64:op?48:43;
-        track.barBottom=height;
-        if(track.bandwidth)height+=40;
-        track.bottom=height;
-        if(!scales.has(op))scales.set(op,{count:1,bytes:1,bandwidth:0});
-        const scale=scales.get(op);
-        if(track.bandwidth) {
-            track.peakBandwidth=track.bandwidth.reduce((a,b)=>Math.max(a,b),0);
-            scale.bandwidth=Math.max(scale.bandwidth,track.peakBandwidth);
-        }
-        scale.count=Math.max(scale.count,op?track.peak:Math.max(track.local.peak,track.remote.peak));
-        if(isMemory(op))scale.bytes=Math.max(scale.bytes,track.hasAllocation?track.peakAllocated:track.peakPayload);
+    else if(!first.series)$('stats').textContent='Loading…';
+    else {
+        const {covered,peak,count}=first.series;
+        $('stats').textContent=peak?fmt(covered)+' ms covered · '+fmt(100*covered/maxTime,1)+'% of session · peak '+peak:
+            count?count+' markers':'No events';
     }
-    height=Math.max(height,43);
-    el.style.height=height+'px';
-    const w=el.clientWidth-labelWidth;
-    // Keep event X coordinates in milliseconds. Zoom only changes the plot
-    // transform, so the SVG and the session-wide occupancy series stay intact.
-    let svg='',plots='';
-    if(showResidents) {
-        svg+=svgText(12,18,'Resident tensors')+
-            rect(labelWidth+4,10,8,8,'#008778')+svgText(labelWidth+17,18,'Local')+
-            rect(labelWidth+66,10,8,8,'#7345b6')+svgText(labelWidth+79,18,'Remote');
-    }
-    for(const track of overviewTracks) {
-        const {op,top:y}=track,scale=scales.get(op);
-        const label=laneName(track.rank,labelWidth<225);
-        if(y)svg+=svgLine(0,y,labelWidth+w,y,'#dde6ed');
-        if(!op) {
-            const {local,remote}=track;
-            svg+=svgText(12,y+16,label+'   Local '+local.peak)+svgText(12,y+32,'Remote '+remote.peak);
-            svg+=svgLine(labelWidth,y+38,labelWidth+w,y+38,'#dde6ed');
-            plots+=stepPlot(local,'count',y+38,scale.count,'#008778')+stepPlot(remote,'count',y+38,scale.count,'#7345b6');
-            continue;
-        }
-        const memory=isMemory(op),usage=hasUsage(op);
-        if(usage) {
-            const peak=memory?'Peak '+track.peak+' tensors':'Peak depth '+ioDepth(track.rank,track.peak);
-            svg+=svgText(12,y+16,label+' · '+channelNames.get(op))+svgText(12,y+32,peak);
-            svg+=svgLine(labelWidth,y+37,labelWidth+w,y+37,'#dde6ed');
-            plots+=stepPlot(track,'count',y+37,scale.count,op==='device'?kinds.send[1]:kinds.io[1]);
-        }
-        if(memory) {
-            const peakBytes=track.hasAllocation?track.peakAllocated:track.peakPayload;
-            svg+=svgText(12,y+56,track.hasAllocation?'Allocated bytes':'Payload bytes')+svgText(12,y+72,'Peak '+bytes(peakBytes));
-            svg+=svgLine(labelWidth,y+77,labelWidth+w,y+77,'#dde6ed');
-            plots+=stepPlot(track,track.hasAllocation?'allocated':'payload',y+77,scale.bytes,'#2074cf');
-        }
-        const coverage=!track.items.length?'No events':track.peak?fmt(100*track.covered/maxTime,1)+'% covered':track.items.length+' markers';
-        if(!usage)svg+=svgText(12,y+18,managers[track.rank]?label:label+' · '+channelNames.get(op));
-        svg+=svgText(12,track.barBottom-(usage?8:14),coverage);
-        if(track.bandwidth) {
-            svg+=svgText(12,track.barBottom+12,'Bandwidth · '+windowMs+' ms')+
-                svgText(12,track.barBottom+28,'Peak '+fmt(track.peakBandwidth,2)+' GB/s');
-            svg+=svgLine(labelWidth,track.bottom-5,labelWidth+w,track.bottom-5,'#dde6ed');
-            plots+=bandwidthPlot(track,scale.bandwidth);
-        }
-        const barTop=usage?track.barBottom-21:y+9;
-        for(const [row,e] of track.items) {
-            const [,k,a,b]=e;
-            const [dy,h]=eventBand(k,usage?14:30);
-            // Keep markers and very short events visible at every zoom level.
-            const color=kinds[k][1];
-            plots+='<rect x="'+a+'" y="'+(barTop+dy+.75)+'" width="'+Math.max(b-a,.000001)+
-                '" height="'+(h-1.5)+'" fill="'+color+'" stroke="'+color+'" stroke-width="1.5" data-id="'+row.id+
-                '" data-tip="'+escapeHTML(row.name+'\n'+eventTip(e))+'"/>';
-        }
-    }
-    svg+='<clipPath id="plotClip"><rect x="'+labelWidth+'" width="'+w+'" height="'+height+'"/></clipPath>'+
-         '<g clip-path="url(#plotClip)"><g id="overviewData">'+plots+'</g></g>';
-    if(overviewTracks.some(t=>hasUsage(t.op)||t.bandwidth))
-        svg+='<line id="usageCursor" y1="0" y2="'+height+'" stroke="#173f60" visibility="hidden" pointer-events="none"/>';
-    el.innerHTML=svg+'<rect id="brush" visibility="hidden" y="1" height="'+(height-2)+'"/>';
 }
 // Keep both directions visible even when a reply follows within a pixel.
 function eventBand(kind,height) {
@@ -634,7 +491,7 @@ function messageLinks(messages,x,top,height) {
     }
     return links;
 }
-function renderRows() {
+async function renderRows() {
     const oneOp=selectedOps.size===1;
     const compact=oneOp&&selectedRanks.size===1;
     const size=oneOp?16:25, pages=Math.max(1,Math.ceil(visible.length/pageSize));
@@ -650,7 +507,15 @@ function renderRows() {
     const x=t=>(t-lo)*width/(hi-lo);
     let html='';
     $('rows').style.setProperty('--lane-height',size+'px');
-    for(const {row,events,lanes,duration} of visible.slice(page*pageSize,(page+1)*pageSize)) {
+    const indices=visible.slice(page*pageSize,(page+1)*pageSize);
+    const revision=++pageRevision;
+    const rows=await request('page',indices);
+    if(!rows||revision!==pageRevision||signal.aborted)return;
+    for(const [i,row] of rows.entries()) {
+        const index=indices[i],duration=selection.durations[index];
+        const events=row.events.filter(([r,k])=>selectedRanks.has(r)&&selectedOps.has(channelKind(k)));
+        const activeRanks=new Set(events.map(e=>e[0]));
+        const lanes=laneOrder.filter(r=>activeRanks.has(r));
         const h=lanes.length*size;
         let g=ticks(width,lo,hi,20,h).grid;
         const bands={stage:[0,2],device:[22,2],user:[16,5],ready:[16,5]};
@@ -671,7 +536,7 @@ function renderRows() {
         const right=compact?(events.every(e=>e[2]===e[3])?events.length+'×':fmt(duration)):
             lanes.map(r=>'<span class="lane" title="'+laneName(r)+'">'+(r===row.owner?'● ':'')+
                 laneName(r,labelWidth<225)+'</span>').join('');
-        html+='<div class="item" tabindex="0" role="button" data-id="'+row.id+'"><div class="name" title="'+escapeHTML(row.name)+
+        html+='<div class="item" tabindex="0" role="button" data-id="'+index+'"><div class="name" title="'+escapeHTML(row.name)+
             '"><b><bdi>'+escapeHTML(row.name)+'</bdi></b><span>'+right+'</span></div><svg style="height:'+h+'px">'+g+'</svg></div>';
     }
     $('rows').innerHTML=(html||'<p class="pad note">No matching tensors start in this time range.</p>')+'<div id="cursor" hidden></div>';
@@ -682,16 +547,17 @@ function layout() {
     $('splitter').setAttribute('aria-valuenow',Math.round(labelWidth));
     $('splitter').setAttribute('aria-valuemin',126);
     $('splitter').setAttribute('aria-valuemax',Math.max(126,$('scale').clientWidth-175));
-    renderOverview();
+    if(!selection||signal.aborted)return;
     renderWindow();
 }
 function renderWindow() {
+    if(!selection||signal.aborted)return;
     hide();
     const w=$('overview').clientWidth-labelWidth;
-    $('overviewData').setAttribute('transform','translate('+labelWidth+' 0) scale('+w/(hi-lo)+' 1) translate('+(-lo)+' 0)');
+    schedulePaint();
     $('overviewTicks').innerHTML='<g transform="translate('+labelWidth+' 0)">'+ticks(w,lo,hi,18,1).text+'</g>';
-    visible=filtered.filter(t=>t.start>=lo&&t.start<hi);
-    $('count').textContent=visible.length+' / '+data.rows.length;
+    visible=selection.indices.filter(i=>selection.starts[i]>=lo&&selection.starts[i]<hi);
+    $('count').textContent=visible.length+' / '+data.count;
     $('window').textContent=fmt(lo)+' – '+fmt(hi)+' ms · Δ '+fmt(hi-lo)+' ms';
     $('left').disabled=lo===0;
     $('right').disabled=hi>=maxTime;
@@ -699,9 +565,21 @@ function renderWindow() {
     $('in').disabled=hi-lo<=.001;
     renderRows();
 }
-function plot() {
-    selectRows();
-    $('fit').disabled=!filtered.length;
+async function plot() {
+    const rev=++version;
+    ++pageRevision;
+    const keysToRead=[...channels].filter(key=>{
+        const [rank,op]=key.split(':');
+        return selectedRanks.has(managers[rank]?rank:+rank)&&selectedOps.has(op);
+    });
+    $('count').textContent='Filtering…';
+    const result=await request('select',{query:$('search').value.toLowerCase().trim(),owner:$('owner').value,
+        channels:keysToRead,all:allOps()&&selectedRanks.size===roleOptions.size,
+        compact:selectedOps.size===1&&selectedRanks.size===1,sort:$('sort').value});
+    if(!result||rev!==version||signal.aborted)return;
+    selection=result;
+    $('fit').disabled=!selection.indices.length;
+    buildOverview();
     const keys=Object.keys(kinds).filter(k=>selectedOps.has(channelKind(k))&&
         laneOrder.some(r=>selectedRanks.has(r)&&present.has(r+'-'+channelKind(k))));
     $('legend').innerHTML=keys.map(k=>'<span><i class="dot" style="background:'+kinds[k][1]+'"></i>'+kinds[k][0]+'</span>').join(' ')+
@@ -779,11 +657,11 @@ function inspect(row) {
     currentRow=row;
     hide();
     // The overview can still show a tensor that started before the window.
-    const index=visible.findIndex(t=>t.row===row);
+    const index=visible.indexOf(row.index);
     $('prev').disabled=index<=0;
     $('next').disabled=index<0||index===visible.length-1;
-    $('prev').onclick=()=>inspect(visible[index-1].row);
-    $('next').onclick=()=>inspect(visible[index+1].row);
+    $('prev').onclick=()=>openRow(visible[index-1]);
+    $('next').onclick=()=>openRow(visible[index+1]);
     $('title').textContent=[row.name,row.filename,bytes(row.size),'source R'+row.owner].filter(Boolean).join(' · ');
     if(!$('modal').open)$('modal').showModal();
     $('modal').scrollTop=0;
@@ -843,7 +721,7 @@ function range(a,b,animate=false) {
 function hide() {
     $('tip').textContent='';
     if($('cursor'))$('cursor').hidden=true;
-    $('usageCursor')?.setAttribute('visibility','hidden');
+    $('usageCursor').hidden=true;
 }
 function hint(e,msg) {
     const tip=$('tip'),root=$('modal').open?$('modal'):document.body;
@@ -852,9 +730,15 @@ function hint(e,msg) {
     tip.style.left=Math.max(5,Math.min(innerWidth-tip.offsetWidth-6,e.clientX+12))+'px';
     tip.style.top=(e.clientY+tip.offsetHeight+23>innerHeight?Math.max(4,e.clientY-tip.offsetHeight-11):e.clientY+12)+'px';
 }
-function openRow(id) {
+async function openRow(id) {
     if(id==null)return;
-    inspect(filtered.find(t=>t.row.id===+id)?.row);
+    const revision=++detailRevision;
+    const row=await request('detail',+id);
+    if(!row||revision!==detailRevision||signal.aborted)return;
+    row.index=+id;
+    const activeRanks=new Set(row.events.map(e=>e[0]));
+    row.lanes=laneOrder.filter(r=>activeRanks.has(r));
+    inspect(row);
 }
 // Names and keyboard activation open immediately. Plot clicks also support double-click to reset.
 $('rows').onclick=e=>{
@@ -870,7 +754,7 @@ $('detail').onmousemove=e=>{
 };
 $('detail').onmouseleave=hide;
 $('close').onclick=()=>$('modal').close();
-$('modal').onclose=()=>{hide();currentRow=null};
+$('modal').onclose=()=>{++detailRevision;hide();currentRow=null};
 $('modal').onkeydown=e=>{
     if(e.key==='ArrowRight')$('next').click();
     if(e.key==='ArrowLeft')$('prev').click();
@@ -910,15 +794,15 @@ $('splitter').onkeydown=e=>{
 function showSelection(left,right) {
     const w=$('overview').clientWidth-labelWidth;
     const brush=$('brush'),rows=$('rowBrush');
-    brush.setAttribute('x',labelWidth+w*left);
-    brush.setAttribute('width',w*(right-left));
-    brush.setAttribute('visibility','visible');
+    brush.style.left=(labelWidth+w*left)+'px';
+    brush.style.width=w*(right-left)+'px';
+    brush.hidden=false;
     rows.style.left=(labelWidth+width*left)+'px';
     rows.style.width=width*(right-left)+'px';
     rows.hidden=false;
 }
 function clearSelection() {
-    $('brush').setAttribute('visibility','hidden');
+    $('brush').hidden=true;
     $('rowBrush').hidden=true;
     hide();
 }
@@ -962,6 +846,10 @@ for(const id of ['overview','overviewTicks','axis','rows']) {
         if(id==='rows'&&e.clientX<$('axis').getBoundingClientRect().left)return;
         start=pos(e);
         target=e.target.closest('[data-id]')?.dataset.id;
+        if(id==='overview') {
+            const y=e.clientY-el.getBoundingClientRect().top;
+            target=hit(overviewTracks.find(t=>t.top<=y&&y<t.bottom),y,start)?.index;
+        }
         el.setPointerCapture(e.pointerId);
         hide();
     };
@@ -981,28 +869,28 @@ for(const id of ['overview','overviewTicks','axis','rows']) {
         } else if(id==='overview') {
             const y=e.clientY-el.getBoundingClientRect().top;
             const track=overviewTracks.find(track=>y>=track.top&&y<track.bottom);
-            if(!track)return hide();
+            if(!track?.series)return hide();
+            const series=track.series;
             const chart=y>=track.barBottom;
             const cursor=$('usageCursor');
-            if(chart||hasUsage(track.op)) {
-                cursor.setAttribute('x1',labelWidth+x);
-                cursor.setAttribute('x2',labelWidth+x);
-                cursor.setAttribute('visibility','visible');
-            } else cursor?.setAttribute('visibility','hidden');
+            cursor.hidden=!(chart||hasUsage(track.op));
+            cursor.style.left=labelWidth+x+'px';
             if(chart) {
-                const i=Math.min(Math.floor(t/windowMs),track.bandwidth.length-1);
+                const i=Math.min(Math.floor(t/windowMs),Math.ceil(maxTime/windowMs)-1);
                 return hint(e,laneName(track.rank)+' · '+channelNames.get(track.op)+'\n'+
-                    i*windowMs+' → '+(i+1)*windowMs+' ms · '+fmt(track.bandwidth[i])+' GB/s');
+                    i*windowMs+' → '+(i+1)*windowMs+' ms · '+fmt(series.bandwidth.get(i)??0)+' GB/s');
             }
             const stamp=fmt(t,5)+' ms · '+laneName(track.rank);
             if(!track.op) {
-                hint(e,stamp+' · Local '+usageAt(track.local,t).count+' · Remote '+usageAt(track.remote,t).count);
+                hint(e,stamp+' · Local '+usageAt(series.local,t).count+' · Remote '+usageAt(series.remote,t).count);
                 return;
             }
-            if(!hasUsage(track.op))return hint(e,e.target.dataset.tip||stamp+' · '+channelNames.get(track.op));
-            const {count,payload,allocated}=usageAt(track,t);
+            const item=hit(track,y,x);
+            const tip=item?data.names[item.index]+'\n'+eventTip(item.event):'';
+            if(!hasUsage(track.op))return hint(e,tip||stamp+' · '+channelNames.get(track.op));
+            const {count,payload,allocated}=usageAt(series,t);
             const total=n=>n.toLocaleString('en-US')+' B'+(n>=1024?' ('+bytes(n)+')':'');
-            const name=e.target.dataset.id!=null?'\n'+e.target.dataset.tip:'';
+            const name=tip?'\n'+tip:'';
             if(track.op==='io')return hint(e,stamp+' · IO depth '+ioDepth(track.rank,count)+name);
             hint(e,stamp+' · '+channelNames.get(track.op)+' · '+count+(count===1?' tensor':' tensors')+
                 '\nPayload · '+total(payload)+(track.hasAllocation?'\nAllocated · '+total(allocated):'')+name);
@@ -1028,8 +916,9 @@ $('in').onclick=()=>range(lo,lo+(hi-lo)/2);
 $('out').onclick=()=>range(lo,hi+(hi-lo));
 $('reset').onclick=()=>range(0,maxTime);
 $('fit').onclick=()=>{
+    if(!selection)return;
     let a=Infinity,b=-Infinity;
-    for(const t of filtered){a=Math.min(a,t.start);b=Math.max(b,t.stop)}
+    for(const i of selection.indices){a=Math.min(a,selection.starts[i]);b=Math.max(b,selection.stops[i])}
     const margin=Math.max(.002,(b-a)*.02);
     range(a-margin,b+margin);
 };
@@ -1052,13 +941,21 @@ $('page').onkeydown=e=>{
     if(e.key==='Escape'){e.target.value=page+1;e.target.blur()}
 };
 for(const id of ['owner','sort','search'])$(id).oninput=()=>{page=0;plot()};
-document.addEventListener('scroll',hide,true);
+document.addEventListener('scroll',hide,{capture:true,signal});
 let resize;
 window.addEventListener('resize',()=>{
     clearTimeout(resize);
-    resize=setTimeout(()=>{plot();if($('modal').open)inspect(currentRow)},120);
-});
-plot();
+    resize=setTimeout(()=>{layout();if($('modal').open)inspect(currentRow)},120);
+},{signal});
+signal.onabort=()=>{
+    cancelAnimationFrame(zoomFrame);
+    cancelAnimationFrame(resizeFrame);
+    cancelAnimationFrame(paintFrame);
+    clearTimeout(resize);
+    clearTimeout(pendingInspect);
+};
+await plot();
+}
 </script>
 </body>
 </html>

@@ -55,4 +55,4 @@ before-test = "pip install torch --index-url https://download.pytorch.org/whl/cp
 test-command = "python -c \"from instanttensor import safe_open\""
 
 [tool.setuptools.package-data]
-"instanttensor.trace" = ["timeline.template"]
+"instanttensor.trace" = ["timeline.template", "store.js", "overview.js"]

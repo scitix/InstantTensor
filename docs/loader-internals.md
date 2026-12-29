@@ -217,6 +217,36 @@ Native scheduling loops poll and yield when idle.
 Native calls that wait for progress release the GIL. Descriptor queues do not
 block a producer on an unconsumed result, so releases and close can keep moving.
 
+## Offline trace archive
+
+`python -m instanttensor.trace` reads version 1 or 2 rank logs. Above 32 MiB
+of input it partitions events by tensor ID in a temporary directory. A claim
+can span partitions. Each receives the corresponding control records and
+starts its local assignment positions at zero. The same join handles both
+the small session and each large-session partition.
+
+The version 1 `.ittrace` prefix is 28 bytes, little-endian `<8sIQQ`.
+It contains the magic `ITTRACE\0`, format version, absolute offset and
+compressed length of the gzip JSON directory at the end of the file.
+Each directory entry identifies an independent gzip stream by absolute
+offset, compressed length and decoded length. Page and detail entries also
+start with the first dense row index. Original tensor IDs can have gaps.
+
+* The JSON tensor index holds names, IDs, owners, byte sizes and timing
+  bounds. Page blocks contain timeline events and control arrows. Detail
+  blocks hold IO, GPU and control records for inspection.
+* Rank and operation blocks contain little-endian float64 tuples of row
+  index, start, stop and event value. Control markers use signed message
+  IDs to distinguish TX and RX. Chunk intervals track IO depth separately.
+  Bandwidth blocks store contributions to fixed 10 ms windows.
+* The offline viewer embeds the worker and rendering code. The worker's
+  `TraceStore` reads slices of the selected file, decompresses individual
+  blocks and caches them with a 48 MiB estimated LRU budget. The index,
+  selected rows and visible lane arrays use additional memory. Rank and
+  operation filters may scan all matching lane blocks to recompute first
+  event times. Canvas draws the visible overview. The paged rows and
+  detail dialog use SVG.
+
 ## Independent memory pools
 
 MMAP, AIO and io_uring use a page-aligned host staging pool. The IO worker

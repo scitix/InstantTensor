@@ -312,13 +312,23 @@ INSTANTTENSOR_DEBUG=1 python load_model.py
 ### Loading timelines
 
 Set `INSTANTTENSOR_TRACE_DIR` on every rank to record a load. After the loader
-closes, set `SESSION_ID` to the name of the generated subdirectory and render
-the session as a standalone HTML file.
+closes, set `SESSION_ID` to the name of the generated subdirectory and pack
+the session for offline viewing.
 
 ```bash
 INSTANTTENSOR_TRACE_DIR=./traces python load_model.py
-python -m instanttensor.trace ./traces/"$SESSION_ID" -o timeline.html
+python -m instanttensor.trace ./traces/"$SESSION_ID" -o model.ittrace
 ```
+
+Open `viewer.html` in a browser that supports gzip `DecompressionStream`.
+Drop `model.ittrace` into the page or click **Choose trace file**. The viewer
+works offline and can open other sessions. Without `-o`, both `viewer.html`
+and `trace.ittrace` are written to the session directory. An existing
+`-o timeline.html` command creates `timeline.html` and `timeline.ittrace`.
+
+The viewer reads the tensor index on open and loads event lanes, pages and
+details as needed. For large sessions, allow scratch space alongside the
+output for temporary event partitions, roughly the size of the input logs.
 
 Each open gets its own session ID. For distributed loads, collect all
 `rank_*.json` files in the same directory. Cross-host alignment relies on

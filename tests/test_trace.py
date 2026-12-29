@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import sys
@@ -7,6 +8,8 @@ import torch
 
 from instanttensor import Backend, safe_open
 from instanttensor.trace.__main__ import main
+from instanttensor.trace._archive import MAGIC, PREFIX, VERSION, write_archive
+from instanttensor.trace._batches import report_batches
 from instanttensor.trace._collect import collect
 from instanttensor.trace._render import render
 
@@ -17,13 +20,21 @@ def empty_record(rank, world=1):
                 coordinator=[], transfer=[], copy=[], sent=[], received=[], users=[])
 
 
+def unpack(archive):
+    raw = archive.read_bytes()
+    magic, version, offset, length = PREFIX.unpack_from(raw)
+    assert (magic, version) == (MAGIC, VERSION)
+    assert offset + length == len(raw)
+    return json.loads(gzip.decompress(raw[offset:])), raw
+
+
 def test_cli_empty_session(tmp_path, monkeypatch):
     (tmp_path / 'rank_0.json').write_text(json.dumps(empty_record(0)))
     monkeypatch.setattr(sys, 'argv', ['instanttensor.trace', str(tmp_path)])
     main()
-    html = (tmp_path / 'timeline.html').read_text(encoding='utf-8')
-    assert '__REPORT__' not in html
-    assert '"rows":[]' in html
+    assert (tmp_path / 'viewer.html').read_text(encoding='utf-8') == render()
+    header, _ = unpack(tmp_path / 'trace.ittrace')
+    assert header['count'] == 0 and header['pages'] == []
 
 
 def test_reject_incomplete_or_mixed_session(tmp_path):
@@ -37,11 +48,29 @@ def test_reject_incomplete_or_mixed_session(tmp_path):
         collect(tmp_path)
 
 
-def test_render_escapes_tensor_names():
+def test_archive_random_access(tmp_path):
     name = '</script><script>alert("unsafe")</script>'
-    html = render({'name': name})
-    assert name not in html
-    assert r'\u003c/script>' in html
+    record = empty_record(0)
+    for i in range(130):
+        record['tensors'].append([name + str(i), 16])
+        record['coordinator'].append(['assigned', i, 150, 0, i, 0, 0])
+        record['device'].append(['ready', i, 200+i, 0, 0, 0, 0])
+    (tmp_path / 'rank_0.json').write_text(json.dumps(record))
+    output = tmp_path / 'model.ittrace'
+    write_archive(output, report_batches(tmp_path, tmp_path, limit=0, batch_size=25))
+    header, raw = unpack(output)
+    assert name not in render()
+    assert header['count'] == 130
+    assert [b[0] for b in header['details']] == [0, 64, 128]
+
+    def read(offset, length, size):
+        block = gzip.decompress(raw[offset:offset + length])
+        assert len(block) == size
+        return json.loads(block)
+
+    assert read(*header['index'][0])[129][1] == name + '129'
+    assert read(*header['details'][-1][1:])[1]['id'] == 129
+    assert read(*header['pages'][-1][1:])[1][0] == collect(tmp_path)['rows'][129]['events']
 
 
 def test_bandwidth_windows(tmp_path):
@@ -169,6 +198,8 @@ def test_batched_claim_trace(tmp_path, inline_first_id):
         (tmp_path / f"rank_{record['rank']}.json").write_text(json.dumps(record))
 
     a, b, c = collect(tmp_path)['rows']
+    batches = report_batches(tmp_path, tmp_path, limit=0, batch_size=1)
+    assert [row for batch in batches for row in batch['rows']] == [a, b, c]
     assert a['messages'] == c['messages']
     request, response = a['messages']
     assert request['tx'] == 0.0001 and response['rx'] == 0.00015
