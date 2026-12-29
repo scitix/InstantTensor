@@ -52,6 +52,8 @@ struct Recorder {
     explicit Recorder(size_t io_depth) : read_timings(io_depth) {}
     std::vector<ReadTiming> read_timings;
     Log io, device, coordinator;
+    // Host and window registration can run concurrently on different workers.
+    Log host_register, window_register;
     ControlTrace control;
     std::deque<GPUOperation> copy, transfer;
 };

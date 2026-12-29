@@ -356,8 +356,16 @@ Hover over an IO, GPU copy or NCCL bar to see effective bandwidth in GB/s.
 Tensor IO uses the payload size and the time from the first submission to
 the last completion. GPU bars use the bytes and GPU time of each operation.
 
-Each rank's IO, GPU copy and NCCL lanes show the combined bandwidth of the
-selected tensors below their event bars. The report generator distributes
+**HostRegister** and **WindowRegister** show each rank's CPU time inside
+`cudaHostRegister` and `ncclCommWindowRegister`. Hover over a call for its
+interval, buffer offset and byte count. Reused pinned memory and NCCL signal
+warmup add no registration bars. These lanes follow the rank selection and
+remain independent of tensor filters.
+
+The IO overview shows bandwidth, queue depth and event intervals in that
+order. GPU copy and NCCL lanes show bandwidth above their intervals. With
+multiple ranks selected, the first curve for each operation sums the selected
+ranks' bandwidth in each window. The report generator distributes
 bytes across fixed 10 ms windows in proportion to the time each operation
 spends in each window. Idle time counts as zero, including
 the unused part of the last window. NCCL sends and receives appear separately.

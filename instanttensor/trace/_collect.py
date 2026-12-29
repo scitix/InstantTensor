@@ -133,6 +133,7 @@ def join_ranks(ranks):
             msg['returned'] = returned
 
     configs = []
+    registrations = []
     for record, offset in zip(ranks, offsets):
         rank = record['rank']
 
@@ -141,6 +142,9 @@ def join_ranks(ranks):
 
         configs.append(dict(**record['config'], host=record['host'], start=ms(record['clock'][0]),
                             stop=ms(record['closed'])))
+        for op in ('host_register', 'window_register'):
+            for _, _, start, stop, offset_bytes, size, _ in record.get(op, ()):
+                registrations.append((rank, op, offset_bytes, ms(start), ms(stop), size))
         for kind, index, timestamp, _, x, y, peer, *destination in record['coordinator']:
             if kind == 'assigned':
                 row = tensor(index)
@@ -223,5 +227,5 @@ def join_ranks(ranks):
         row['bandwidth'] = tensor_bandwidth(row)
         row['end'] = max(e[3] for e in row['events'])
     return dict(session=ranks[0]['session'], multiHost=multi_host, ranks=configs,
-                bandwidthWindowMs=BANDWIDTH_WINDOW_MS,
+                bandwidthWindowMs=BANDWIDTH_WINDOW_MS, registrations=registrations,
                 rows=sorted(rows.values(), key=lambda t: t['id']))

@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import struct
 import sys
 
 import pytest
@@ -71,6 +72,23 @@ def test_archive_random_access(tmp_path):
     assert read(*header['index'][0])[129][1] == name + '129'
     assert read(*header['details'][-1][1:])[1]['id'] == 129
     assert read(*header['pages'][-1][1:])[1][0] == collect(tmp_path)['rows'][129]['events']
+
+
+def test_registration_lanes_are_not_tensor_events(tmp_path):
+    record = empty_record(0)
+    record['tensors'] = [['a', 16], ['b', 16]]
+    record['device'] = [['ready', i, 300 + i, 0, 0, 0, 0] for i in (0, 1)]
+    record['window_register'] = [['window_register', -1, 120, 180, 0, 4096, 0]]
+    record['host_register'] = [['host_register', -1, 180, 220, 65536, 8192, 0]]
+    (tmp_path / 'rank_0.json').write_text(json.dumps(record))
+    output = tmp_path / 'trace.ittrace'
+    write_archive(output, report_batches(tmp_path, tmp_path, limit=0, batch_size=1))
+    header, raw = unpack(output)
+    assert header['count'] == 2
+    for op, expected in [('window_register', (0, 0.00002, 0.00008, 4096)),
+                         ('host_register', (65536, 0.00008, 0.00012, 8192))]:
+        (offset, length, _), = header['lanes']['0:' + op]
+        assert struct.unpack('<4d', gzip.decompress(raw[offset:offset + length])) == expected
 
 
 def test_bandwidth_windows(tmp_path):
@@ -328,7 +346,8 @@ def test_multifile_trace_filenames(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-def test_h2d_registration_boundary(tmp_path, monkeypatch):
+@pytest.mark.parametrize('on_open', ['0', '1'])
+def test_h2d_registration_boundary(tmp_path, monkeypatch, on_open):
     from safetensors.torch import save_file
 
     registration_size = 64 << 20
@@ -337,6 +356,7 @@ def test_h2d_registration_boundary(tmp_path, monkeypatch):
     save_file({'weight': values}, str(path))
     prefix = (path.stat().st_size - values.nbytes) % os.sysconf('SC_PAGE_SIZE')
     assert prefix
+    monkeypatch.setenv('INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN', on_open)
     monkeypatch.setenv('INSTANTTENSOR_TRACE_DIR', str(tmp_path))
     # A cached pool must still split at the original registration boundary.
     for cache in ('1', '0'):
@@ -346,7 +366,19 @@ def test_h2d_registration_boundary(tmp_path, monkeypatch):
                        device_buffer_size=3 * values.nbytes) as loader:
             for _, tensor in loader.tensors():
                 assert torch.equal(tensor.cpu(), values)
-        row, = collect(tmp_path / loader.trace.session)['rows']
+        report = collect(tmp_path / loader.trace.session)
+        row, = report['rows']
+        calls = report['registrations']
+        if cache == '1':
+            assert [(rank, op, offset, size) for rank, op, offset, _, _, size in calls] == [
+                (0, 'host_register', 0, registration_size),
+                (0, 'host_register', registration_size, registration_size),
+                (0, 'host_register', 2 * registration_size, os.sysconf('SC_PAGE_SIZE'))]
+            assert all(0 <= start <= stop for _, _, _, start, stop, _ in calls)
+            if on_open == '1':
+                assert calls[-1][4] <= row['stage']
+        else:
+            assert not calls
         offset = 0
         for copy in row['gpu']:
             assert copy['kind'] == 'h2d' and copy['offset'] == offset

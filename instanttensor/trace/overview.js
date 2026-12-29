@@ -4,6 +4,8 @@ let overviewTracks=[],paintFrame;
 const windowMs=data.bandwidthWindowMs;
 const isMemory=op=>op==='stage'||op==='device';
 const hasUsage=op=>isMemory(op)||op==='io';
+const isRegistration=op=>op==='host_register'||op==='window_register';
+const trackName=track=>track.totalRanks?'Σ '+track.totalRanks.length+' ranks':laneName(track.rank,labelWidth<225);
 const allOps=()=>selectedOps.size===operationOptions.size;
 function ioDepth(rank,count) {
     const limit=data.ranks[rank].io_depth;
@@ -23,21 +25,27 @@ function usageAt(track,time) {
 function buildOverview() {
     const tracks=[];
     const scales=new Map();
-    if(allOps())for(const rank of ranks)if(selectedRanks.has(rank))tracks.push({rank});
-    for(const op of operationOptions.keys())if(selectedOps.has(op))for(const rank of laneOrder) {
-        if(!selectedRanks.has(rank)||(managers[rank]&&op!=='control'))continue;
-        tracks.push({rank,op,hasAllocation:!!data.ranks[rank]?.[op==='stage'?'page_size':'tensor_alignment']});
+    const physical=ranks.filter(rank=>selectedRanks.has(rank));
+    if(allOps())for(const rank of physical)tracks.push({rank});
+    for(const op of operationOptions.keys()) {
+        if(!selectedOps.has(op))continue;
+        if(physical.length>1&&physical.some(rank=>channels.has(rank+':'+op+'-bw')))
+            tracks.push({op,totalRanks:physical});
+        for(const rank of laneOrder) {
+            if(!selectedRanks.has(rank)||(managers[rank]&&op!=='control'))continue;
+            tracks.push({rank,op,hasAllocation:!!data.ranks[rank]?.[op==='stage'?'page_size':'tensor_alignment']});
+        }
     }
     let height=tracks.length&&!tracks[0].op?28:0;
     for(const track of tracks) {
         track.top=height;
         const {op,rank}=track;
         if(!scales.has(op))scales.set(op,{count:1,bytes:1,rate:0});
-        track.scale=scales.get(op);
-        height+=isMemory(op)?104:op==='io'?64:op?48:43;
-        track.barBottom=height;
-        track.hasRate=channels.has(rank+':'+op+'-bw');
+        track.scale=track.totalRanks?{rate:0}:scales.get(op);
+        track.hasRate=!!track.totalRanks||channels.has(rank+':'+op+'-bw');
         if(track.hasRate)height+=40;
+        track.bodyTop=height;
+        if(!track.totalRanks)height+=isMemory(op)?104:op==='io'?64:op?48:43;
         track.bottom=height;
     }
     overviewTracks=tracks;
@@ -96,9 +104,9 @@ function drawOverview() {
         ctx.fillStyle=color+'16';ctx.fill();
     }
     function bars(track) {
-        const {op,barBottom,top,series}=track;
+        const {op,bottom,bodyTop,series}=track;
         const {events,count,times,codes}=series;
-        const h=hasUsage(op)?14:30,y=hasUsage(op)?barBottom-21:top+9;
+        const h=hasUsage(op)?14:30,y=hasUsage(op)?bottom-21:bodyTop+9;
         // Store the topmost event per pixel for both drawing and hit testing.
         if(!track.hits||track.lo!==lo||track.hi!==hi||track.hits[0].length!==pixels) {
             track.lo=lo;
@@ -123,8 +131,9 @@ function drawOverview() {
             for(let i=0;i<pixels;) {
                 if(line[i]<0){i++;continue}
                 const from=i;
-                while(i<pixels&&line[i]>=0)i++;
+                while(i<pixels&&line[i]>=0&&(!isRegistration(op)||line[i]===line[from]))i++;
                 ctx.fillRect(labelWidth+from,y+band*h/hits.length,i-from,h/hits.length);
+                if(isRegistration(op)&&i-from>2)ctx.clearRect(labelWidth+i-1,y,1,h);
             }
         });
     }
@@ -133,18 +142,18 @@ function drawOverview() {
             track.series=null;track.hits=null;
             continue;
         }
-        const {op,top:y,rank,barBottom,series,scale}=track;
-        const name=laneName(rank,labelWidth<225);
-        divider(0,y);
+        const {op,top,bodyTop:y,rank,bottom,series,scale,totalRanks}=track;
+        const name=trackName(track);
+        divider(0,top);
         if(!series) {
-            label(12,y+17,name+' · '+(op?channelNames.get(op):'Resident tensors'));
+            label(12,top+17,name+' · '+(op?channelNames.get(op):'Resident tensors'));
             if(!track.loading) {
                 track.loading=true;
-                request('lane',{rank,op}).then(result=>{
+                request('lane',{rank,op,totalRanks}).then(result=>{
                     if(!result||!overviewTracks.includes(track))return;
                     track.series=result;
                     // Keep ranks comparable without reading offscreen channels.
-                    scale.count=Math.max(scale.count,op?result.peak:Math.max(result.local.peak,result.remote.peak));
+                    if(!totalRanks)scale.count=Math.max(scale.count,op?result.peak:Math.max(result.local.peak,result.remote.peak));
                     if(isMemory(op))scale.bytes=Math.max(scale.bytes,result.hasAllocation?result.peakAllocated:result.peakPayload);
                     scale.rate=Math.max(scale.rate,result.peakBandwidth??0);
                     track.loading=false;
@@ -164,8 +173,15 @@ function drawOverview() {
             continue;
         }
         const {count,peak,covered,points,bandwidth,peakBandwidth}=series;
-        label(12,y+16,managers[rank]?name:name+' · '+channelNames.get(op));
+        label(12,top+16,managers[rank]?name:name+' · '+channelNames.get(op));
+        if(bandwidth) {
+            label(12,top+32,'Peak '+fmt(peakBandwidth,2)+' GB/s');
+            divider(labelWidth,y-5);
+            steps(series.ratePoints,1,y-5,scale.rate,kinds[op][1]);
+        }
+        if(totalRanks)continue;
         if(hasUsage(op)) {
+            if(bandwidth)label(12,y+16,'IO depth');
             label(12,y+32,op==='io'?'Peak depth '+ioDepth(rank,peak):'Peak '+peak+' tensors');
             divider(labelWidth,y+37);
             steps(points,1,y+37,scale.count,op==='device'?kinds.send[1]:kinds.io[1]);
@@ -177,25 +193,22 @@ function drawOverview() {
             divider(labelWidth,y+77);
             steps(points,series.hasAllocation?3:2,y+77,scale.bytes,kinds.h2d[1]);
         }
-        label(12,barBottom-(hasUsage(op)?8:14),!count?'No events':peak?
-            fmt(100*covered/maxTime,1)+'% covered':count+' markers');
+        if(bandwidth&&!hasUsage(op))label(12,y+16,'Intervals');
+        label(12,bottom-(hasUsage(op)?8:14),!count?'No events':isRegistration(op)?
+            count+(count===1?' call':' calls')+' · '+fmt(covered)+' ms':peak?fmt(100*covered/maxTime,1)+'% covered':count+' markers');
         bars(track);
-        if(bandwidth) {
-            label(12,barBottom+12,'Bandwidth · '+windowMs+' ms');
-            label(12,barBottom+28,'Peak '+fmt(peakBandwidth,2)+' GB/s');
-            divider(labelWidth,track.bottom-5);
-            steps(series.ratePoints,1,track.bottom-5,scale.rate,kinds[op][1]);
-        }
     }
 }
 function hit(track,y,x) {
     if(!track?.hits||!track.series)return;
     const height=hasUsage(track.op)?14:30;
-    const top=hasUsage(track.op)?track.barBottom-21:track.top+9;
+    const top=hasUsage(track.op)?track.bottom-21:track.bodyTop+9;
     const band=Math.floor((y-top)*track.hits.length/height);
     const i=track.hits[band]?.[Math.floor(x)];
     if(!(i>=0))return;
     const {events,times,ids,codes}=track.series;
+    if(isRegistration(track.op))
+        return {offset:events[i],start:events[i+1],stop:events[i+2],size:events[i+3]};
     if(times)return {index:ids[i],event:[track.rank,codes[i]<0?'rx':'tx',times[i],times[i],
         data.kinds[Math.abs(codes[i])-1]]};
     return {index:events[i],event:[track.rank,track.op,events[i+1],events[i+2],

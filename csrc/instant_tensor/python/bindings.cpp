@@ -116,6 +116,8 @@ PYBIND11_MODULE(_C, m) {
             export_log("io", recorder->io);
             export_log("device", recorder->device);
             export_log("coordinator", recorder->coordinator);
+            export_log("host_register", recorder->host_register);
+            export_log("window_register", recorder->window_register);
             auto export_gpu = [&](const char *name, const std::deque<instanttensor::tracing::GPUOperation> &log) {
                 py::list records;
                 for (const auto &op : log)

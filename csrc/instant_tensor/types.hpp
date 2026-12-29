@@ -74,13 +74,15 @@ struct Chunk {
     size_t bytes_completed = 0;
 };
 
+namespace tracing { struct Recorder; }
+
 struct HostBufferCacheEntry {
     static constexpr size_t registration_chunk_size = 64ULL << 20;
     void *ptr = nullptr;
     size_t size = 0;
     size_t registered_bytes = 0;
 
-    void register_next_chunk();
+    void register_next_chunk(tracing::Recorder *recorder);
     void release();
 };
 

@@ -5,10 +5,12 @@
 
 namespace instanttensor {
 
-void HostBufferCacheEntry::register_next_chunk() {
+void HostBufferCacheEntry::register_next_chunk(tracing::Recorder *recorder) {
     // Keep registration boundaries stable even when a smaller loader reuses this allocation.
     size_t bytes = std::min(this->registration_chunk_size, this->size - this->registered_bytes);
+    const auto start = recorder ? tracing::now() : 0;
     CUDA_CHECK(cudaHostRegister((char*)this->ptr + this->registered_bytes, bytes, 0));
+    if (recorder) recorder->host_register.span("host_register", -1, start, tracing::now(), this->registered_bytes, bytes);
     this->registered_bytes += bytes;
 }
 
@@ -222,7 +224,7 @@ void Loader::init_buffer() {
     if (this->uses_host_staging && _env_exp_host_register_on_open()) {
         auto &buffer = context.host_staging_buffer_entry;
         while (buffer.registered_bytes < context.staging_size)
-            buffer.register_next_chunk();
+            buffer.register_next_chunk(this->recorder.get());
     }
     if (this->one_sided() && _env_exp_window_register_on_open()) {
         this->check_error();
@@ -237,8 +239,11 @@ void Loader::register_transfer_window(cudaStream_t stream, cudaEvent_t initializ
     // NCCL_WIN_COLL_SYMMETRIC describes the registered pool. Source and
     // destination offsets within it can differ. Without a symmetric source
     // window ncclPutSignal returns ncclInvalidArgument (NCCL 2.29).
+    const auto start = this->recorder ? tracing::now() : 0;
     NCCL_CHECK(ncclCommWindowRegister(this->communicator, this->final_device_buffer,
         this->device_buffer_size, &this->transfer_window, NCCL_WIN_COLL_SYMMETRIC));
+    if (this->recorder)
+        this->recorder->window_register.span("window_register", -1, start, tracing::now(), 0, this->device_buffer_size);
     // NCCL may report success with a null window on unsupported communicators.
     if (!this->transfer_window)
         throw std::runtime_error("NCCL_ONE_SIDED requires symmetric windows and host RMA support on this communicator");
@@ -639,7 +644,7 @@ void Loader::run_staging_to_device_copy() {
             if (host_buffer.registered_bytes >= registration_target)
                 made_progress = this->io_to_h2d_registration_requests.pop(registration_target);
             if (host_buffer.registered_bytes < registration_target) {
-                host_buffer.register_next_chunk();
+                host_buffer.register_next_chunk(this->recorder.get());
                 made_progress = true;
             }
         }

@@ -32,6 +32,9 @@ class ArchiveWriter:
         self.pages = []
         self.details = []
         self.batch_bytes = 0
+        # Registration is rank-wide. Emit it once, independent of tensor partitions.
+        for registration in self.header.pop('registrations', ()):
+            self.append(*registration)
 
     def block(self, raw):
         start = self.stream.tell()

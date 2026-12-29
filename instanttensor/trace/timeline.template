@@ -297,6 +297,7 @@ function metric(label, value) {
 const oneSided=data.ranks[0].transfer_backend==='NCCL_ONE_SIDED';
 if(oneSided)$('sort').querySelector('[value="msn"]').remove();
 const kinds = {
+    host_register:['HostRegister','#b07223'],window_register:['WindowRegister','#995584'],
     stage:['In staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
     send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
     put:['NCCL PutSignal','#7345b6'],wait:['NCCL WaitSignal','#9a5ace'],
@@ -570,7 +571,7 @@ async function plot() {
     ++pageRevision;
     const keysToRead=[...channels].filter(key=>{
         const [rank,op]=key.split(':');
-        return selectedRanks.has(managers[rank]?rank:+rank)&&selectedOps.has(op);
+        return !isRegistration(op)&&selectedRanks.has(managers[rank]?rank:+rank)&&selectedOps.has(op);
     });
     $('count').textContent='Filtering…';
     const result=await request('select',{query:$('search').value.toLowerCase().trim(),owner:$('owner').value,
@@ -871,13 +872,14 @@ for(const id of ['overview','overviewTicks','axis','rows']) {
             const track=overviewTracks.find(track=>y>=track.top&&y<track.bottom);
             if(!track?.series)return hide();
             const series=track.series;
-            const chart=y>=track.barBottom;
+            const chart=y<track.bodyTop;
             const cursor=$('usageCursor');
             cursor.hidden=!(chart||hasUsage(track.op));
             cursor.style.left=labelWidth+x+'px';
             if(chart) {
                 const i=Math.min(Math.floor(t/windowMs),Math.ceil(maxTime/windowMs)-1);
-                return hint(e,laneName(track.rank)+' · '+channelNames.get(track.op)+'\n'+
+                const name=track.totalRanks?'Sum · '+track.totalRanks.map(r=>'R'+r).join(', '):laneName(track.rank);
+                return hint(e,name+' · '+channelNames.get(track.op)+'\n'+
                     i*windowMs+' → '+(i+1)*windowMs+' ms · '+fmt(series.bandwidth.get(i)??0)+' GB/s');
             }
             const stamp=fmt(t,5)+' ms · '+laneName(track.rank);
@@ -886,6 +888,12 @@ for(const id of ['overview','overviewTicks','axis','rows']) {
                 return;
             }
             const item=hit(track,y,x);
+            if(isRegistration(track.op)) {
+                if(!item)return hint(e,stamp+' · '+channelNames.get(track.op));
+                return hint(e,laneName(track.rank)+' · '+channelNames.get(track.op)+'\n'+
+                    fmt(item.start,5)+' → '+fmt(item.stop,5)+' ms · '+fmt(item.stop-item.start,5)+' ms\n'+
+                    'Offset '+item.offset.toLocaleString('en-US')+' B · '+bytes(item.size));
+            }
             const tip=item?data.names[item.index]+'\n'+eventTip(item.event):'';
             if(!hasUsage(track.op))return hint(e,tip||stamp+' · '+channelNames.get(track.op));
             const {count,payload,allocated}=usageAt(series,t);

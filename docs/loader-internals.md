@@ -238,6 +238,9 @@ start with the first dense row index. Original tensor IDs can have gaps.
 * Rank and operation blocks contain little-endian float64 tuples of row
   index, start, stop and event value. Control markers use signed message
   IDs to distinguish TX and RX. Chunk intervals track IO depth separately.
+  Host and window registration lanes store the buffer offset in place of
+  the tensor index and the registered byte count in the value field. These
+  calls have no tensor owner and are emitted once per session across batches.
   Bandwidth blocks store contributions to fixed 10 ms windows.
 * The offline viewer embeds the worker and rendering code. The worker's
   `TraceStore` reads slices of the selected file, decompresses individual

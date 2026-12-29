@@ -119,7 +119,26 @@ class TraceStore {
         return {indices:Uint32Array.from(indices),starts,stops,durations};
     }
 
-    async lane({rank,op}) {
+    async bandwidth(ranks,op) {
+        const rates=new Map();
+        for(const rank of ranks) {
+            await this.scan(rank+':'+op+'-bw',(i,window,_,value)=>{
+                if(this.mask[i])rates.set(window,(rates.get(window)??0)+value);
+            });
+        }
+        const points=[];
+        let peakBandwidth=0;
+        for(const i of [...rates.keys()].sort((a,b)=>a-b)) {
+            const rate=rates.get(i);
+            peakBandwidth=Math.max(peakBandwidth,rate);
+            points.push(i*this.info.bandwidthWindowMs,rate,0,0);
+            if(!rates.has(i+1))points.push((i+1)*this.info.bandwidthWindowMs,0,0,0);
+        }
+        return {bandwidth:rates,peakBandwidth,ratePoints:Float64Array.from(points)};
+    }
+
+    async lane({rank,op,totalRanks}) {
+        if(totalRanks)return this.bandwidth(totalRanks,op);
         const key=rank+':'+(op||'device');
         const cfg=this.info.ranks[rank];
         const alignment=op==='stage'?cfg?.page_size:cfg?.tensor_alignment;
@@ -144,8 +163,10 @@ class TraceStore {
         const events=new Float64Array(op?capacity*4:0);
         const changes=[],remote=[];
         let count=0;
+        const registration=op==='host_register'||op==='window_register';
         await this.scan(key,(i,a,b,extra)=>{
-            if(!this.mask[i])return;
+            // Registration records use the buffer offset in place of a tensor index.
+            if(!registration&&!this.mask[i])return;
             const row=this.rows[i];
             if(!op) {
                 if(row.owner===rank)addInterval(changes,row.stage,b);
@@ -170,22 +191,7 @@ class TraceStore {
         result.hasAllocation=!!alignment;
         result.events=events.subarray(0,count);
         result.count=count/4;
-        if(this.lanes[key+'-bw']) {
-            const rates=new Map();
-            await this.scan(key+'-bw',(i,window,_,value)=>{
-                if(this.mask[i])rates.set(window,(rates.get(window)??0)+value);
-            });
-            result.bandwidth=rates;
-            result.peakBandwidth=0;
-            const points=[];
-            for(const i of [...rates.keys()].sort((a,b)=>a-b)) {
-                const rate=rates.get(i);
-                result.peakBandwidth=Math.max(result.peakBandwidth,rate);
-                points.push(i*this.info.bandwidthWindowMs,rate,0,0);
-                if(!rates.has(i+1))points.push((i+1)*this.info.bandwidthWindowMs,0,0,0);
-            }
-            result.ratePoints=Float64Array.from(points);
-        }
+        if(this.lanes[key+'-bw'])Object.assign(result,await this.bandwidth([rank],op));
         return result;
     }
 }
