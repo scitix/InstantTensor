@@ -1,6 +1,5 @@
 #include <instant_tensor/loader.hpp>
 #include <pybind11/functional.h>
-#include <tuple>
 #include <linux/magic.h>
 #include <sys/vfs.h>
 #include <instant_tensor/python/dlpack_utils.hpp>
@@ -57,42 +56,41 @@ PYBIND11_MODULE(_C, m) {
     m.doc() = "InstantTensor C++ extension module";
     m.attr("MAX_IO_DEPTH") = pybind11::int_(instanttensor::MAX_IO_DEPTH);
     m.attr("MAX_CHUNK_SIZE") = pybind11::int_(instanttensor::MAX_CHUNK_SIZE);
-    m.attr("TENSOR_ALIGNMENT") = pybind11::int_(instanttensor::TENSOR_ALIGNMENT);
+    m.attr("MAX_TENSOR_ALIGNMENT") = pybind11::int_(instanttensor::MAX_TENSOR_ALIGNMENT);
 
     namespace py = pybind11;
     using std::vector;
     using std::string;
     using instanttensor::Loader;
+    using instanttensor::FusedTensor;
+    py::class_<FusedTensor>(m, "FusedTensor")
+        .def(py::init([](size_t file_index, size_t file_offset, size_t size, vector<int> target_ranks,
+                         size_t first_tensor_id, size_t element_size) {
+            if (!std::has_single_bit(element_size) || element_size > instanttensor::MAX_TENSOR_ALIGNMENT)
+                throw std::invalid_argument("unsupported tensor element size");
+            return FusedTensor{file_index, file_offset, size, std::move(target_ranks), {}, first_tensor_id, element_size};
+        }))
+        .def_readonly("file_index", &FusedTensor::file_index)
+        .def_readonly("file_offset", &FusedTensor::file_offset)
+        .def_readonly("size", &FusedTensor::size)
+        .def_readonly("target_ranks", &FusedTensor::target_ranks)
+        .def_readonly("first_tensor_id", &FusedTensor::first_tensor_id)
+        .def_property_readonly("tensor_count", &FusedTensor::tensor_count)
+        .def("try_fuse", &FusedTensor::try_fuse);
+
     py::class_<Loader>(m, "Loader", py::release_gil_before_calling_cpp_dtor{})
         .def(py::init([](const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
                         size_t communicator, size_t staging_size, size_t device_buffer_size,
-                        size_t aligned_max_io_task_size, size_t chunk_size, size_t io_depth,
-                        int backend,
-                        vector<std::tuple<size_t, size_t, vector<size_t>>> task_ranges,
-                        vector<vector<int>> task_targets, bool trace_enabled, int transfer_backend, int transfer_policy,
+                        size_t aligned_max_fused_tensor_size, size_t chunk_size, size_t io_depth,
+                        int backend, vector<FusedTensor> fused_tensors, bool trace_enabled,
+                        int transfer_backend, int transfer_policy,
                         int listener_fd, int64_t magic, vector<instanttensor::TCPEndpoint> endpoints,
                         std::function<void()> abort) {
             if (node_id_by_rank.size() > 1 && listener_fd < 0) throw std::invalid_argument("Missing TCP listener");
             instanttensor::TCPBootstrap tcp{listener_fd, magic, std::move(endpoints), std::move(abort)};
-            if (task_ranges.size() != task_targets.size())
-                throw std::invalid_argument("IO tasks and target ranks must have the same length");
-            vector<instanttensor::IOTask> tasks;
-            tasks.reserve(task_ranges.size());
-            for (size_t i = 0; i < task_ranges.size(); ++i) {
-                auto &[file_index, file_offset, sizes] = task_ranges[i];
-                if (sizes.empty()) throw std::invalid_argument("empty IO task");
-                size_t total = 0;
-                for (size_t size : sizes) {
-                    if (total % instanttensor::TENSOR_ALIGNMENT)
-                        throw std::invalid_argument("unaligned tensor within IO task");
-                    total += size;
-                }
-                tasks.push_back({file_index, file_offset, total, std::move(task_targets[i])});
-                if (sizes.size() > 1) tasks.back().member_sizes = std::move(sizes);
-            }
             return std::make_unique<Loader>(filenames, device, rank, std::move(node_id_by_rank), communicator,
-                staging_size, device_buffer_size, aligned_max_io_task_size,
-                chunk_size, io_depth, backend, std::move(tasks), trace_enabled,
+                staging_size, device_buffer_size, aligned_max_fused_tensor_size,
+                chunk_size, io_depth, backend, std::move(fused_tensors), trace_enabled,
                 static_cast<instanttensor::TransferBackend>(transfer_backend),
                 static_cast<instanttensor::TransferPolicy>(transfer_policy), std::move(tcp));
         }), py::call_guard<py::gil_scoped_release>())

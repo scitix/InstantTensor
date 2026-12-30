@@ -277,7 +277,7 @@ def test_one_sided_transfer_trace(tmp_path):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
     from safetensors.torch import save_file
-    from instanttensor._C import TENSOR_ALIGNMENT
+    from instanttensor._C import MAX_TENSOR_ALIGNMENT
 
     path = str(tmp_path / 'data.safetensors')
     root = tmp_path / 'traces'
@@ -308,7 +308,7 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
         assert response_ids == [-1, -1]  # One assignment and the final empty response.
         report = collect(directory)
         assert report['ranks'][0]['page_size'] == os.sysconf('SC_PAGE_SIZE')
-        assert report['ranks'][0]['tensor_alignment'] == TENSOR_ALIGNMENT
+        assert report['ranks'][0]['tensor_alignment'] == MAX_TENSOR_ALIGNMENT
         row, = report['rows']
         assert row['name'] == name and row['size'] == values.nbytes
         assert len(row['reads']) == 5

@@ -7,7 +7,7 @@ import time
 import uuid
 import warnings
 
-from instanttensor._C import TENSOR_ALIGNMENT
+from instanttensor._C import MAX_TENSOR_ALIGNMENT
 
 
 class TraceSession:
@@ -35,27 +35,27 @@ class TraceSession:
         try:
             directory = self.directory / self.session
             target = directory / f'rank_{loader.rank}.json'
-            # Native events use dense IO task IDs. Members are delivered in
-            # file order, so each task has one continuous consumption interval.
-            tasks, members, task_by_tensor = [], {}, []
-            for task_id, task in enumerate(loader.io_tasks):
-                name = loader.ordered_tensor_metadatas[task.first_tensor_id][0]
-                if task.tensor_count > 1:
-                    name += f' (fused ×{task.tensor_count})'
+            # Native events use dense fused tensor IDs. Members are delivered in
+            # file order, so each group has one continuous consumption interval.
+            tensors, members, fused_id_by_tensor_id = [], {}, []
+            for fused_id, fused in enumerate(loader.fused_tensors):
+                name = loader.ordered_tensor_metadatas[fused.first_tensor_id][0]
+                if fused.tensor_count > 1:
+                    name += f' (fused ×{fused.tensor_count})'
                     # All ranks share the same plan. Store its member list once.
                     if loader.rank == 0:
-                        members[task_id] = [
+                        members[fused_id] = [
                             [i, loader.ordered_tensor_metadatas[i][0], loader.tensor_ranges[i][2]]
-                            for i in task.members()]
-                tasks.append([name, task.size])
-                task_by_tensor.extend([task_id] * task.tensor_count)
+                            for i in range(fused.first_tensor_id, fused.first_tensor_id + fused.tensor_count)]
+                tensors.append([name, fused.size])
+                fused_id_by_tensor_id.extend([fused_id] * fused.tensor_count)
             users = []
             for tensor_id, start, resumed, released in self.users:
-                task_id = task_by_tensor[tensor_id]
-                if users and users[-1][0] == task_id:
+                fused_id = fused_id_by_tensor_id[tensor_id]
+                if users and users[-1][0] == fused_id:
                     users[-1][2:] = [resumed, released]
                 else:
-                    users.append([task_id, start, resumed, released])
+                    users.append([fused_id, start, resumed, released])
             record = {
                 'version': 2, 'session': self.session, 'rank': loader.rank,
                 'world_size': loader.world_size, 'host': socket.gethostname(),
@@ -65,13 +65,13 @@ class TraceSession:
                     'transfer_backend': loader.transfer_backend.name,
                     'transfer_policy': loader.transfer_policy.name,
                     'io_depth': loader.io_depth, 'chunk_size': loader.chunk_size,
-                    'page_size': os.sysconf('SC_PAGE_SIZE'), 'tensor_alignment': TENSOR_ALIGNMENT,
+                    'page_size': os.sysconf('SC_PAGE_SIZE'), 'tensor_alignment': MAX_TENSOR_ALIGNMENT,
                     'staging_buffer_size': loader.staging_buffer_size,
                     'device_buffer_size': loader.device_buffer_size, 'copy': loader.copy,
                 },
                 'filenames': [Path(path).name for path in loader.filename],
-                'tensor_files': [task.file_index for task in loader.io_tasks],
-                'tensors': tasks,
+                'tensor_files': [fused.file_index for fused in loader.fused_tensors],
+                'tensors': tensors,
                 'members': members,
                 'users': users,
                 **loader.loader_handle.take_trace(),

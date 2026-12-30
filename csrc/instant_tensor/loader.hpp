@@ -36,8 +36,8 @@ class Loader {
 public:
     Loader(const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
                  size_t communicator, size_t staging_size, size_t device_buffer_size,
-                 size_t aligned_max_io_task_size, size_t chunk_size, size_t io_depth,
-                 int backend, vector<IOTask> io_tasks, bool trace_enabled = false,
+                 size_t aligned_max_fused_tensor_size, size_t chunk_size, size_t io_depth,
+                 int backend, vector<FusedTensor> fused_tensors, bool trace_enabled = false,
                  TransferBackend transfer_backend = TransferBackend::NCCL_TWO_SIDED,
                  TransferPolicy transfer_policy = TransferPolicy::MEMORY_FIRST,
                  TCPBootstrap tcp = {});
@@ -60,15 +60,15 @@ public:
 private:
     friend class MockControlTransport;
 
-    static constexpr size_t max_submitting_io_tasks = 8;
+    static constexpr size_t max_submitting_fused_tensors = 8;
     static constexpr size_t copy_depth = 2;
     static constexpr size_t copy_slice_size = 16 << 20;
     static constexpr int64_t transfer_depth = 2;
 
     unique_ptr<tracing::Recorder> recorder;
     IOContext io_context;
-    vector<IOTask> io_tasks;
-    vector<size_t> task_id_by_tensor_id;
+    vector<FusedTensor> fused_tensors;
+    vector<size_t> fused_id_by_tensor_id;
     int rank, world_size;
     const vector<int> node_id_by_rank; // Indexed by process-group rank.
     ncclComm_t communicator;
@@ -80,7 +80,7 @@ private:
     bool one_sided() const {
         return this->world_size > 1 && this->transfer_backend == TransferBackend::NCCL_ONE_SIDED;
     }
-    size_t device_buffer_size, aligned_max_io_task_size;
+    size_t device_buffer_size, aligned_max_fused_tensor_size;
     void *device_staging_allocation = nullptr, *device_allocation = nullptr, *final_device_buffer = nullptr;
     bool uses_host_staging = true;
     bool cleaned = false;

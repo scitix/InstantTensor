@@ -1,22 +1,23 @@
 from contextlib import nullcontext
 
 import pytest
-from instanttensor._internal.buffers import TENSOR_ALIGNMENT, resolve_buffer_sizes
+from instanttensor._C import FusedTensor, MAX_TENSOR_ALIGNMENT
+from instanttensor._internal.buffers import resolve_buffer_sizes
 
 
 def resolve(sizes, **kwargs):
-    options = dict(page_size=4096, chunk_size=4096, io_depth=2, max_local_world_size=1, reserved_region_count=2,
+    options = dict(page_size=4096, chunk_size=4096, io_depth=2, max_local_world_size=1, reserved_device_buffer_count=2,
                    staging_budget=1 << 30, device_budget=1 << 30,
                    staging_size=None, device_size=None)
     options.update(kwargs)
-    return resolve_buffer_sizes([(0, 4096, n) for n in sizes], [[0]] * len(sizes), **options)
+    return resolve_buffer_sizes([FusedTensor(0, 4096, n, [0], i, 1) for i, n in enumerate(sizes)], **options)
 
 
 def test_default_uses_byte_weighted_quantile():
     # 18 tensors of 2 pages are 83.7% of bytes; Q is 3 pages, not 2.
     result = resolve([8192]*18 + [12288,16384])
     assert result.staging == 24576
-    assert result.aligned_max_io_task_size == 16384
+    assert result.aligned_max_fused_tensor_size == 16384
     assert result.device == 32768 + (512 << 20)
 
 
@@ -51,19 +52,19 @@ def test_staging_capped_by_budget_without_changing_io_depth():
 
 def test_padding_and_dtype_alignment_are_part_of_minimum():
     with pytest.raises(ValueError, match='staging_buffer_size'):
-        resolve_buffer_sizes([(0,4095,4097)], [[0]], page_size=4096, chunk_size=4096, max_local_world_size=1,
-            io_depth=1, staging_budget=1<<20, device_budget=1<<20, reserved_region_count=2,
+        resolve_buffer_sizes([FusedTensor(0, 4095, 4097, [0], 0, 1)], page_size=4096, chunk_size=4096, max_local_world_size=1,
+            io_depth=1, staging_budget=1<<20, device_budget=1<<20, reserved_device_buffer_count=2,
             staging_size=4096, device_size=None)
-    assert resolve([17], device_size=80).aligned_max_io_task_size == 32
+    assert resolve([17], device_size=80).aligned_max_fused_tensor_size == 32
     with pytest.raises(ValueError, match='2 reserved regions'):
         resolve([17], device_size=64)
 
 
 def test_network_first_reserves_a_third_aligned_region():
-    assert resolve([17], reserved_region_count=3).device == 96 + (512 << 20)
-    assert resolve([17], reserved_region_count=3, device_budget=112).device == 112
+    assert resolve([17], reserved_device_buffer_count=3).device == 96 + (512 << 20)
+    assert resolve([17], reserved_device_buffer_count=3, device_budget=112).device == 112
     with pytest.raises(ValueError, match='3 reserved regions'):
-        resolve([17], reserved_region_count=3, device_size=96)
+        resolve([17], reserved_device_buffer_count=3, device_size=96)
 
 
 def test_explicit_sizes_are_preserved():
@@ -77,8 +78,8 @@ def test_empty_union_and_zero_tensors():
     for sizes in ([],[0,0]):
         result=resolve(sizes)
         assert result.staging == 4096
-        assert result.aligned_max_io_task_size == TENSOR_ALIGNMENT
-        assert result.device == 3 * TENSOR_ALIGNMENT
+        assert result.aligned_max_fused_tensor_size == MAX_TENSOR_ALIGNMENT
+        assert result.device == 3 * MAX_TENSOR_ALIGNMENT
         for field in ("device_size", "staging_size", "device_budget", "staging_budget"):
             with pytest.raises(ValueError):
                 resolve(sizes, **{field: 0})
@@ -86,7 +87,7 @@ def test_empty_union_and_zero_tensors():
 
 @pytest.mark.parametrize("sizes, staging", [([], 4096), ([0, 0], 4096), ([0, 1], 4096)])
 def test_budget_must_fit_both_aligned_regions_and_shared_capacity(sizes, staging):
-    minimum = 3 * TENSOR_ALIGNMENT
+    minimum = 3 * MAX_TENSOR_ALIGNMENT
     result = resolve(sizes, staging_budget=staging, device_budget=minimum)
     assert result.staging == staging
     assert result.device == minimum
@@ -95,9 +96,9 @@ def test_budget_must_fit_both_aligned_regions_and_shared_capacity(sizes, staging
 
 
 def test_union_does_not_count_filtered_or_duplicate_requests():
-    options=dict(page_size=4096,chunk_size=4096,max_local_world_size=1,io_depth=1,reserved_region_count=2,staging_budget=1<<30,
+    options=dict(page_size=4096,chunk_size=4096,max_local_world_size=1,io_depth=1,reserved_device_buffer_count=2,staging_budget=1<<30,
                  device_budget=1<<30,staging_size=None,device_size=None)
-    a=resolve_buffer_sizes([(0,4096,4096),(0,8192,1<<29)],[[0,1],[]],**options)
+    a=resolve_buffer_sizes([FusedTensor(0, 4096, 4096, [0, 1], 0, 1), FusedTensor(0, 8192, 1<<29, [], 1, 1)],**options)
     b=resolve([4096],io_depth=1)
     assert a==b
 

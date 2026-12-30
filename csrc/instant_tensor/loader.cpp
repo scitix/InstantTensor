@@ -107,15 +107,15 @@ string nccl_one_sided_unavailable_reason(size_t communicator) {
 }
 
 Loader::Loader(const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
-    size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_max_io_task_size,
+    size_t communicator, size_t staging_size, size_t device_buffer_size, size_t aligned_max_fused_tensor_size,
     size_t chunk_size, size_t io_depth, int backend,
-    vector<IOTask> io_tasks, bool trace_enabled, TransferBackend transfer_backend,
+    vector<FusedTensor> fused_tensors, bool trace_enabled, TransferBackend transfer_backend,
     TransferPolicy transfer_policy, TCPBootstrap tcp)
-    : io_tasks(std::move(io_tasks)), rank(rank), world_size(node_id_by_rank.size()),
+    : fused_tensors(std::move(fused_tensors)), rank(rank), world_size(node_id_by_rank.size()),
       node_id_by_rank(std::move(node_id_by_rank)),
       communicator(reinterpret_cast<ncclComm_t>(communicator)), transfer_backend(transfer_backend),
       transfer_policy(transfer_policy),
-      device_buffer_size(device_buffer_size), aligned_max_io_task_size(aligned_max_io_task_size),
+      device_buffer_size(device_buffer_size), aligned_max_fused_tensor_size(aligned_max_fused_tensor_size),
       control_send_queue(this->world_size > 1) {
     if (!cuda_binding::init()) throw std::runtime_error("CUDA runtime not loaded");
     if (this->world_size > 1 && (!this->communicator || !nccl_binding::init()))
@@ -128,21 +128,21 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, vector<int
         throw std::runtime_error("NCCL_ONE_SIDED requires NCCL host RMA APIs");
     if (this->rank < 0 || this->rank >= this->world_size || !io_depth || io_depth > MAX_IO_DEPTH ||
         !chunk_size || chunk_size > MAX_CHUNK_SIZE || chunk_size % PAGE_SIZE ||
-        !this->aligned_max_io_task_size || this->aligned_max_io_task_size % TENSOR_ALIGNMENT)
+        !this->aligned_max_fused_tensor_size || this->aligned_max_fused_tensor_size % MAX_TENSOR_ALIGNMENT)
         throw std::invalid_argument("invalid tensor pipeline configuration");
     for (int node_id : this->node_id_by_rank)
         if (node_id < 0 || node_id >= this->world_size)
             throw std::invalid_argument("invalid node ID");
     if (!staging_size || staging_size % PAGE_SIZE)
         throw std::invalid_argument("staging_size must be positive and page aligned");
-    const int reserved_region_count = reserved_buffer_count(this->transfer_policy);
-    if (this->device_buffer_size < TENSOR_ALIGNMENT || this->device_buffer_size % TENSOR_ALIGNMENT ||
-        this->aligned_max_io_task_size > (this->device_buffer_size - TENSOR_ALIGNMENT) / reserved_region_count)
+    const int reserved_device_buffer_count = reserved_buffer_count(this->transfer_policy);
+    if (this->device_buffer_size < MAX_TENSOR_ALIGNMENT || this->device_buffer_size % MAX_TENSOR_ALIGNMENT ||
+        this->aligned_max_fused_tensor_size > (this->device_buffer_size - MAX_TENSOR_ALIGNMENT) / reserved_device_buffer_count)
         throw std::invalid_argument("device_buffer_size must fit all reserved regions and at least one shared alignment unit");
-    for (size_t task_id = 0; task_id < this->io_tasks.size(); ++task_id) {
-        auto &tensor = this->io_tasks[task_id];
-        tensor.first_tensor_id = this->task_id_by_tensor_id.size();
-        this->task_id_by_tensor_id.insert(this->task_id_by_tensor_id.end(), tensor.tensor_count(), task_id);
+    for (size_t fused_id = 0; fused_id < this->fused_tensors.size(); ++fused_id) {
+        auto &tensor = this->fused_tensors[fused_id];
+        tensor.first_tensor_id = this->fused_id_by_tensor_id.size();
+        this->fused_id_by_tensor_id.insert(this->fused_id_by_tensor_id.end(), tensor.tensor_count(), fused_id);
         if (tensor.file_index >= filenames.size())
             throw std::invalid_argument("invalid tensor file index");
         const auto &target_ranks = tensor.target_ranks;
@@ -151,7 +151,7 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, vector<int
             throw std::invalid_argument("tensor target ranks must be sorted and unique");
         for (int peer_rank : target_ranks) if (peer_rank < 0 || peer_rank >= this->world_size)
             throw std::invalid_argument("invalid tensor target rank");
-        if (!target_ranks.empty() && (tensor.size > this->aligned_max_io_task_size ||
+        if (!target_ranks.empty() && (tensor.size > this->aligned_max_fused_tensor_size ||
                                      tensor.staging_bytes() > staging_size))
             throw std::invalid_argument("buffer cannot hold largest tensor");
     }
@@ -187,7 +187,7 @@ Loader::Loader(const vector<string>& filenames, int device, int rank, vector<int
 void Loader::open_files() {
     this->files_open = true; // Also close partially opened files on failure.
     this->io_context.io_backend->open_files();
-    for (const auto &tensor : this->io_tasks) {
+    for (const auto &tensor : this->fused_tensors) {
         const auto &file = this->io_context.file_info[tensor.file_index];
         if (tensor.file_offset + tensor.size > static_cast<size_t>(file.size))
             throw std::runtime_error("Tensor extends beyond end of file");
@@ -353,7 +353,7 @@ void Loader::run_tcp(TCPBootstrap tcp) {
         abort_once();
     };
     try {
-        size_t max_claim_count = std::min(this->io_tasks.size(), this->io_context.staging_size / PAGE_SIZE);
+        size_t max_claim_count = std::min(this->fused_tensors.size(), this->io_context.staging_size / PAGE_SIZE);
         TCPTransport transport(this->rank, tcp.listener_fd, tcp.magic, tcp.endpoints,
                                this->recorder ? &this->recorder->control : nullptr, max_claim_count);
         this->tcp_peers = transport.run(this->control_send_queue, this->control_recv_queue,
@@ -431,8 +431,8 @@ void Loader::run_storage_io() {
     BufferAllocator staging_allocator(context.staging_size, PAGE_SIZE);
     using IOReadStates = std::map<size_t, IOReadState>;
     IOReadStates io_read_states;
-    vector<IOReadStates::iterator> submitting_io_tasks;
-    submitting_io_tasks.reserve(this->max_submitting_io_tasks);
+    vector<IOReadStates::iterator> submitting_fused_tensors;
+    submitting_fused_tensors.reserve(this->max_submitting_fused_tensors);
     vector<int64_t> claim_batch;
     size_t next_claim_index = 0;
     bool claims_exhausted = false;
@@ -448,10 +448,10 @@ void Loader::run_storage_io() {
     for (int slot_id = static_cast<int>(context.io_depth) - 1; slot_id >= 0; --slot_id)
         free_slot_ids.push_back(slot_id);
     auto publish_io_completion = [&](size_t tensor_id, size_t aligned_staging_offset) {
-        size_t logical_staging_offset = aligned_staging_offset + this->io_tasks[tensor_id].file_offset % PAGE_SIZE;
+        size_t logical_staging_offset = aligned_staging_offset + this->fused_tensors[tensor_id].file_offset % PAGE_SIZE;
         this->io_completion_queue.push({tensor_id, logical_staging_offset, 0});
     };
-    auto allocate_next_io_task = [&]() {
+    auto allocate_next_fused_tensor = [&]() {
         if (next_claim_index == claim_batch.size()) {
             if (!this->coordinator_to_io_claim_batches.pop(claim_batch)) return io_read_states.end();
             next_claim_index = 0;
@@ -461,7 +461,7 @@ void Loader::run_storage_io() {
             }
         }
         size_t tensor_id = claim_batch[next_claim_index];
-        size_t padded_read_size = this->io_tasks[tensor_id].padded_read_size();
+        size_t padded_read_size = this->fused_tensors[tensor_id].padded_read_size();
         // Leave the batch head in place until a contiguous range is available.
         auto aligned_staging_offset = staging_allocator.allocate(padded_read_size);
         if (!aligned_staging_offset) return io_read_states.end();
@@ -472,13 +472,13 @@ void Loader::run_storage_io() {
             this->io_to_h2d_registration_requests.push(staging_end);
         }
         auto state = io_read_states.emplace(tensor_id, IOReadState{*aligned_staging_offset, padded_read_size}).first;
-        // Overlap the next claim with reads for the last task in this batch.
+        // Overlap the next claim with reads for the last fused tensor in this batch.
         if (++next_claim_index == claim_batch.size()) request_batch();
         return state;
     };
     auto prepare_read_slot = [&](auto selected) {
         auto &[tensor_id, io_read_state] = **selected;
-        const auto &tensor = this->io_tasks[tensor_id];
+        const auto &tensor = this->fused_tensors[tensor_id];
         int slot_id = free_slot_ids.back();
         free_slot_ids.pop_back();
         size_t aligned_file_offset = ROUND_DOWN(tensor.file_offset, PAGE_SIZE) + io_read_state.submitted_read_bytes;
@@ -500,7 +500,7 @@ void Loader::run_storage_io() {
         // Only the submission position is freed here. The read state survives
         // pending chunks, retries and the subsequent staging copy.
         if (io_read_state.submitted_read_bytes == io_read_state.padded_read_size)
-            submitting_io_tasks.erase(selected);
+            submitting_fused_tensors.erase(selected);
         return slot_id;
     };
     auto finish_slot = [&](int slot_id) {
@@ -537,21 +537,21 @@ void Loader::run_storage_io() {
                 slot_id = slot_ids_to_retry.front();
                 slot_ids_to_retry.pop_front();
             } else if (!free_slot_ids.empty()) {
-                // Claim order breaks ties. A new IO task starts with zero outstanding
+                // Claim order breaks ties. A new fused tensor starts with zero outstanding
                 // reads, so reserve staging only if it would win this slot.
-                auto selected = std::min_element(submitting_io_tasks.begin(), submitting_io_tasks.end(),
+                auto selected = std::min_element(submitting_fused_tensors.begin(), submitting_fused_tensors.end(),
                     [](auto a, auto b) { return a->second.pending_chunk_count < b->second.pending_chunk_count; });
-                if (!claims_exhausted && submitting_io_tasks.size() < this->max_submitting_io_tasks &&
-                    (selected == submitting_io_tasks.end() || (*selected)->second.pending_chunk_count > 0)) {
-                    auto next = allocate_next_io_task();
+                if (!claims_exhausted && submitting_fused_tensors.size() < this->max_submitting_fused_tensors &&
+                    (selected == submitting_fused_tensors.end() || (*selected)->second.pending_chunk_count > 0)) {
+                    auto next = allocate_next_fused_tensor();
                     if (next != io_read_states.end()) {
                         made_progress = true;
                         if (next->second.padded_read_size)
-                            selected = submitting_io_tasks.insert(submitting_io_tasks.end(), next);
+                            selected = submitting_fused_tensors.insert(submitting_fused_tensors.end(), next);
                         else publish_io_completion(next->first, next->second.aligned_staging_offset);
                     }
                 }
-                if (selected != submitting_io_tasks.end()) slot_id = prepare_read_slot(selected);
+                if (selected != submitting_fused_tensors.end()) slot_id = prepare_read_slot(selected);
             }
             if (slot_id) {
                 auto result = context.io_backend->start_read_chunk(*slot_id);
@@ -616,8 +616,8 @@ void Loader::run_staging_to_device_copy() {
         }
         if (active_copy && in_flight_copy_slices.size() < this->copy_depth &&
             (!this->uses_host_staging || slice_staging_offset < host_buffer.registered_bytes ||
-             !this->io_tasks[active_copy->tensor_id].size)) {
-            const auto &tensor = this->io_tasks[active_copy->tensor_id];
+             !this->fused_tensors[active_copy->tensor_id].size)) {
+            const auto &tensor = this->fused_tensors[active_copy->tensor_id];
             size_t copy_size = std::min(this->copy_slice_size, tensor.size - submitted_copy_bytes);
             if (this->uses_host_staging) {
                 // One H2D operation must stay within a single cudaHostRegister range,
@@ -707,7 +707,7 @@ void Loader::run_p2p_transfer() {
         const auto &task = slot.task;
         auto stream = queue.stream.stream;
         void *source = static_cast<char*>(this->final_device_buffer) + task.device_offset;
-        size_t size = this->io_tasks[task.tensor_id].size;
+        size_t size = this->fused_tensors[task.tensor_id].size;
         if (queue.recorder) queue.recorder->begin(index, task.tensor_id, task.peer_rank, task.operation_id);
         // Failure can arrive during polling or tracing. This check narrows the
         // race with abort but cannot interrupt an NCCL call already in progress.
@@ -755,14 +755,14 @@ void Loader::run_device_manager() {
         int pending_forward_count = -1; // Unknown until delivery, zero once every send completes.
     };
     TransferTopology topology(this->node_id_by_rank, this->transfer_policy);
-    const int reserved_region_count = reserved_buffer_count(this->transfer_policy);
-    const int shared_pool_index = reserved_region_count;
-    const size_t region_size = this->aligned_max_io_task_size;
+    const int reserved_device_buffer_count = reserved_buffer_count(this->transfer_policy);
+    const int shared_pool_index = reserved_device_buffer_count;
+    const size_t region_size = this->aligned_max_fused_tensor_size;
     vector<BufferAllocator> device_pool_allocators;
-    device_pool_allocators.reserve(reserved_region_count + 1);
-    for (int phase = 0; phase < reserved_region_count; ++phase)
-        device_pool_allocators.emplace_back(region_size, TENSOR_ALIGNMENT);
-    device_pool_allocators.emplace_back(this->device_buffer_size - reserved_region_count * region_size, TENSOR_ALIGNMENT);
+    device_pool_allocators.reserve(reserved_device_buffer_count + 1);
+    for (int phase = 0; phase < reserved_device_buffer_count; ++phase)
+        device_pool_allocators.emplace_back(region_size, MAX_TENSOR_ALIGNMENT);
+    device_pool_allocators.emplace_back(this->device_buffer_size - reserved_device_buffer_count * region_size, MAX_TENSOR_ALIGNMENT);
     std::map<size_t, DeviceTensorState> device_tensors;
     std::deque<StagingCopyTask> copies_awaiting_device_memory;
     std::deque<ControlMessage> pending_transfer_requests;
@@ -776,16 +776,16 @@ void Loader::run_device_manager() {
     int64_t next_submission_msn = 0;
     size_t pending_transfer_count = 0;
     size_t delivered_task_count = 0, expected_task_count = 0, pending_staging_copy_count = 0;
-    for (const auto &tensor : this->io_tasks)
+    for (const auto &tensor : this->fused_tensors)
         expected_task_count += std::binary_search(tensor.target_ranks.begin(), tensor.target_ranks.end(), this->rank);
 
     auto try_allocate_device_tensor = [&](size_t tensor_id, int buffer_phase, int origin_rank) {
         if (device_tensors.count(tensor_id)) throw std::logic_error("duplicate tensor allocation");
         // Dependencies increase (phase, logical rank). Sharing another phase's
         // reserved space could introduce a circular allocation wait.
-        if (buffer_phase < 0 || buffer_phase >= reserved_region_count) throw std::logic_error("invalid transfer phase");
+        if (buffer_phase < 0 || buffer_phase >= reserved_device_buffer_count) throw std::logic_error("invalid transfer phase");
         for (int pool_index : {buffer_phase, shared_pool_index}) {
-            if (auto aligned_pool_offset = device_pool_allocators[pool_index].allocate(this->io_tasks[tensor_id].size)) {
+            if (auto aligned_pool_offset = device_pool_allocators[pool_index].allocate(this->fused_tensors[tensor_id].size)) {
                 if (this->recorder) this->recorder->device.mark("device", tensor_id, origin_rank, pool_index);
                 device_tensors.emplace(tensor_id, DeviceTensorState{
                     pool_index * region_size + *aligned_pool_offset, pool_index, buffer_phase, origin_rank});
@@ -798,17 +798,17 @@ void Loader::run_device_manager() {
         auto &tensor_state = device_tensors.at(tensor_id);
         if (this->recorder) this->recorder->device.mark("ready", tensor_id);
         ++delivered_task_count;
-        const auto &task = this->io_tasks[tensor_id];
+        const auto &fused = this->fused_tensors[tensor_id];
         if (!this->user_close_requested) {
             auto *ptr = static_cast<char*>(this->final_device_buffer) + tensor_state.device_offset;
-            tensor_state.remaining_user_references = task.tensor_count();
-            for (size_t i = 0; i < task.tensor_count(); ++i) {
-                size_t size = task.member_sizes.empty() ? task.size : task.member_sizes[i];
-                this->user_ready_tensors.push({task.first_tensor_id + i, ptr, size});
+            tensor_state.remaining_user_references = fused.tensor_count();
+            for (size_t i = 0; i < fused.tensor_count(); ++i) {
+                size_t size = fused.member_sizes.empty() ? fused.size : fused.member_sizes[i];
+                this->user_ready_tensors.push({fused.first_tensor_id + i, ptr, size});
                 ptr += size;
             }
         }
-        const auto &target_ranks = task.target_ranks;
+        const auto &target_ranks = fused.target_ranks;
         auto next = topology.destinations(target_ranks, tensor_state.origin_rank, this->rank);
         tensor_state.pending_forward_count = 0;
         for (int next_rank : {next.remote, next.local}) {
@@ -827,7 +827,7 @@ void Loader::run_device_manager() {
         const bool closing = this->user_close_requested.load();
         size_t tensor_id;
         while (this->user_released_tensors.pop(tensor_id)) {
-            if (!closing) --device_tensors.at(this->task_id_by_tensor_id.at(tensor_id)).remaining_user_references;
+            if (!closing) --device_tensors.at(this->fused_id_by_tensor_id.at(tensor_id)).remaining_user_references;
             made_progress = true;
         }
         for (auto it = device_tensors.begin(); it != device_tensors.end();) {
@@ -1007,7 +1007,7 @@ void Loader::run_coordinator() {
     std::unique_ptr<TensorTaskPool> global_tensor_tasks;
     std::unique_ptr<MessageSequencer> transfer_msn_allocator;
     if (this->rank == claim_rank)
-        global_tensor_tasks = std::make_unique<TensorTaskPool>(this->io_tasks, this->world_size);
+        global_tensor_tasks = std::make_unique<TensorTaskPool>(this->fused_tensors, this->world_size);
     if (!this->one_sided() && this->rank == this->msn_allocator_rank())
         transfer_msn_allocator = std::make_unique<MessageSequencer>(this->world_size);
     std::deque<ControlMessage> local_control_messages;
@@ -1058,8 +1058,8 @@ void Loader::run_coordinator() {
                     auto &ids = control_message.claimed_tensor_ids;
                     size_t tensor_count = 0;
                     for (size_t i = 0; i < ids.size(); ++i) {
-                        if (size_t(ids[i]) >= this->io_tasks.size()) throw std::logic_error("invalid claimed tensor ID");
-                        tensor_count += this->io_tasks[ids[i]].tensor_count();
+                        if (size_t(ids[i]) >= this->fused_tensors.size()) throw std::logic_error("invalid claimed tensor ID");
+                        tensor_count += this->fused_tensors[ids[i]].tensor_count();
                         if (this->recorder) this->recorder->coordinator.mark("assigned", ids[i], i);
                     }
                     this->storage_read_tensor_count += tensor_count;

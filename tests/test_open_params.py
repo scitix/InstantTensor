@@ -24,9 +24,9 @@ def make_loader(process_group, device):
     loader.loader_handle = None
     loader.staging_buffer_size = 1 << 26
     loader.device_buffer_size = 1 << 26
-    loader.aligned_max_io_task_size = 0
+    loader.aligned_max_fused_tensor_size = 0
     loader.tensor_target_ranks = []
-    loader.io_tasks = []
+    loader.fused_tensors = []
     loader.transport = None
     loader.buffer_size = 1 << 26
     loader.chunk_size = 1 << 23
@@ -104,7 +104,7 @@ class OpenParamsTest(unittest.TestCase):
             self.assertEqual(loader.tensor_target_ranks, [[0]])
             self.assertGreater(loader.staging_buffer_size, 0)
             self.assertGreater(loader.device_buffer_size, 0)
-            self.assertEqual(loader.aligned_max_io_task_size, 16)
+            self.assertEqual(loader.aligned_max_fused_tensor_size, 16)
             raise ValueError('mismatch')
 
         for load_now in (False, True):
@@ -178,7 +178,7 @@ def exercise_distributed(backend):
                     raise AssertionError(f'unexpected transfer policy accepted: {peer_policy}')
 
         changes = [
-            ('device_buffer_size', 1 << 27), ('aligned_max_io_task_size', 32), ('chunk_size', 1 << 22),
+            ('device_buffer_size', 1 << 27), ('aligned_max_fused_tensor_size', 32), ('chunk_size', 1 << 22),
             ('transfer_backend', impl.TransferBackend.NCCL_ONE_SIDED),
             ('transfer_policy', impl.TransferPolicy.NETWORK_FIRST),
             ('io_depth', 3), ('backend', impl.Backend.AIO),

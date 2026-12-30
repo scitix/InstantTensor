@@ -19,7 +19,7 @@
 
 namespace instanttensor {
 
-constexpr size_t TENSOR_ALIGNMENT = 16;
+constexpr size_t MAX_TENSOR_ALIGNMENT = 16;
 
 template<size_t N> class QueueStatistics {
     using Clock = std::chrono::steady_clock;
@@ -125,13 +125,31 @@ private:
     std::map<std::pair<size_t, size_t>, OffsetMap::iterator> free_ranges_by_size;
 };
 
-struct IOTask {
+struct FusedTensor {
     size_t file_index, file_offset, size;
     std::vector<int> target_ranks;
-    // The scheduler and both transfer protocols use task IDs. Only user
+    // The scheduler and both transfer protocols use fused tensor IDs. Only user
     // delivery and release cross the boundary to original tensor IDs.
     std::vector<size_t> member_sizes{};
     size_t first_tensor_id = 0;
+    size_t max_element_size = 1;
+
+    bool try_fuse(const FusedTensor &next, size_t size_limit, size_t staging_limit) {
+        // Element sizes are powers of two. Shifting the entire next group by
+        // a multiple of its widest element preserves every member's alignment.
+        if (this->file_index != next.file_index || this->file_offset + this->size != next.file_offset ||
+            this->target_ranks.empty() || this->target_ranks != next.target_ranks ||
+            this->size % next.max_element_size || this->size + next.size > size_limit ||
+            this->file_offset % PAGE_SIZE + this->size + next.size > staging_limit)
+            return false;
+
+        if (this->member_sizes.empty()) this->member_sizes.push_back(this->size);
+        if (next.member_sizes.empty()) this->member_sizes.push_back(next.size);
+        else this->member_sizes.insert(this->member_sizes.end(), next.member_sizes.begin(), next.member_sizes.end());
+        this->size += next.size;
+        this->max_element_size = std::max(this->max_element_size, next.max_element_size);
+        return true;
+    }
 
     size_t tensor_count() const {
         return this->member_sizes.empty() ? 1 : this->member_sizes.size();
@@ -162,7 +180,7 @@ class TensorTaskPool {
 public:
     // The reverse index contains iterators into this pool's own map.
     TensorTaskPool(const TensorTaskPool&) = delete;
-    TensorTaskPool(std::vector<IOTask>&&, size_t) = delete;
+    TensorTaskPool(std::vector<FusedTensor>&&, size_t) = delete;
 
     // INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY controls task assignment:
     //   Empty/unset: choose the better preassignment plan, then allow stealing.
@@ -173,7 +191,7 @@ public:
     // include the requesting rank. Each file's share of a size bucket sets
     // its frequency, preserving descending size and tensor-ID order for ties.
     // The coordinator borrows Loader's immutable metadata for eligibility checks.
-    TensorTaskPool(const std::vector<IOTask>& tensors, size_t world_size)
+    TensorTaskPool(const std::vector<FusedTensor>& tensors, size_t world_size)
         : tensor_metadata(tensors), task_by_tensor_id(tensors.size(), this->unclaimed_by_order.end()),
           rank_tasks(world_size) {
         const auto assignment_policy = _env_exp_tensor_assign_policy();
@@ -274,14 +292,14 @@ private:
         return task;
     }
 
-    static void sort_by_target_count(const std::vector<IOTask>& tensors, std::vector<size_t>& tensor_order) {
+    static void sort_by_target_count(const std::vector<FusedTensor>& tensors, std::vector<size_t>& tensor_order) {
         // The input already follows descending size within each target count.
         std::stable_sort(tensor_order.begin(), tensor_order.end(), [&](size_t a, size_t b) {
             return tensors[a].target_ranks.size() < tensors[b].target_ranks.size();
         });
     }
 
-    std::vector<int> preassign(const std::vector<IOTask>& tensors,
+    std::vector<int> preassign(const std::vector<FusedTensor>& tensors,
                                const std::vector<size_t>& size_order) const {
         struct Assignment {
             std::vector<int> tensor_owners;
@@ -320,7 +338,7 @@ private:
         return std::move(selected_assignment.tensor_owners);
     }
 
-    static void redistribute_by_file(const std::vector<IOTask>& tensors, std::vector<int>& tensor_owners) {
+    static void redistribute_by_file(const std::vector<FusedTensor>& tensors, std::vector<int>& tensor_owners) {
         // Equal sizes and identical eligible ranks allow owner changes without
         // changing any rank's byte load or its quota within this group.
         using SizeAndTargetRanks = std::pair<size_t, std::vector<int>>;
@@ -418,7 +436,7 @@ private:
         }
     }
 
-    const std::vector<IOTask>& tensor_metadata;
+    const std::vector<FusedTensor>& tensor_metadata;
     UnclaimedTasks unclaimed_by_order;
     std::vector<UnclaimedTasks::iterator> task_by_tensor_id;
     std::vector<RankTasks> rank_tasks;

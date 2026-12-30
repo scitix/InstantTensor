@@ -74,7 +74,7 @@ function drawOverview() {
         ctx.fillRect(x,y,width-x,1);
     }
     if(overviewTracks.length&&!overviewTracks[0].op) {
-        label(12,18,'Resident tasks');
+        label(12,18,'Resident groups');
         for(const [x,color,text] of [[4,kinds.io[1],'Local'],[66,kinds.send[1],'Remote']]) {
             ctx.fillStyle=color;
             ctx.fillRect(labelWidth+x,10,8,8);
@@ -146,7 +146,7 @@ function drawOverview() {
         const name=trackName(track);
         divider(0,top);
         if(!series) {
-            label(12,top+17,name+' · '+(op?channelNames.get(op):'Resident tasks'));
+            label(12,top+17,name+' · '+(op?channelNames.get(op):'Resident groups'));
             if(!track.loading) {
                 track.loading=true;
                 request('lane',{rank,op,totalRanks}).then(result=>{
@@ -182,7 +182,7 @@ function drawOverview() {
         if(totalRanks)continue;
         if(hasUsage(op)) {
             if(bandwidth)label(12,y+16,'IO depth');
-            label(12,y+32,op==='io'?'Peak depth '+ioDepth(rank,peak):'Peak '+peak+' tasks');
+            label(12,y+32,op==='io'?'Peak depth '+ioDepth(rank,peak):'Peak '+peak+' groups');
             divider(labelWidth,y+37);
             steps(points,1,y+37,scale.count,op==='device'?kinds.send[1]:kinds.io[1]);
         }

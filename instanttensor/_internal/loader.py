@@ -10,7 +10,7 @@ import torch.distributed as dist
 import instanttensor._C as _C
 from .resources import negotiate_resources
 from .buffers import resolve_buffer_sizes
-from .io_tasks import plan_io_tasks
+from .tensor_fusion import fuse_tensor_io
 from .transport import Transport
 from functools import wraps
 from enum import Enum
@@ -512,16 +512,16 @@ class safe_open:
             loading can invalidate the group.
         buffer_size: Deprecated alias for ``device_buffer_size``.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
-            from IO task sizes, chunk size, IO depth and the memory budget.
+            from fused tensor sizes, chunk size, IO depth and the memory budget.
             Must be page aligned. Uses pinned host memory, or device memory with CUFILE/FGDS.
         device_buffer_size: Byte capacity of the final GPU pool. Must fit two
-            aligned maximum-sized IO tasks (three for NETWORK_FIRST) plus
+            aligned maximum-sized fused tensors (three for NETWORK_FIRST) plus
             at least one shared alignment unit.
             Shared capacity defaults to up to 512 MiB within the budget.
             Must be a multiple of the tensor alignment (16 B).
             Explicit pool sizes limit fusion. Unusable sizes raise an error.
         chunk_size: Target storage read size, rounded up to a page. Adjacent
-            tensors with identical target ranks can share an IO task. A final
+            tensors with identical target ranks can be fused. A final
             chunk smaller than half the target joins the previous read if
             the combined size stays within 1 GiB.
         io_depth: Maximum number of outstanding storage reads on this rank.
@@ -662,22 +662,23 @@ class safe_open:
         device_budget = self.device_memory_budget // 2 if device_staging else self.device_memory_budget
         staging_budget = device_budget if device_staging else self.host_memory_budget
         page_size = os.sysconf('SC_PAGE_SIZE')
-        reserved_region_count = _C.reserved_buffer_count(self.transfer_policy.value)
-        self.io_tasks = plan_io_tasks(
-            self.tensor_ranges, self.tensor_target_ranks, chunk_size=self.chunk_size, page_size=page_size,
+        reserved_device_buffer_count = _C.reserved_buffer_count(self.transfer_policy.value)
+        element_sizes = (safetensors_to_torch_dtype[metadata["dtype"]].itemsize
+                         for _, metadata in self.ordered_tensor_metadatas)
+        self.fused_tensors = fuse_tensor_io(
+            self.tensor_ranges, self.tensor_target_ranks, element_sizes, chunk_size=self.chunk_size, page_size=page_size,
             staging_limit=config.staging_buffer_size if config.staging_buffer_size is not None else staging_budget,
             device_limit=config.device_buffer_size if config.device_buffer_size is not None else device_budget,
-            reserved_region_count=reserved_region_count)
+            reserved_device_buffer_count=reserved_device_buffer_count)
         sizes = resolve_buffer_sizes(
-            [(t.file_index, t.file_offset, t.size) for t in self.io_tasks],
-            [t.target_ranks for t in self.io_tasks], page_size=page_size,
+            self.fused_tensors, page_size=page_size,
             chunk_size=self.chunk_size, io_depth=self.io_depth, max_local_world_size=self.max_local_world_size,
-            reserved_region_count=reserved_region_count,
+            reserved_device_buffer_count=reserved_device_buffer_count,
             staging_budget=staging_budget, device_budget=device_budget,
             staging_size=config.staging_buffer_size, device_size=config.device_buffer_size)
         self.staging_buffer_size = sizes.staging
         self.device_buffer_size = self.buffer_size = sizes.device
-        self.aligned_max_io_task_size = sizes.aligned_max_io_task_size
+        self.aligned_max_fused_tensor_size = sizes.aligned_max_fused_tensor_size
         prepared_at = time.perf_counter()
         self.negotiation_seconds = prepared_at - negotiation_started_at
         self.prepare_seconds = prepared_at - self.created_at
@@ -816,11 +817,11 @@ class safe_open:
 
         # File offsets can exceed 4 GiB. Hash uint64 values in a fixed byte order.
         ranges = array.array('Q', (value for region in self.tensor_ranges for value in region))
-        ranges.extend(task.tensor_count for task in self.io_tasks)
+        ranges.extend(fused.tensor_count for fused in self.fused_tensors)
         if sys.byteorder != 'little':
             ranges.byteswap()
         values = [os.sysconf('SC_PAGE_SIZE'), self.device_buffer_size, self.staging_buffer_size,
-                  self.aligned_max_io_task_size, self.chunk_size, self.io_depth,
+                  self.aligned_max_fused_tensor_size, self.chunk_size, self.io_depth,
                   self.backend.value, self.transfer_backend.value, self.transfer_policy.value]
         values.extend(struct.unpack('<4q', hashlib.sha256(ranges.tobytes()).digest()))
         rows = torch.empty((self.world_size, len(values)), dtype=torch.int64, device=self.device)
@@ -829,7 +830,7 @@ class safe_open:
         dist.all_gather_into_tensor(rows.view(-1), record, group=self.process_group)
         records = rows.tolist()
         fields = [('page_size', 0, 1), ('device_buffer_size', 1, 2), ('staging_buffer_size', 2, 3),
-                  ('aligned_max_io_task_size', 3, 4), ('chunk_size', 4, 5), ('io_depth', 5, 6),
+                  ('aligned_max_fused_tensor_size', 3, 4), ('chunk_size', 4, 5), ('io_depth', 5, 6),
                   ('backend', 6, 7), ('transfer_backend', 7, 8), ('transfer_policy', 8, 9),
                   ('tensor_ranges', 9, 13)]
         mismatched = [name for row in records[1:] if row != records[0]
@@ -906,10 +907,9 @@ class safe_open:
             self.loader_handle = _C.Loader(
                 self.filename, self.device_idx, self.rank, transport.node_id_by_rank if transport else [0],
                 transport.communicator if transport else 0,
-                self.staging_buffer_size, self.device_buffer_size, self.aligned_max_io_task_size,
+                self.staging_buffer_size, self.device_buffer_size, self.aligned_max_fused_tensor_size,
                 self.chunk_size, self.io_depth, self.backend.value,
-                [(t.file_index, t.file_offset, [self.tensor_ranges[i][2] for i in t.members()]) for t in self.io_tasks],
-                [t.target_ranks for t in self.io_tasks], self.trace is not None,
+                self.fused_tensors, self.trace is not None,
                 self.transfer_backend.value, self.transfer_policy.value,
                 transport.listener.fileno() if transport else -1,
                 transport.magic if transport else 0,
