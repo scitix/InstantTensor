@@ -125,9 +125,17 @@ private:
     std::map<std::pair<size_t, size_t>, OffsetMap::iterator> free_ranges_by_size;
 };
 
-struct TensorInfo {
+struct IOTask {
     size_t file_index, file_offset, size;
     std::vector<int> target_ranks;
+    // The scheduler and both transfer protocols use task IDs. Only user
+    // delivery and release cross the boundary to original tensor IDs.
+    std::vector<size_t> member_sizes{};
+    size_t first_tensor_id = 0;
+
+    size_t tensor_count() const {
+        return this->member_sizes.empty() ? 1 : this->member_sizes.size();
+    }
 
     size_t padded_read_size() const {
         return this->size ? ROUND_UP(this->file_offset % PAGE_SIZE + this->size, PAGE_SIZE) : 0;
@@ -136,6 +144,14 @@ struct TensorInfo {
     // The allocator reserves one page even for a zero-byte tensor.
     size_t staging_bytes() const { return std::max(PAGE_SIZE, this->padded_read_size()); }
 };
+
+inline size_t next_read_size(size_t remaining, size_t chunk_size) {
+    if (remaining <= chunk_size) return remaining;
+    // Both lengths are page aligned. Avoid a separate short tail request.
+    if (remaining - chunk_size < chunk_size / 2 && remaining <= MAX_CHUNK_SIZE)
+        return remaining;
+    return chunk_size;
+}
 
 class TensorTaskPool {
     static constexpr size_t claim_limit_divisor = 8;
@@ -146,7 +162,7 @@ class TensorTaskPool {
 public:
     // The reverse index contains iterators into this pool's own map.
     TensorTaskPool(const TensorTaskPool&) = delete;
-    TensorTaskPool(std::vector<TensorInfo>&&, size_t) = delete;
+    TensorTaskPool(std::vector<IOTask>&&, size_t) = delete;
 
     // INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY controls task assignment:
     //   Empty/unset: choose the better preassignment plan, then allow stealing.
@@ -157,7 +173,7 @@ public:
     // include the requesting rank. Each file's share of a size bucket sets
     // its frequency, preserving descending size and tensor-ID order for ties.
     // The coordinator borrows Loader's immutable metadata for eligibility checks.
-    TensorTaskPool(const std::vector<TensorInfo>& tensors, size_t world_size)
+    TensorTaskPool(const std::vector<IOTask>& tensors, size_t world_size)
         : tensor_metadata(tensors), task_by_tensor_id(tensors.size(), this->unclaimed_by_order.end()),
           rank_tasks(world_size) {
         const auto assignment_policy = _env_exp_tensor_assign_policy();
@@ -258,14 +274,14 @@ private:
         return task;
     }
 
-    static void sort_by_target_count(const std::vector<TensorInfo>& tensors, std::vector<size_t>& tensor_order) {
+    static void sort_by_target_count(const std::vector<IOTask>& tensors, std::vector<size_t>& tensor_order) {
         // The input already follows descending size within each target count.
         std::stable_sort(tensor_order.begin(), tensor_order.end(), [&](size_t a, size_t b) {
             return tensors[a].target_ranks.size() < tensors[b].target_ranks.size();
         });
     }
 
-    std::vector<int> preassign(const std::vector<TensorInfo>& tensors,
+    std::vector<int> preassign(const std::vector<IOTask>& tensors,
                                const std::vector<size_t>& size_order) const {
         struct Assignment {
             std::vector<int> tensor_owners;
@@ -304,7 +320,7 @@ private:
         return std::move(selected_assignment.tensor_owners);
     }
 
-    static void redistribute_by_file(const std::vector<TensorInfo>& tensors, std::vector<int>& tensor_owners) {
+    static void redistribute_by_file(const std::vector<IOTask>& tensors, std::vector<int>& tensor_owners) {
         // Equal sizes and identical eligible ranks allow owner changes without
         // changing any rank's byte load or its quota within this group.
         using SizeAndTargetRanks = std::pair<size_t, std::vector<int>>;
@@ -402,7 +418,7 @@ private:
         }
     }
 
-    const std::vector<TensorInfo>& tensor_metadata;
+    const std::vector<IOTask>& tensor_metadata;
     UnclaimedTasks unclaimed_by_order;
     std::vector<UnclaimedTasks::iterator> task_by_tensor_id;
     std::vector<RankTasks> rank_tasks;

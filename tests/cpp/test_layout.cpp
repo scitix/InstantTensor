@@ -17,7 +17,7 @@ static int64_t claim_one(TensorTaskPool &pool, int rank) {
 }
 
 static void test_claim_budget() {
-    const std::vector<TensorInfo> tensors{
+    const std::vector<IOTask> tensors{
         {0, 0, 129 * MiB, {0}}, {0, 0, 80 * MiB, {0}}, {0, 0, 64 * MiB, {0}},
         {0, 0, 16 * MiB, {0}}, {0, 1, PAGE_SIZE, {0}}, {0, 0, 0, {0}}};
     for (auto policy : {"", "SIZE", "TARGET_COUNT"}) {
@@ -31,7 +31,7 @@ static void test_claim_budget() {
         assert(pool.claim_batch(0, 0) == std::vector<int64_t>{5});
         assert(pool.claim_batch(0, 0).empty());
     }
-    const std::vector<TensorInfo> empty(4, {0, 0, 0, {0}});
+    const std::vector<IOTask> empty(4, {0, 0, 0, {0}});
     TensorTaskPool pool(empty, 1);
     assert((pool.claim_batch(0, 2 * PAGE_SIZE) == std::vector<int64_t>{0, 1}));
     assert((pool.claim_batch(0, 3 * PAGE_SIZE) == std::vector<int64_t>{2, 3}));
@@ -41,7 +41,7 @@ static void test_adaptive_claims() {
     setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "", 1);
     constexpr size_t size = 64 * MiB;
     constexpr size_t free_bytes = 512 * MiB;
-    const std::vector<TensorInfo> tensors(64, {0, 0, size, {0, 1}});
+    const std::vector<IOTask> tensors(64, {0, 0, size, {0, 1}});
     TensorTaskPool pool(tensors, 2);
     // The ranks start with 32 tensors each. Recompute the limit only between batches.
     assert(pool.claim_batch(0, free_bytes).size() == 4);
@@ -135,6 +135,13 @@ static void test_transfer_paths() {
 }
 
 int main() {
+    constexpr size_t chunk = 8 * MiB;
+    assert(next_read_size(PAGE_SIZE, chunk) == PAGE_SIZE);
+    assert(next_read_size(chunk + PAGE_SIZE, chunk) == chunk + PAGE_SIZE);
+    assert(next_read_size(chunk + chunk / 2 - PAGE_SIZE, chunk) == chunk + chunk / 2 - PAGE_SIZE);
+    assert(next_read_size(chunk + chunk / 2, chunk) == chunk);
+    assert(next_read_size(2 * chunk + PAGE_SIZE, chunk) == chunk);
+    assert(next_read_size(MAX_CHUNK_SIZE + PAGE_SIZE, MAX_CHUNK_SIZE) == MAX_CHUNK_SIZE);
     test_transfer_topology({0,0,0,0,1,1,1,1,2,2,2,2});
     test_transfer_topology({0,0,0,1,1,1,2,2,2,3,3,3});
     test_transfer_topology({0,1,2,1,0,1,3});
@@ -216,7 +223,7 @@ int main() {
     assert(pool.allocate(4096) == 0);
 
     // Size-first gives loads [190, 210], target-count-first [220, 180].
-    const std::vector<TensorInfo> size_first_inputs{{0,0,100,{0,1}}, {0,100,90,{0}}, {0,190,80,{1}},
+    const std::vector<IOTask> size_first_inputs{{0,0,100,{0,1}}, {0,100,90,{0}}, {0,190,80,{1}},
                               {0,270,70,{0,1}}, {0,340,60,{0,1}}};
     TensorTaskPool size_first(size_first_inputs, 3);
     assert(claim_one(size_first, 0) == 0);
@@ -229,7 +236,7 @@ int main() {
     assert(claim_one(size_first, 2) == -1);
 
     // Target-count-first gives [180, 220], size-first [100, 300].
-    std::vector<TensorInfo> preassigned_tensors{
+    std::vector<IOTask> preassigned_tensors{
         {0,0,100,{0}}, {0,100,90,{1}}, {0,190,80,{0,1}}, {0,270,70,{1}}, {0,340,60,{1}}};
     TensorTaskPool target_count_first(preassigned_tensors, 2);
     assert(claim_one(target_count_first, 0) == 0); // Assigned tasks follow descending size.
@@ -250,14 +257,14 @@ int main() {
     assert(claim_one(stolen_assignment, 0) == -1); // Tensor 2 was stolen.
 
     // Both plans tie. Assigned work precedes steals, which follow size order.
-    const std::vector<TensorInfo> steals_inputs{{0,0,100,{0,1}}, {0,100,70,{0,1}},
+    const std::vector<IOTask> steals_inputs{{0,0,100,{0,1}}, {0,100,70,{0,1}},
                            {0,170,60,{0,1}}, {0,230,50,{0,1}}};
     TensorTaskPool steals(steals_inputs, 2);
     for (int64_t tensor_id : {1, 2, 0, 3}) assert(claim_one(steals, 1) == tensor_id);
     assert(claim_one(steals, 0) == -1);
     assert(claim_one(steals, 1) == -1);
 
-    const std::vector<TensorInfo> zero_tensors_inputs{{0,0,999,{}}, {0,999,0,{0,1}}, {0,999,0,{0,1}}};
+    const std::vector<IOTask> zero_tensors_inputs{{0,0,999,{}}, {0,999,0,{0,1}}, {0,999,0,{0,1}}};
     TensorTaskPool zero_tensors(zero_tensors_inputs, 2);
     assert(claim_one(zero_tensors, 1) == 1); // Stable ID order, even for zero-byte steals.
     assert(claim_one(zero_tensors, 0) == 2);
@@ -267,7 +274,7 @@ int main() {
     // All zero-byte tasks are preassigned to rank 0. Rank 1 skips its
     // ineligible prefix and steals task 1. Rank 0 then removes task 2,
     // the next entry at rank 1's cursor, before rank 1 resumes.
-    const std::vector<TensorInfo> cursor_inputs{
+    const std::vector<IOTask> cursor_inputs{
         {0,0,0,{0}}, {0,0,0,{0,1}}, {0,0,0,{0,1}}, {0,0,0,{0,1}}};
     TensorTaskPool alternating_claims(cursor_inputs, 2);
     assert(claim_one(alternating_claims, 1) == 1);
@@ -277,12 +284,12 @@ int main() {
     assert(claim_one(alternating_claims, 0) == -1);
     assert(claim_one(alternating_claims, 1) == -1);
 
-    const std::vector<TensorInfo> no_tensors;
+    const std::vector<IOTask> no_tensors;
     TensorTaskPool empty_tasks(no_tensors, 2);
     assert(claim_one(empty_tasks, 0) == -1);
     assert(claim_one(empty_tasks, 1) == -1);
 
-    std::vector<TensorInfo> naive_tensors{
+    std::vector<IOTask> naive_tensors{
         {0,0,1000,{}}, {0,1000,100,{0,1}}, {0,1100,90,{1}},
         {0,1190,80,{0,1}}, {0,1270,80,{0,1}}, {0,1350,0,{0,1}}, {0,1350,200,{2}}};
     setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "SIZE", 1);
@@ -310,7 +317,7 @@ int main() {
 
     // Rank 0 skips tensor 0 in the shared order [5, 0, 3, 1, 4, 2].
     // Its private list has two tensors per file in the smaller bucket.
-    std::vector<TensorInfo> filtered_files{
+    std::vector<IOTask> filtered_files{
         {0,0,10,{1}}, {0,10,10,{0}}, {0,20,10,{0}}, {1,0,10,{0}}, {1,10,10,{0}}, {1,20,20,{0}}};
     for (const char* policy : {"", "SIZE", "TARGET_COUNT"}) {
         setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", policy, 1);
@@ -325,7 +332,7 @@ int main() {
     // The two-target group interleaves files in a 1:2 ratio.
     // The one-target tensor takes priority despite being smaller.
     setenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY", "TARGET_COUNT", 1);
-    const std::vector<TensorInfo> count_interleaved_inputs{{0,0,10,{1}}, {0,10,10,{0,1}},
+    const std::vector<IOTask> count_interleaved_inputs{{0,0,10,{1}}, {0,10,10,{0,1}},
         {1,0,10,{0,1}}, {1,10,10,{0,1}}, {2,0,1,{0}}};
     TensorTaskPool count_interleaved(count_interleaved_inputs, 2);
     for (int64_t id : {4, 2, 1, 3}) assert(claim_one(count_interleaved, 0) == id);
@@ -336,7 +343,7 @@ int main() {
     // Reassign equal-size, equal-target tensors by file while retaining quotas.
     // The shared rotation skips tasks already claimed from the private list.
     unsetenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY");
-    const std::vector<TensorInfo> assigned_interleaved_inputs{{0,0,10,{0,1}}, {0,10,10,{0,1}},
+    const std::vector<IOTask> assigned_interleaved_inputs{{0,0,10,{0,1}}, {0,10,10,{0,1}},
         {0,20,10,{0,1}}, {0,30,10,{0,1}}, {1,0,10,{0,1}}, {1,10,10,{0,1}},
         {2,0,10,{0,1}}, {2,10,10,{0,1}}};
     TensorTaskPool assigned_interleaved(assigned_interleaved_inputs, 2);
@@ -347,7 +354,7 @@ int main() {
     // Rank 1's forced 20-byte tensor makes the shared-group quotas [3, 1].
     // File 1 has three tensors, so it is assigned first. Rank 1 must leave
     // the rotation after one shared tensor; its zero-quota peers never enter.
-    std::vector<TensorInfo> quota_tensors{
+    std::vector<IOTask> quota_tensors{
         {2,0,20,{1}}, {0,0,10,{0,1}}, {1,0,10,{0,1}},
         {1,10,10,{0,1}}, {1,20,10,{0,1}}, {3,0,10,{2}}};
     TensorTaskPool quota_interleaved(quota_tensors, 3);
@@ -357,7 +364,7 @@ int main() {
     for (int rank = 0; rank < 3; ++rank) assert(claim_one(quota_interleaved, rank) == -1);
 
     // Spread the two minority-file tensors across the full ten-task bucket.
-    std::vector<TensorInfo> uneven_files;
+    std::vector<IOTask> uneven_files;
     for (size_t i = 0; i < 8; ++i) uneven_files.push_back({0, i * 10, 10, {0}});
     for (size_t i = 0; i < 2; ++i) uneven_files.push_back({1, i * 10, 10, {0}});
     for (const char* policy : {"", "SIZE", "TARGET_COUNT"}) {
@@ -369,7 +376,7 @@ int main() {
 
     // Unequal sizes rotate within [8,16), but 16 and 7 belong to other buckets.
     // Both private and shared lists use the same size buckets.
-    std::vector<TensorInfo> bucket_tensors{
+    std::vector<IOTask> bucket_tensors{
         {0,0,15,{0}}, {0,15,14,{0}}, {0,29,8,{0}}, {0,37,7,{0}},
         {0,44,0,{0}}, {1,0,13,{0}}, {1,13,9,{0}}, {1,22,4,{0}},
         {1,26,0,{0}}, {2,0,16,{0}}, {2,16,1,{0}}};
@@ -394,7 +401,7 @@ int main() {
     assert(claim_one(no_interleave, 0) == -1);
     unsetenv("INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE");
 
-    const std::vector<TensorInfo> empty_interleaved_inputs{{0,0,0,{0,1}}, {0,0,0,{0,1}},
+    const std::vector<IOTask> empty_interleaved_inputs{{0,0,0,{0,1}}, {0,0,0,{0,1}},
         {1,0,0,{0,1}}, {1,0,0,{0,1}}, {2,0,0,{0,1}}};
     TensorTaskPool empty_interleaved(empty_interleaved_inputs, 2);
     for (int64_t id : {0, 2, 4, 1, 3}) assert(claim_one(empty_interleaved, 1) == id);

@@ -11,7 +11,7 @@ staging_byte_quantile = Fraction(9, 10)
 class BufferSizes:
     staging: int
     device: int
-    aligned_maximum_tensor_size: int
+    aligned_max_io_task_size: int
 
 
 def resolve_buffer_sizes(ranges, target_ranks, *, page_size, chunk_size, io_depth, max_local_world_size,

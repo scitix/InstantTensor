@@ -16,7 +16,7 @@ def test_default_uses_byte_weighted_quantile():
     # 18 tensors of 2 pages are 83.7% of bytes; Q is 3 pages, not 2.
     result = resolve([8192]*18 + [12288,16384])
     assert result.staging == 24576
-    assert result.aligned_maximum_tensor_size == 16384
+    assert result.aligned_max_io_task_size == 16384
     assert result.device == 32768 + (512 << 20)
 
 
@@ -54,7 +54,7 @@ def test_padding_and_dtype_alignment_are_part_of_minimum():
         resolve_buffer_sizes([(0,4095,4097)], [[0]], page_size=4096, chunk_size=4096, max_local_world_size=1,
             io_depth=1, staging_budget=1<<20, device_budget=1<<20, reserved_region_count=2,
             staging_size=4096, device_size=None)
-    assert resolve([17], device_size=80).aligned_maximum_tensor_size == 32
+    assert resolve([17], device_size=80).aligned_max_io_task_size == 32
     with pytest.raises(ValueError, match='2 reserved regions'):
         resolve([17], device_size=64)
 
@@ -77,7 +77,7 @@ def test_empty_union_and_zero_tensors():
     for sizes in ([],[0,0]):
         result=resolve(sizes)
         assert result.staging == 4096
-        assert result.aligned_maximum_tensor_size == TENSOR_ALIGNMENT
+        assert result.aligned_max_io_task_size == TENSOR_ALIGNMENT
         assert result.device == 3 * TENSOR_ALIGNMENT
         for field in ("device_size", "staging_size", "device_budget", "staging_budget"):
             with pytest.raises(ValueError):

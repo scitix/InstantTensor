@@ -104,23 +104,23 @@ static void test_fewest_pending_chunks_first() {
 static void test_tensor_submission_limit() {
     // Hold all completions until tensor 0 submits its second chunk and
     // the next tensor takes its place in the submission window.
-    constexpr size_t max_submitting_tensors = 8;
-    constexpr size_t tensor_count = max_submitting_tensors + 1;
-    constexpr size_t io_depth = max_submitting_tensors + 2;
+    constexpr size_t max_submitting_io_tasks = 8;
+    constexpr size_t tensor_count = max_submitting_io_tasks + 1;
+    constexpr size_t io_depth = max_submitting_io_tasks + 2;
     submissions = 0;
     submitted_offsets.clear();
     allow_first = true;
     hold_completions_until = io_depth;
-    std::vector<TensorInfo> tensors;
+    std::vector<IOTask> tensors;
     for (size_t id = 0; id < tensor_count; ++id) tensors.push_back({0, id * 8192, 8192, {0}});
     Loader loader({"unused"}, 0, 0, {0}, 0, tensor_count * 8192, 32768, 8192, 4096, io_depth,
                   Backend::MMAP, std::move(tensors));
     loader.close();
     hold_completions_until = 0;
     assert(submitted_offsets.size() == 2 * tensor_count);
-    for (size_t id = 0; id < max_submitting_tensors; ++id) assert(submitted_offsets[id] == id * 8192);
-    assert(submitted_offsets[max_submitting_tensors] == 4096);
-    assert(submitted_offsets[max_submitting_tensors + 1] == max_submitting_tensors * 8192);
+    for (size_t id = 0; id < max_submitting_io_tasks; ++id) assert(submitted_offsets[id] == id * 8192);
+    assert(submitted_offsets[max_submitting_io_tasks] == 4096);
+    assert(submitted_offsets[max_submitting_io_tasks + 1] == max_submitting_io_tasks * 8192);
 }
 
 static void test_staging_claims() {
@@ -182,7 +182,7 @@ static void test_pipelined_receives() {
 
     // Rank 1 claims from rank 0 but requests transfer MSNs from rank 2.
     Loader receiver({"unused"}, 0, 1, {0, 1, 0}, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
-                    std::vector<TensorInfo>(tensor_count, {0,0,16,{0,1}}));
+                    std::vector<IOTask>(tensor_count, {0,0,16,{0,1}}));
     MockControlTransport transport(receiver);
     auto claim = transport.pop_outgoing();
     assert(claim.peer_rank == 0 && claim.message.kind == TENSOR_CLAIM_REQUEST);
@@ -214,7 +214,7 @@ static void test_release_after_close_reclaims_slot() {
     cudaEventRecord_fn = [](cudaEvent_t, cudaStream_t) { return cudaSuccess; };
     cudaEventQuery_fn = [](cudaEvent_t) { return cudaSuccess; };
     Loader receiver({"unused"}, 0, 1, {0, 1, 0}, 1, 4096, 48, 16, 4096, 2, Backend::MMAP,
-                    std::vector<TensorInfo>(3, {0, 0, 16, {0, 1}}));
+                    std::vector<IOTask>(3, {0, 0, 16, {0, 1}}));
     MockControlTransport transport(receiver);
     assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
     transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
@@ -252,7 +252,7 @@ static void test_failure_during_transfer_poll() {
         return cudaErrorNotReady;
     };
     Loader receiver({"unused"}, 0, 1, {0, 1, 0}, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
-                    std::vector<TensorInfo>(3, {0, 0, 16, {0, 1}}));
+                    std::vector<IOTask>(3, {0, 0, 16, {0, 1}}));
     MockControlTransport transport(receiver);
     assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
     transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
@@ -370,7 +370,7 @@ static void test_one_sided_forwarding() {
     };
 
     Loader middle({"unused"}, 0, 1, {0, 1, 2, 1}, 1, 4096, 4096, 16, 4096, 2, Backend::MMAP,
-                  std::vector<TensorInfo>(count, {0,0,16,{0,1,2,3}}), false, TransferBackend::NCCL_ONE_SIDED);
+                  std::vector<IOTask>(count, {0,0,16,{0,1,2,3}}), false, TransferBackend::NCCL_ONE_SIDED);
     MockControlTransport transport(middle);
     assert(transport.pop_outgoing().message.kind == TENSOR_CLAIM_REQUEST);
     transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});

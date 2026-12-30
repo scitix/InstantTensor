@@ -74,6 +74,26 @@ def test_archive_random_access(tmp_path):
     assert read(*header['pages'][-1][1:])[1][0] == collect(tmp_path)['rows'][129]['events']
 
 
+def test_fused_members_in_partitioned_archive(tmp_path):
+    members = [[0, 'first', 16], [1, 'second', 32]]
+    for rank in range(2):
+        record = empty_record(rank, 2)
+        record['tensors'] = [['first (fused ×2)', 48]]
+        if rank == 0:
+            record['members'] = {0: members}
+        else:
+            record['device'] = [['ready', 0, 300, 0, 0, 0, 0]]
+        (tmp_path / f'rank_{rank}.json').write_text(json.dumps(record))
+    output = tmp_path / 'model.ittrace'
+    write_archive(output, report_batches(tmp_path, tmp_path, limit=0))
+    header, raw = unpack(output)
+    assert header['count'] == 1
+    offset, length, _ = header['index'][0]
+    assert json.loads(gzip.decompress(raw[offset:offset + length]))[0][-1] == ['second']
+    _, offset, length, _ = header['details'][0]
+    assert json.loads(gzip.decompress(raw[offset:offset + length]))[0]['members'] == members
+
+
 def test_registration_lanes_are_not_tensor_events(tmp_path):
     record = empty_record(0)
     record['tensors'] = [['a', 16], ['b', 16]]

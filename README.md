@@ -271,12 +271,12 @@ argument takes precedence over its corresponding environment variable.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `INSTANTTENSOR_BACKEND` | Comma-separated backend or policy candidates, for example `URING,AIO` or `BUFFERED`. | Automatically select by filesystem type. |
-| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Based on tensor sizes, chunk size and IO depth. The default can exceed `40 GiB // max_local_world_size` to fit the largest tensor within the staging budget. |
+| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Based on IO task sizes, chunk size and IO depth. The default can exceed `40 GiB // max_local_world_size` to fit the largest task within the staging budget. |
 | `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Policy-dependent reserved capacity plus up to 512 MiB shared capacity. |
 | `INSTANTTENSOR_BUFFER_SIZE` | Deprecated alias for the final GPU pool size. | Unset. |
-| `INSTANTTENSOR_CHUNK_SIZE` | File I/O chunk size in bytes. | Automatically determined for the selected backend. |
+| `INSTANTTENSOR_CHUNK_SIZE` | Target read size in bytes. A final chunk smaller than half the target joins the previous read up to the 1 GiB limit. | Automatically determined for the selected backend. |
 | `INSTANTTENSOR_IO_DEPTH` | Maximum number of rank-local I/O operations in flight; also sets the worker count for `MMAP`, `CUFILE`, and `FGDS`. The maximum is 1024. | Automatically determined for the selected backend. |
-| `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY` | Rank 0's experimental task policy. `SIZE` and `TARGET_COUNT` disable preassignment and claim eligible tensors by descending size buckets or by ascending target count followed by descending size buckets. Unset or empty uses normal preassignment. | Empty |
+| `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY` | Rank 0's experimental task policy. `SIZE` and `TARGET_COUNT` disable preassignment and claim eligible tasks by descending size buckets or by ascending target count followed by descending size buckets. Unset or empty uses normal preassignment. | Empty |
 | `INSTANTTENSOR_EXP_DISABLE_FILE_INTERLEAVE` | Set to `1` to disable post-assignment redistribution across files and file interleaving in the preassigned and shared task lists. | `0` |
 | `INSTANTTENSOR_EXP_TRANSFER_POLICY` | Set the same forwarding policy on all ranks. `MEMORY_FIRST` visits nodes in logical rank order. `NETWORK_FIRST` reserves a third GPU region to match local ranks on the first eligible cross-node hop. | `MEMORY_FIRST` |
 | `INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN` | Set to `1` to pin the entire host staging pool during open. By default the H2D worker pins 64 MiB chunks on demand. | `0` |
@@ -291,10 +291,12 @@ final storage by the device budget. CUFILE/FGDS divide the device budget equally
 between the two pools. Integrated GPUs first split the scaled host-memory
 budget equally between host and device.
 
-Both pools must fit the largest tensor selected anywhere in the group, with
-page padding for storage IO and dtype alignment for GPU storage. The final pool
-reserves space for two such tensors (three with `NETWORK_FIRST`) plus at
-least one shared alignment unit.
+Adjacent tensors in one file with identical target ranks can share an IO task,
+GPU copy and NCCL transfer. The iterator still yields each tensor separately.
+Explicit pool sizes limit fusion. Both pools must fit the largest resulting
+task, including page padding for IO and 16 B alignment for GPU storage.
+The final pool reserves space for two such tasks (three with `NETWORK_FIRST`)
+plus at least one shared alignment unit.
 Staging capacity must be a positive multiple of the page size, and device
 capacity a multiple of 16 B. Empty payloads default to one staging page and
 one device alignment unit per reserved region plus one shared unit. Explicit
@@ -326,7 +328,9 @@ works offline and can open other sessions. Without `-o`, both `viewer.html`
 and `trace.ittrace` are written to the session directory. An existing
 `-o timeline.html` command creates `timeline.html` and `timeline.ittrace`.
 
-The viewer reads the tensor index on open and loads event lanes, pages and
+Each fused task appears once under its first tensor's name with a `(fused ×N)`
+suffix. Search by any member name and click the row to inspect all members.
+The viewer reads the task index on open and loads event lanes, pages and
 details as needed. For large sessions, allow scratch space alongside the
 output for temporary event partitions, roughly the size of the input logs.
 
@@ -340,7 +344,7 @@ show READY and WRITTEN messages between peers. Each control lane shows TX above 
 Select any combination of ranks and operations to compare them on a shared
 time axis. On either timeline, swipe horizontally with two fingers to pan,
 pinch to zoom around the pointer, or drag to expand a range. Double-click
-to reset. The tensor list shows only tensors whose first event for the
+to reset. The task list shows only tasks whose first event for the
 selected ranks and operations starts in the visible time range. The overview
 also includes work already in progress.
 
@@ -348,12 +352,12 @@ Use **Only** to isolate one item, then check others to add them.
 The **NCCL** checkbox toggles both directions. Hover over **IO** to see
 each rank's in-flight chunk count and configured depth. **In staging** and
 **On device** track buffer occupancy from allocation to release. Hover to
-see tensor counts, payload bytes and allocated bytes including padding.
-**Ready** marks when the tensor can be used. Click a tensor to inspect its
+see task counts, payload bytes and allocated bytes including padding.
+**Ready** marks when the tensor can be used. Click a task to inspect its
 filename, chunks, transfers and the physical ranks behind each message.
 
 Hover over an IO, GPU copy or NCCL bar to see effective bandwidth in GB/s.
-Tensor IO uses the payload size and the time from the first submission to
+Task IO uses the payload size and the time from the first submission to
 the last completion. GPU bars use the bytes and GPU time of each operation.
 
 **HostRegister** and **WindowRegister** show each rank's CPU time inside

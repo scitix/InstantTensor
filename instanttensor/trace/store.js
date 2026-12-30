@@ -46,13 +46,16 @@ class TraceStore {
         if(offset+length!==this.file.size)throw Error('Truncated or invalid .ittrace file.');
         const info=this.info=await this.read([offset,length]);
         this.lanes=info.lanes;
+        let tensorCount=info.count;
         for(const block of info.index) {
-            for(const [id,name,owner,size,stage,padded,start,stop,msn] of await this.read(block))
-                this.rows.push({id,name,owner,size,stage,padded,start,stop,msn:msn??Infinity});
+            for(const [id,name,owner,size,stage,padded,start,stop,msn,aliases] of await this.read(block)) {
+                if(aliases)tensorCount+=aliases.length;
+                this.rows.push({id,name,owner,size,stage,padded,start,stop,msn:msn??Infinity,aliases});
+            }
         }
         if(this.rows.length!==info.count||!info.ranks.length)throw Error('Invalid session index.');
         const {index,pages,details,lanes,...summary}=info;
-        return {...summary,channels:Object.keys(lanes),names:this.rows.map(r=>r.name)};
+        return {...summary,tensorCount,channels:Object.keys(lanes),names:this.rows.map(r=>r.name)};
     }
 
     async rowBlock(blocks,i) {
@@ -103,7 +106,8 @@ class TraceStore {
         for(let i=0;i<n;i++) {
             const row=this.rows[i];
             if(owner!==''&&row.owner!==+owner)continue;
-            if(query&&!row.name.toLowerCase().includes(query)&&String(row.id)!==query)continue;
+            if(query&&!row.name.toLowerCase().includes(query)&&String(row.id)!==query&&
+               !row.aliases?.some(name=>name.toLowerCase().includes(query)))continue;
             if(all) {
                 starts[i]=row.start;
                 stops[i]=row.stop;

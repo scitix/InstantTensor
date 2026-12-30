@@ -10,12 +10,27 @@ storage reads, GPU operations, scheduling and completion tracking.
 All ranks have identical file layouts and metadata. During preparation,
 Python negotiates the transfer backend and policy, checks that all ranks have the same
 tensor count, then gathers their selection masks. Masks can differ across
-ranks. Each tensor gets a sorted list of target ranks. Global size statistics
-count the selected union once when sizing the pools.
+ranks. Each tensor gets a sorted list of target ranks. All ranks plan the same
+IO tasks in file-offset order before sizing the pools or assigning work.
+
+A task can fuse adjacent tensors in one file with identical nonempty target
+lists. Each member must start at a multiple of 16 bytes relative to the
+task's start, so all device views stay aligned without inserting padding.
+The first pass accumulates small tensors until the task reaches `chunk_size`.
+A second pass joins short remainders to the preceding task when possible,
+otherwise to the next one. A neighbor may be a large tensor. Two tasks that
+both reach `chunk_size` stay separate.
+
+The fusion limit is `max(largest selected tensor, 3 * chunk_size)` bytes.
+Each join must also fit the staging pool with page padding and leave room
+in the device pool for all reserved regions and one shared alignment unit.
+Explicit pool sizes constrain the plan in place of the default budgets.
+Pool sizing counts each selected task once.
 
 Immediately before constructing the native loader, Python checks the page
-size, resolved pool sizes, aligned maximum tensor size, IO configuration,
-transfer backend, transfer policy and a SHA-256 digest of the tensor file ranges.
+size, resolved pool sizes, aligned maximum IO task size, IO configuration,
+transfer backend, transfer policy and a SHA-256 digest of the tensor file ranges
+and task member counts.
 With `load_now=False`, this final check runs on context entry.
 
 The internal `distributed_metadata_read` flag defaults to `False`: each rank
@@ -30,52 +45,52 @@ this divisor instead of the global group size.
 
 Rank zero owns the tensor task pool and answers all tensor claims. It
 compares two greedy preassignment strategies. The first
-considers tensors by descending size; the second by ascending target-rank
-count, then descending size. Each assigns the tensor to its least-loaded target
+considers tasks by descending size. The second sorts by ascending target-rank
+count, then descending size. Each assigns the task to its least-loaded target
 rank by assigned bytes, breaking load ties by rank ID. The plan with the lower
 maximum rank load wins, with the first strategy winning ties. Debug output
 reports the selected strategy and both maximum loads.
 
-After selecting a preassignment plan, the task pool groups tensors by exact size
+After selecting a preassignment plan, the task pool groups tasks by exact size
 and identical target-rank lists. Within each group, files are ordered by
-descending tensor count and ranks by descending assigned count, breaking ties
+descending task count and ranks by descending assigned count, breaking ties
 by file/rank ID. File blocks are distributed round-robin across these ranks,
 removing a rank once its original quota is filled. The cursor continues across
-files. This preserves every rank's assigned bytes and per-group tensor count.
+files. This preserves every rank's assigned bytes and per-group task count.
 
 Each rank first consumes its own preassigned list, skipping stolen tasks.
-The task pool indexes unclaimed tensors by their position in the global
-order. A reverse index from tensor ID to map iterator lets a claim remove
+The task pool indexes unclaimed tasks by their position in the global
+order. A reverse index from task ID to map iterator lets a claim remove
 the task immediately. Each rank resumes stealing at its own numeric position
 using `lower_bound`, even if another rank has claimed the next task. Tasks
 ineligible for the requester remain available to other ranks.
 
 The task pool interleaves each preassigned list separately and the global
 order once, before filtering by requesting rank. Within each descending
-power-of-two size bucket `[2^k, 2^(k+1))`, a file with n tensors contributes
+power-of-two size bucket `[2^k, 2^(k+1))`, a file with n tasks contributes
 them at relative positions `(i + 0.5) / n` for zero-based i. File index breaks
-ties. Zero-byte tensors have their own bucket. Each file retains descending
-size order and tensor-ID order for ties.
+ties. Zero-byte tasks have their own bucket. Each file retains descending
+size order and task-ID order for ties.
 
 Each IO thread reports its free staging bytes in the claim request. The
 task pool computes the batch budget once per request as
 `min(free staging bytes, max(remaining preassigned bytes / 8, 128 MiB))`.
-Remaining bytes count unclaimed tensor payloads on the original owner's
+Remaining bytes count unclaimed task payloads on the original owner's
 list. A steal reduces that owner's remaining load. Once the list is exhausted,
 or when preassignment is disabled, the limit is 128 MiB.
 
-The task pool charges the page-aligned staging footprint of each tensor
-against the budget, including one page for an empty tensor.
-If eligible work remains, the first tensor is always granted, even with a
-zero budget. The batch stops before the next tensor that would exceed the
+The task pool charges the page-aligned staging footprint of each task
+against the budget, including one page for an empty task.
+If eligible work remains, the first task is always granted, even with a
+zero budget. The batch stops before the next task that would exceed the
 budget, preserving the scheduling order. An empty response signals exhaustion.
 
 Each rank has at most one outstanding claim. IO requests the next batch
-as soon as it allocates the last tensor in the current batch, then dequeues
-the reply when it needs another tensor. It reserves staging in claim order
-only when it can submit the first chunk. If the next tensor cannot fit in
-a contiguous range, IO keeps submitting chunks for tensors that already
-have staging. Empty tensors skip the read and complete on allocation.
+as soon as it allocates the last task in the current batch, then dequeues
+the reply when it needs another task. It reserves staging in claim order
+only when it can submit the first chunk. If the next task cannot fit in
+a contiguous range, IO keeps submitting chunks for tasks that already
+have staging. Empty tasks skip the read and complete on allocation.
 
 For comparisons, `INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY=SIZE` disables
 preassignment and uses descending size buckets for eligible tasks.
@@ -91,12 +106,14 @@ redistribution and file rotation in all task lists. Tasks then retain strict siz
 ordering within each section and target-count priority where applicable.
 No file interleaving is performed before or during preassignment.
 
-At the Python/C++ boundary, file ranges and target ranks become one `TensorInfo`
-per tensor, with `file_index`, `file_offset`, `size`, and `target_ranks` fields.
+At the Python/C++ boundary, each `IOTask` carries a file range, target ranks
+and the sizes of any fused members. The native scheduler, control messages
+and trace events use the task index in their `tensor_id` fields. User delivery
+and release use the original tensor IDs.
 Control messages use named fields internally. Each TCP record starts with
 nine native-endian int64 values, as defined in `pipeline/control.hpp`.
 A claim request carries its byte budget. A response sets `tensor_id` to
-`-1` and carries the batch count in the header. All tensor IDs follow as
+`-1` and carries the batch count in the header. All task IDs follow as
 consecutive int64 values. A zero count ends the stream of claims for that
 rank and has no payload. All ranks must use the same message format.
 
@@ -106,8 +123,8 @@ rank and has no payload. All ranks must use the same message format.
 flowchart LR
     Python -->|next / release / close| Loader
     IO -->|claim byte budget| Loader
-    Loader -->|batch of tensor IDs| IO
-    IO -->|whole tensor read| CUDA[CUDA manager]
+    Loader -->|batch of task IDs| IO
+    IO -->|whole task read| CUDA[CUDA manager]
     CUDA -->|copy job| H2D[H2D / D2D worker]
     IO -->|host registration request| H2D
     H2D -->|staging release| IO
@@ -204,12 +221,12 @@ queues records in order while connecting and during partial writes. After the
 handshake, control traffic uses the socket in one direction only. The reverse
 direction opens independently on first use. When tracing is enabled, the TCP
 worker records each control header once in the loader's `Recorder`. Assignment
-events record the position of each tensor in its batch. Version 2 traces
+events record the position of each task in its batch. Version 2 traces
 include both data endpoints in coordinator events so that two sends of
-one tensor can be distinguished even when the control recipient is the
+one task can be distinguished even when the control recipient is the
 same MSN manager. The viewer also reads version 1 traces. The trace viewer
 matches requests and responses to batches in assignment order per rank,
-so every tensor in a batch shares the same request and response times.
+so every task in a batch shares the same request and response times.
 After the worker joins, `take_trace()` exports the records as JSON
 arrays alongside the other pipeline events.
 
@@ -219,8 +236,14 @@ block a producer on an unconsumed result, so releases and close can keep moving.
 
 ## Offline trace archive
 
+A fused task occupies one row under its first tensor's name with a
+`(fused ×N)` suffix. Rank zero records the members' original IDs, names and
+byte sizes for the detail view. The index includes every member name for
+search. The user interval spans the first delivery through the last release
+on each rank. Residency counts tasks, and bandwidth counts each operation once.
+
 `python -m instanttensor.trace` reads version 1 or 2 rank logs. Above 32 MiB
-of input it partitions events by tensor ID in a temporary directory. A claim
+of input it partitions events by task ID in a temporary directory. A claim
 can span partitions. Each receives the corresponding control records and
 starts its local assignment positions at zero. The same join handles both
 the small session and each large-session partition.
@@ -230,16 +253,16 @@ It contains the magic `ITTRACE\0`, format version, absolute offset and
 compressed length of the gzip JSON directory at the end of the file.
 Each directory entry identifies an independent gzip stream by absolute
 offset, compressed length and decoded length. Page and detail entries also
-start with the first dense row index. Original tensor IDs can have gaps.
+start with the first dense row index. Task IDs can have gaps.
 
-* The JSON tensor index holds names, IDs, owners, byte sizes and timing
+* The JSON task index holds names, IDs, owners, byte sizes and timing
   bounds. Page blocks contain timeline events and control arrows. Detail
   blocks hold IO, GPU and control records for inspection.
 * Rank and operation blocks contain little-endian float64 tuples of row
   index, start, stop and event value. Control markers use signed message
   IDs to distinguish TX and RX. Chunk intervals track IO depth separately.
   Host and window registration lanes store the buffer offset in place of
-  the tensor index and the registered byte count in the value field. These
+  the row index and the registered byte count in the value field. These
   calls have no tensor owner and are emitted once per session across batches.
   Bandwidth blocks store contributions to fixed 10 ms windows.
 * The offline viewer embeds the worker and rendering code. The worker's
@@ -278,18 +301,18 @@ CUFILE and FGDS use GPU staging memory and skip host registration.
 
 The final GPU pool consists of b0, b1, an additional b2 for `NETWORK_FIRST`,
 and shared capacity. Each reserved region
-fits the largest selected tensor, rounded up to 16 bytes. Best-fit allocation
+fits the largest selected task, rounded up to 16 bytes. Best-fit allocation
 splits free ranges and coalesces adjacent releases. Shared space may supplement
 any phase. A phase never borrows another phase's reserved capacity.
-The aligned value is named `aligned_maximum_tensor_size` in Python and C++;
+The aligned value is named `aligned_max_io_task_size` in Python and C++.
 `IOContext.staging_size` describes only the staging pool.
 
-Let M be the largest selected tensor and Q the byte-weighted 90th-percentile
+Let M be the largest selected task size and Q the byte-weighted 90th-percentile
 size. Q is the first size in ascending order whose cumulative bytes reach 90%
 of the total. The default staging target is
 `max(staging_minimum, min(max(Q, chunk_size) * io_depth, per_rank_cap))`,
 rounded up to a page. The per-rank cap is `40 GiB // max_local_world_size`
-rounded down to a page. The largest page-aligned tensor interval determines
+rounded down to a page. The largest page-aligned task interval determines
 the minimum, which can exceed this cap. Explicit sizes can also exceed the
 cap. The negotiated staging budget remains a hard limit in both cases.
 
@@ -307,14 +330,17 @@ Defaults round budgets down to complete alignment units. Explicit sizes must
 satisfy these constraints. Empty payloads default to one staging page and
 `phase_count + 1` device alignment units. Allocation rounds each request up to at least one
 alignment unit, so every free range starts and ends at an aligned offset.
-Empty tensors keep zero read and transfer sizes.
+Empty tasks keep zero read and transfer sizes.
 
 ## Storage IO and copies
 
-Each tensor receives the full interval from `align_down(file_offset, page_size)`
-to `align_up(file_offset + tensor_bytes, page_size)` in staging. Adjacent tensors
-are not merged. Each `Chunk` stores two lengths. `aligned_size` is the
-page-aligned staging extent, at most `chunk_size`. `logical_size` is that
+Each nonempty task receives the full interval from `align_down(file_offset, page_size)`
+to `align_up(file_offset + task_bytes, page_size)` in staging. IO splits this
+extent into reads of `chunk_size` bytes. A final remainder strictly smaller
+than half a chunk joins the preceding read if the result fits within 1 GiB.
+
+Each `Chunk` stores two lengths. `aligned_size` is the page-aligned read
+extent. `logical_size` is that
 extent clipped at EOF. Both start at the same page-aligned file offset.
 AIO, io_uring and FGDS request the aligned extent. MMAP and cuFile use
 the logical length. All backends require only `logical_size` bytes to
@@ -326,14 +352,14 @@ staging offset and read progress. Submissions and completions use
 the same `slot_id` through retries. Reusing a slot after a complete logical
 read resets its progress to zero.
 
-The IO thread interleaves chunk submissions for up to 8 tensors per rank
-(`Loader::max_submitting_tensors`). Retries take priority. For each free
-slot, IO selects the tensor with the fewest submitted but unfinished chunks.
-Ties favor earlier claims. A new tensor starts at zero and can join when
+The IO thread interleaves chunk submissions for up to 8 IO tasks per rank
+(`Loader::max_submitting_io_tasks`). Retries take priority. For each free
+slot, IO selects the task with the fewest submitted but unfinished chunks.
+Ties favor earlier claims. A new task starts at zero and can join when
 there is room and no existing candidate has zero outstanding chunks.
 
-Submitting the last chunk frees the tensor's place in the submission order.
-Its reads still occupy slots until completion, so more than 8 tensors can
+Submitting the last chunk frees the task's place in the submission order.
+Its reads still occupy slots until completion, so more than 8 tasks can
 have reads in flight when `io_depth` allows it.
 
 The IO thread polls for any completion immediately after each submission
@@ -356,7 +382,7 @@ become errors. Temporary completion failures retry the same slot. cuFile's
 synchronous worker handles partial reads; FGDS similarly retries aligned tails.
 
 The IO worker retains `aligned_staging_offset` for reads and reclamation.
-After the whole tensor is ready, it adds the tensor's offset within the first
+After the whole task is ready, it adds the task's offset within the first
 file page and passes the result as `StagingCopyTask::logical_staging_offset`.
 
 The copy worker starts H2D/D2D at that offset and slices the payload into
@@ -368,14 +394,14 @@ finished reading it.
 
 ## Forwarding and transfer backends
 
-### Per-tensor forwarding
+### Per-task forwarding
 
 Python reads `INSTANTTENSOR_EXP_TRANSFER_POLICY` during preparation and
 checks agreement across ranks before sizing the device pool. The default
 is `MEMORY_FIRST`. Both Python and C++ use the native
 `reserved_buffer_count(policy)` to size the reserved regions.
 
-The device manager derives each tensor's route from its actual storage reader,
+The device manager derives each task's route from its actual storage reader,
 target ranks and the group-wide node mapping. A rank's local index counts
 earlier group ranks on its node. Logical rank is
 `local_rank * node_count + node_id`. On a single node this gives the
@@ -427,7 +453,7 @@ Sends and receives share one local MSN sequence. The device manager queues
 every contiguous run of grants and holds later grants until gaps close. The
 P2P worker enqueues up to two operations on one CUDA stream in local MSN
 order. It checks events in FIFO order and reports each completion separately.
-Only then may the manager release a send reference or deliver a received tensor.
+Only then may the manager release a send reference or deliver the members of a received task.
 
 Each rank follows the same global order restricted to its own transfers, so
 ordering dependencies cannot form a cycle. Disjoint endpoint pairs may proceed
@@ -464,13 +490,13 @@ during open.
 1. The sender issues `TRANSFER_REQUEST` once its tensor is ready.
 2. The receiver reserves a slot and replies with `TRANSFER_READY` and its byte offset.
 3. The sender queues each put immediately as READY arrives and assigns a
-   sequence number per destination in put submission order. Empty tensors use
+   sequence number per destination in put submission order. Empty tasks use
    `ncclSignal` in place of `ncclPutSignal`. After CUDA event completion the
    sender releases its forwarding reference and sends `TRANSFER_WRITTEN`
    carrying that sequence number.
 4. The receiver buffers out-of-order WRITTEN notifications per source so
    waits follow the sender's put order. After
-   `ncclWaitSignal` completes on the GPU, it delivers or forwards the tensor.
+   `ncclWaitSignal` completes on the GPU, it delivers or forwards the task.
 
 One worker submits both directions on separate streams with two operations
 in flight per stream. The current NCCL implementation serializes these
@@ -487,9 +513,10 @@ With `copy=False`, Python yields a view and waits for the stream current at
 delivery when the iterator advances or the context closes. Callers must
 finish reads on other streams by then. Writing to the view can corrupt data
 being forwarded to other ranks. The native allocator reclaims storage only
-after both local use and downstream forwarding complete.
+after all members have been released and all downstream sends have completed.
+A fused task shares one allocation and one transfer per forwarding edge.
 
-`tensors()` uses readiness order. Key enumeration uses file-offset order
+`tensors()` yields tasks in readiness order and their members in file order. Key enumeration uses file-offset order
 and includes unselected tensors.
 
 Closing early stops user delivery, releases local references to discarded ready

@@ -66,26 +66,33 @@ PYBIND11_MODULE(_C, m) {
     py::class_<Loader>(m, "Loader", py::release_gil_before_calling_cpp_dtor{})
         .def(py::init([](const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
                         size_t communicator, size_t staging_size, size_t device_buffer_size,
-                        size_t aligned_maximum_tensor_size, size_t chunk_size, size_t io_depth,
+                        size_t aligned_max_io_task_size, size_t chunk_size, size_t io_depth,
                         int backend,
-                        const vector<std::tuple<size_t, size_t, size_t>>& tensor_ranges,
-                        vector<vector<int>> tensor_target_ranks, bool trace_enabled, int transfer_backend, int transfer_policy,
+                        vector<std::tuple<size_t, size_t, vector<size_t>>> task_ranges,
+                        vector<vector<int>> task_targets, bool trace_enabled, int transfer_backend, int transfer_policy,
                         int listener_fd, int64_t magic, vector<instanttensor::TCPEndpoint> endpoints,
                         std::function<void()> abort) {
             if (node_id_by_rank.size() > 1 && listener_fd < 0) throw std::invalid_argument("Missing TCP listener");
             instanttensor::TCPBootstrap tcp{listener_fd, magic, std::move(endpoints), std::move(abort)};
-            if (tensor_ranges.size() != tensor_target_ranks.size())
-                throw std::invalid_argument("tensor ranges and target ranks must have the same length");
-            vector<instanttensor::TensorInfo> tensors;
-            tensors.reserve(tensor_ranges.size());
-            for (size_t tensor_id = 0; tensor_id < tensor_ranges.size(); ++tensor_id) {
-                const auto &[file_index, file_offset, tensor_size] = tensor_ranges[tensor_id];
-                tensors.push_back({file_index, file_offset, tensor_size,
-                                   std::move(tensor_target_ranks[tensor_id])});
+            if (task_ranges.size() != task_targets.size())
+                throw std::invalid_argument("IO tasks and target ranks must have the same length");
+            vector<instanttensor::IOTask> tasks;
+            tasks.reserve(task_ranges.size());
+            for (size_t i = 0; i < task_ranges.size(); ++i) {
+                auto &[file_index, file_offset, sizes] = task_ranges[i];
+                if (sizes.empty()) throw std::invalid_argument("empty IO task");
+                size_t total = 0;
+                for (size_t size : sizes) {
+                    if (total % instanttensor::TENSOR_ALIGNMENT)
+                        throw std::invalid_argument("unaligned tensor within IO task");
+                    total += size;
+                }
+                tasks.push_back({file_index, file_offset, total, std::move(task_targets[i])});
+                if (sizes.size() > 1) tasks.back().member_sizes = std::move(sizes);
             }
             return std::make_unique<Loader>(filenames, device, rank, std::move(node_id_by_rank), communicator,
-                staging_size, device_buffer_size, aligned_maximum_tensor_size,
-                chunk_size, io_depth, backend, std::move(tensors), trace_enabled,
+                staging_size, device_buffer_size, aligned_max_io_task_size,
+                chunk_size, io_depth, backend, std::move(tasks), trace_enabled,
                 static_cast<instanttensor::TransferBackend>(transfer_backend),
                 static_cast<instanttensor::TransferPolicy>(transfer_policy), std::move(tcp));
         }), py::call_guard<py::gil_scoped_release>())

@@ -35,6 +35,27 @@ class TraceSession:
         try:
             directory = self.directory / self.session
             target = directory / f'rank_{loader.rank}.json'
+            # Native events use dense IO task IDs. Members are delivered in
+            # file order, so each task has one continuous consumption interval.
+            tasks, members, task_by_tensor = [], {}, []
+            for task_id, task in enumerate(loader.io_tasks):
+                name = loader.ordered_tensor_metadatas[task.first_tensor_id][0]
+                if task.tensor_count > 1:
+                    name += f' (fused ×{task.tensor_count})'
+                    # All ranks share the same plan. Store its member list once.
+                    if loader.rank == 0:
+                        members[task_id] = [
+                            [i, loader.ordered_tensor_metadatas[i][0], loader.tensor_ranges[i][2]]
+                            for i in task.members()]
+                tasks.append([name, task.size])
+                task_by_tensor.extend([task_id] * task.tensor_count)
+            users = []
+            for tensor_id, start, resumed, released in self.users:
+                task_id = task_by_tensor[tensor_id]
+                if users and users[-1][0] == task_id:
+                    users[-1][2:] = [resumed, released]
+                else:
+                    users.append([task_id, start, resumed, released])
             record = {
                 'version': 2, 'session': self.session, 'rank': loader.rank,
                 'world_size': loader.world_size, 'host': socket.gethostname(),
@@ -49,10 +70,10 @@ class TraceSession:
                     'device_buffer_size': loader.device_buffer_size, 'copy': loader.copy,
                 },
                 'filenames': [Path(path).name for path in loader.filename],
-                'tensor_files': [file_index for file_index, _, _ in loader.tensor_ranges],
-                'tensors': [[name, size] for (name, _), (_, _, size) in
-                            zip(loader.ordered_tensor_metadatas, loader.tensor_ranges)],
-                'users': self.users,
+                'tensor_files': [task.file_index for task in loader.io_tasks],
+                'tensors': tasks,
+                'members': members,
+                'users': users,
                 **loader.loader_handle.take_trace(),
             }
             directory.mkdir(parents=True, exist_ok=True)

@@ -166,14 +166,15 @@ footer { margin:18px 0 36px; overflow-wrap:anywhere }
 <details class="panel pad note"><summary>Configuration and timing details</summary>
 <div id="config"></div>
 <p>Times are in milliseconds relative to the earliest trace start, after metadata preparation and communicator setup.
-With all operations selected, the overview counts local tensors from staging allocation and remote tensors from receive allocation until the loader releases device memory.
+Each row represents one IO task. A fused task contains adjacent tensors that share a buffer and transfer route.
+With all operations selected, the overview counts local tasks from staging allocation and remote tasks from receive allocation until the loader releases device memory.
 <b>In staging</b> and <b>On device</b> track buffer space from allocation to release. <b>Ready</b> marks when the tensor can be used.
 Payload sums tensor sizes. Allocated includes alignment padding and the minimum allocation for empty tensors.</p>
 <p>IO depth counts in-flight chunks on each rank from first submission until the loader observes completion, including retries.
-The bars below the curve show each tensor's full IO span. Synchronous backends also show worker execution in the chunk details.</p>
+The bars below the curve show each task's full IO span. Synchronous backends also show worker execution in the chunk details.</p>
 <p>GPU intervals use timing events on the operation stream. Their position on the host clock is estimated from submission and completion bounds.
 NCCL intervals include waits for peers. Control timestamps mark the send interval and complete record reception, or local routing and dispatch.
-The task pool manager assigns tensors on rank 0. Two-sided transfers use the last rank as the MSN manager.
+The task pool manager assigns tasks on rank 0. Two-sided transfers use the last rank as the MSN manager.
 One-sided transfers use a FIFO sequence per directed peer pair. WRITTEN follows put completion and enables the matching wait.
 Each control lane shows outgoing messages above incoming messages. Arrows connect the two endpoints, including local exchanges.</p>
 <p>User consumption runs from the iterator yield until iteration resumes or the loader closes, including stream synchronization for borrowed views.
@@ -182,14 +183,14 @@ With copy=True the loader can release its buffer before user consumption. Shaded
 <section class="panel">
 <div id="filters">
 <div class="row between pad"><div class="row">
-<h2>Tensors</h2><span id="count" title="Tensors whose first selected event starts in the visible time range"></span>
+<h2>IO tasks</h2><span id="count" title="Tasks whose first selected event starts in the visible time range"></span>
 <button id="rank" popovertarget="rankChoices" aria-label="Filter ranks and managers"></button>
 <div id="rankChoices" class="picker" popover aria-label="Ranks and managers"></div>
 <button id="channel" popovertarget="channelChoices" aria-label="Filter operations"></button>
 <div id="channelChoices" class="picker" popover aria-label="Operations"></div>
-<input id="search" type="search" placeholder="Name or ID" aria-label="Filter by name or ID">
+<input id="search" type="search" placeholder="Name or task ID" aria-label="Filter by tensor name or task ID">
 <select id="owner" aria-label="Filter by source"><option value="">All sources</option></select>
-<select id="sort" aria-label="Sort by"><option value="start">Start time</option><option value="id">Tensor ID</option><option value="duration">Longest first</option><option value="msn">Global MSN</option></select>
+<select id="sort" aria-label="Sort by"><option value="start">Start time</option><option value="id">Task ID</option><option value="duration">Longest first</option><option value="msn">Global MSN</option></select>
 </div><div class="row"><output id="window" aria-label="Visible time range"></output>
 <button id="left" title="Pan left">←</button><button id="out" title="Zoom out">−</button><button id="in" title="Zoom in from the start of the visible range">+</button><button id="right" title="Pan right">→</button><button id="fit">Fit</button><button id="reset">Reset</button></div></div>
 <div id="legendRow" class="row between">
@@ -204,7 +205,7 @@ With copy=True the loader can release its buffer before user consumption. Shaded
      title="Drag to resize the tensor column. Double-click to reset."></div></div>
 </div>
 <div id="body"><div id="rows"></div><div id="rowBrush" hidden></div><div class="divider" aria-hidden="true"></div></div>
-<div class="pad"><small>Click a tensor to inspect its events. Both timelines use the same pan and zoom gestures.</small></div>
+<div class="pad"><small>Click a task to inspect its tensors and events. Both timelines use the same pan and zoom gestures.</small></div>
 </section>
 <footer id="session" class="note"></footer>
 </main>
@@ -392,7 +393,8 @@ const operationOptions=new Map([...channelNames].filter(([k])=>laneOrder.some(r=
 const selectedRanks=picker('rank','Ranks',roleOptions);
 const selectedOps=picker('channel','Operations',operationOptions);
 $('session').textContent = 'Session '+data.session;
-$('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+' · '+data.count+' tensors';
+$('info').textContent = ranks.length+(ranks.length===1?' rank · ':' ranks · ')+data.ranks[0].backend+
+    ' · '+data.tensorCount+' tensors'+(data.count===data.tensorCount?'':' · '+data.count+' IO tasks');
 $('metrics').innerHTML = metric('Unique payload', bytes(data.totalBytes))+
     metric('Transfers',data.transfers)+
     metric('Session span',fmt(maxTime,2)+' ms');
@@ -461,8 +463,8 @@ function overviewLabel() {
     const metrics=[];
     if(overviewTracks.some(t=>t.hasRate))metrics.push(windowMs+' ms bandwidth');
     if(showIO)metrics.push('IO depth');
-    if(memory.length)metrics.push('live tensor counts and bytes');
-    let hint=metrics.length?'Hover for '+metrics.join(', ')+'.':'Each bar is an event. Click to inspect a tensor.';
+    if(memory.length)metrics.push('live task counts and bytes');
+    let hint=metrics.length?'Hover for '+metrics.join(', ')+'.':'Each bar is an event. Click to inspect a task.';
     if(memory.length)hint+=memory.every(t=>t.hasAllocation)?' Allocated bytes include padding.':' Older traces without alignment data show payload bytes.';
     $('hint').textContent=hint;
     if(overviewTracks.length>1)$('stats').textContent=overviewTracks.length+' lanes · '+(memory.length||showIO?'Session peaks and coverage':'Session coverage per lane');
@@ -540,7 +542,7 @@ async function renderRows() {
         html+='<div class="item" tabindex="0" role="button" data-id="'+index+'"><div class="name" title="'+escapeHTML(row.name)+
             '"><b><bdi>'+escapeHTML(row.name)+'</bdi></b><span>'+right+'</span></div><svg style="height:'+h+'px">'+g+'</svg></div>';
     }
-    $('rows').innerHTML=(html||'<p class="pad note">No matching tensors start in this time range.</p>')+'<div id="cursor" hidden></div>';
+    $('rows').innerHTML=(html||'<p class="pad note">No matching tasks start in this time range.</p>')+'<div id="cursor" hidden></div>';
 }
 function layout() {
     width=$('axis').clientWidth;
@@ -675,6 +677,7 @@ function inspect(row) {
     }
     let html='<p class="note">All timestamps in ms · assignment observed at '+fmt(row.assigned,5)+
         ' · staging offset '+escapeHTML(row.offset)+' B · padded read '+escapeHTML(row.padded)+' B</p>';
+    if(row.members)html+='<h3>Fused tensors</h3>'+table(['Tensor ID','Name','Bytes'],row.members);
     html+='<h3>Lifecycle</h3>'+diagram([...controls,...operations],row.messages);
     html+=controlFlow(row);
     const section=(title,headers,rows)=>{
@@ -900,7 +903,7 @@ for(const id of ['overview','overviewTicks','axis','rows']) {
             const total=n=>n.toLocaleString('en-US')+' B'+(n>=1024?' ('+bytes(n)+')':'');
             const name=tip?'\n'+tip:'';
             if(track.op==='io')return hint(e,stamp+' · IO depth '+ioDepth(track.rank,count)+name);
-            hint(e,stamp+' · '+channelNames.get(track.op)+' · '+count+(count===1?' tensor':' tensors')+
+            hint(e,stamp+' · '+channelNames.get(track.op)+' · '+count+(count===1?' task':' tasks')+
                 '\nPayload · '+total(payload)+(track.hasAllocation?'\nAllocated · '+total(allocated):'')+name);
         } else hint(e,e.target.dataset.tip||fmt(t,4)+' ms');
     };

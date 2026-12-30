@@ -86,6 +86,9 @@ def join_ranks(ranks):
         if index not in rows:
             name, size = ranks[0]['tensors'][index]
             rows[index] = dict(id=index, name=name, size=size, events=[], reads=[], gpu=[], messages=[])
+            members = ranks[0].get('members', {}).get(str(index))
+            if members:
+                rows[index]['members'] = members
         return rows[index]
 
     # Each rank has one outstanding claim at a time. Its assignment order

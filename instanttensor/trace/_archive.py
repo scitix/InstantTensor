@@ -77,6 +77,8 @@ class ArchiveWriter:
         msn = next((op['msn'] for op in row['gpu'] if 'msn' in op), None)
         self.index.append([row['id'], row['name'], row.get('owner'), row['size'], row.get('stage'),
                            row.get('padded'), row['events'][0][2], row['end'], msn])
+        if 'members' in row:
+            self.index[-1].append([name for _, name, _ in row['members'][1:]])
         links = [[m['sender'], m['receiver'], m['tx'], m['rx']] for m in row['messages']]
         page = encode([row['events'], links])
         detail = encode({k: v for k, v in row.items() if k not in ('events', 'bandwidth', 'name')})
