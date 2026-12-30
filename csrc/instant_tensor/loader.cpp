@@ -796,7 +796,6 @@ void Loader::run_device_manager() {
     };
     auto deliver_and_forward_tensor = [&](size_t tensor_id) {
         auto &tensor_state = device_tensors.at(tensor_id);
-        if (this->recorder) this->recorder->device.mark("ready", tensor_id);
         ++delivered_task_count;
         const auto &fused = this->fused_tensors[tensor_id];
         if (!this->user_close_requested) {

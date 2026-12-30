@@ -187,13 +187,10 @@ def join_ranks(ranks):
         allocated = {}
         transfers = {}
         for kind, index, timestamp, _, x, y, _ in record['device']:
-            row = tensor(index)
             if kind == 'device':
                 allocated[index] = ms(timestamp)
             elif kind == 'free':
-                row['events'].append([rank, 'device', allocated.pop(index), ms(timestamp)])
-            elif kind == 'ready':
-                row['events'].append([rank, 'ready', ms(timestamp), ms(timestamp)])
+                tensor(index)['events'].append([rank, 'device', allocated.pop(index), ms(timestamp)])
             elif kind in ('send', 'recv', 'put', 'wait'):
                 transfers[x] = (kind, ms(timestamp), y)
         for stream in ('copy', 'transfer'):

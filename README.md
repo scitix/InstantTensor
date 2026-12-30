@@ -356,8 +356,9 @@ The **NCCL** checkbox toggles both directions. Hover over **IO** to see
 each rank's in-flight chunk count and configured depth. **In staging** and
 **On device** track buffer occupancy from allocation to release. Hover to
 see group counts, payload bytes and allocated bytes including padding.
-**Ready** marks when the tensor can be used. Click a group to inspect its
-filename, chunks, transfers and the physical ranks behind each message.
+Each group occupies one row showing staging, IO, GPU copies and the union
+of device residency intervals across selected ranks. Click a group for
+per-rank residency, control messages, NCCL transfers and user consumption.
 
 Hover over an IO, GPU copy or NCCL bar to see effective bandwidth in GB/s.
 IO bandwidth uses the payload size and the time from the first submission to

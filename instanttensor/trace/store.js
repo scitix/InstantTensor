@@ -72,9 +72,9 @@ class TraceStore {
     async page(indices) {
         const result=[];
         for(const i of indices) {
-            const [events,links]=await this.rowBlock(this.info.pages,i);
-            const {id,name,owner}=this.rows[i];
-            result.push({id,name,owner,events,messages:links.map(([sender,receiver,tx,rx])=>({sender,receiver,tx,rx}))});
+            const [events]=await this.rowBlock(this.info.pages,i);
+            const {name,owner}=this.rows[i];
+            result.push({name,owner,events:events.filter(([rank,op])=>this.rowChannels.has(rank+':'+op))});
         }
         return result;
     }
@@ -92,6 +92,7 @@ class TraceStore {
     }
 
     async select({query,owner,channels,all,compact,sort}) {
+        this.rowChannels=new Set(channels);
         const n=this.rows.length;
         const starts=new Float64Array(n).fill(Infinity),stops=new Float64Array(n).fill(-Infinity);
         const durations=new Float64Array(n);
@@ -108,14 +109,15 @@ class TraceStore {
             if(owner!==''&&row.owner!==+owner)continue;
             if(query&&!row.name.toLowerCase().includes(query)&&String(row.id)!==query&&
                !row.aliases?.some(name=>name.toLowerCase().includes(query)))continue;
+            // Overview-only channels still need the search and source filters.
+            mask[i]=1;
             if(all) {
-                starts[i]=row.start;
+                starts[i]=row.stage??row.start;
                 stops[i]=row.stop;
             }
             if(!Number.isFinite(starts[i]))continue;
             if(!compact)durations[i]=stops[i]-starts[i];
             indices.push(i);
-            mask[i]=1;
         }
         this.mask=mask;
         indices.sort((a,b)=>sort==='start'?starts[a]-starts[b]:sort==='duration'?durations[b]-durations[a]:

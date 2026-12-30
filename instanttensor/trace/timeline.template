@@ -102,7 +102,6 @@ body.dragging { outline:4px solid #099b91; outline-offset:-4px }
 .item:hover,.item:focus-visible { background:#eafbfa }
 .name { padding:0 10px 0 13px; display:flex; gap:10px; align-items:center; justify-content:space-between; min-width:0; font:12px/16px ui-monospace,monospace }
 .name b { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; direction:rtl; text-align:left }
-.lane { font-family:system-ui,sans-serif; display:block; line-height:var(--lane-height); text-align:right }
 .name span { color:#587286; font-size:11px; flex-shrink:0 }
 #rows { position:relative }
 #cursor { position:absolute; width:1px; background:#173f6066; inset-block:0; pointer-events:none }
@@ -168,7 +167,7 @@ footer { margin:18px 0 36px; overflow-wrap:anywhere }
 <p>Times are in milliseconds relative to the earliest trace start, after metadata preparation and communicator setup.
 Each row represents a single tensor or a group of adjacent tensors fused for IO, GPU copies and transfers.
 With all operations selected, the overview counts local groups from staging allocation and remote groups from receive allocation until the loader releases device memory.
-<b>In staging</b> and <b>On device</b> track buffer space from allocation to release. <b>Ready</b> marks when the tensor can be used.
+<b>In staging</b> and <b>On device</b> track buffer space from allocation to release.
 Payload sums tensor sizes. Allocated includes alignment padding and the minimum allocation for empty tensors.</p>
 <p>IO depth counts in-flight chunks on each rank from first submission until the loader observes completion, including retries.
 The bars below the curve show each group's full IO span. Synchronous backends also show worker execution in the chunk details.</p>
@@ -205,7 +204,7 @@ With copy=True the loader can release its buffer before user consumption. Shaded
      title="Drag to resize the tensor column. Double-click to reset."></div></div>
 </div>
 <div id="body"><div id="rows"></div><div id="rowBrush" hidden></div><div class="divider" aria-hidden="true"></div></div>
-<div class="pad"><small>Click a group to inspect its tensors and events. Both timelines use the same pan and zoom gestures.</small></div>
+<div class="pad"><small>Click a group for per-rank residency, control messages, NCCL and user consumption. Both timelines use the same pan and zoom gestures.</small></div>
 </section>
 <footer id="session" class="note"></footer>
 </main>
@@ -302,7 +301,7 @@ const kinds = {
     stage:['In staging','#64bdb2'],io:['IO','#008778'],h2d:['H2D','#2074cf'],d2d:['D2D','#2763a0'],
     send:['NCCL send','#7345b6'],recv:['NCCL receive','#9a5ace'],
     put:['NCCL PutSignal','#7345b6'],wait:['NCCL WaitSignal','#9a5ace'],
-    ready:['Ready','#455787'],user:['User consumption','#df6226'],device:['On device','#ad91db'],
+    user:['User consumption','#df6226'],device:['On device','#ad91db'],
     worker:['IO worker','#004e47'],
     tx:['Control TX','#c18700'],rx:['Control RX','#d34376']
 };
@@ -494,10 +493,25 @@ function messageLinks(messages,x,top,height) {
     }
     return links;
 }
+// Only the source has staging, IO and local copies. Device intervals on
+// multiple ranks share one band. Never bridge a gap with no resident copy.
+const rowBands={stage:[1,3],io:[5,5],h2d:[11,5],d2d:[11,5],device:[17,3]};
+function deviceSpans(events) {
+    const spans=[];
+    for(const [rank,kind,start,stop] of events) {
+        if(kind!=='device')continue;
+        const last=spans[spans.length-1];
+        if(last&&start<=last.stop) {
+            last.stop=Math.max(last.stop,stop);
+            last.ranks.push(rank);
+        } else spans.push({start,stop,ranks:[rank]});
+    }
+    return spans;
+}
 async function renderRows() {
-    const oneOp=selectedOps.size===1;
+    const oneOp=selection.rowOps.length===1;
     const compact=oneOp&&selectedRanks.size===1;
-    const size=oneOp?16:25, pages=Math.max(1,Math.ceil(visible.length/pageSize));
+    const h=oneOp?16:21, pages=Math.max(1,Math.ceil(visible.length/pageSize));
     page=Math.min(page,pages-1);
     $('page').max=pages;
     $('page').value=page+1;
@@ -505,44 +519,37 @@ async function renderRows() {
     $('pages').textContent='of '+pages;
     $('prevPage').disabled=!page;
     $('nextPage').disabled=page+1>=pages;
-    $('axisTitle').textContent=compact?'Tensor · ms':'Tensor · lane';
+    $('axisTitle').textContent=compact?'Tensor · ms':'Tensor · source';
     $('axis').innerHTML=ticks(width,lo,hi,20,0).text;
     const x=t=>(t-lo)*width/(hi-lo);
     let html='';
-    $('rows').style.setProperty('--lane-height',size+'px');
     const indices=visible.slice(page*pageSize,(page+1)*pageSize);
     const revision=++pageRevision;
     const rows=await request('page',indices);
     if(!rows||revision!==pageRevision||signal.aborted)return;
     for(const [i,row] of rows.entries()) {
-        const index=indices[i],duration=selection.durations[index];
-        const events=row.events.filter(([r,k])=>selectedRanks.has(r)&&selectedOps.has(channelKind(k)));
-        const activeRanks=new Set(events.map(e=>e[0]));
-        const lanes=laneOrder.filter(r=>activeRanks.has(r));
-        const h=lanes.length*size;
+        const index=indices[i];
         let g=ticks(width,lo,hi,20,h).grid;
-        const bands={stage:[0,2],device:[22,2],user:[16,5],ready:[16,5]};
-        const controlTop=r=>!oneOp&&managers[r]?8:2;
-        for(const e of events) {
-            const [r,k,a,b]=e;
-            if(a>hi||b<lo)continue;
-            const [top,height]=oneOp?[2,12]:channelKind(k)==='control'?[controlTop(r),8]:bands[k]||[10,6];
-            const [dy,bh]=eventBand(k,height);
-            const y=lanes.indexOf(r)*size+top+dy;
-            const begin=Math.max(0,x(a)),finish=Math.min(width,x(b));
-            g+=rect(begin,y,finish-begin,bh,kinds[k][1],eventTip(e));
+        function bar(kind,start,stop,tip) {
+            if(start>hi||stop<lo)return;
+            const [y,height]=oneOp?[2,12]:rowBands[kind];
+            const begin=Math.max(0,x(start)),finish=Math.min(width,x(stop));
+            g+=rect(begin,y,finish-begin,height,kinds[kind][1],tip);
         }
-        if(selectedOps.has('control')&&lanes.length>1) {
-            const links=row.messages.filter(m=>selectedRanks.has(m.sender)&&selectedRanks.has(m.receiver));
-            g+=messageLinks(links,x,r=>lanes.indexOf(r)*size+controlTop(r),oneOp?12:8);
+        for(const e of row.events) {
+            if(e[1]!=='device')bar(e[1],e[2],e[3],eventTip(e));
         }
-        const right=compact?(events.every(e=>e[2]===e[3])?events.length+'×':fmt(duration)):
-            lanes.map(r=>'<span class="lane" title="'+laneName(r)+'">'+(r===row.owner?'● ':'')+
-                laneName(r,labelWidth<225)+'</span>').join('');
+        for(const {start,stop,ranks} of deviceSpans(row.events)) {
+            const label=ranks.map(r=>'R'+r).join(', ');
+            bar('device',start,stop,'On device · '+label+'\n'+fmt(start,5)+' → '+fmt(stop,5)+' ms · '+fmt(stop-start,5)+' ms');
+        }
+        const right=compact?fmt(selection.durations[index]):row.owner==null?'':'R'+row.owner;
         html+='<div class="item" tabindex="0" role="button" data-id="'+index+'"><div class="name" title="'+escapeHTML(row.name)+
             '"><b><bdi>'+escapeHTML(row.name)+'</bdi></b><span>'+right+'</span></div><svg style="height:'+h+'px">'+g+'</svg></div>';
     }
-    $('rows').innerHTML=(html||'<p class="pad note">No matching groups start in this time range.</p>')+'<div id="cursor" hidden></div>';
+    const empty=selection.rowOps.length?'No matching groups start in this time range.':
+        'Select staging, IO, GPU copies or device residency to show rows. Click an event in the overview for details.';
+    $('rows').innerHTML=(html||'<p class="pad note">'+empty+'</p>')+'<div id="cursor" hidden></div>';
 }
 function layout() {
     width=$('axis').clientWidth;
@@ -571,23 +578,20 @@ function renderWindow() {
 async function plot() {
     const rev=++version;
     ++pageRevision;
-    const keysToRead=[...channels].filter(key=>{
-        const [rank,op]=key.split(':');
-        return !isRegistration(op)&&selectedRanks.has(managers[rank]?rank:+rank)&&selectedOps.has(op);
-    });
+    const rowOps=Object.keys(rowBands).filter(op=>selectedOps.has(op)&&
+        ranks.some(r=>selectedRanks.has(r)&&channels.has(r+':'+op)));
+    const rowChannels=ranks.filter(r=>selectedRanks.has(r)).flatMap(r=>rowOps.map(op=>r+':'+op));
+    const compact=rowOps.length===1&&selectedRanks.size===1;
     $('count').textContent='Filtering…';
     const result=await request('select',{query:$('search').value.toLowerCase().trim(),owner:$('owner').value,
-        channels:keysToRead,all:allOps()&&selectedRanks.size===roleOptions.size,
-        compact:selectedOps.size===1&&selectedRanks.size===1,sort:$('sort').value});
+        channels:rowChannels,all:allOps()&&selectedRanks.size===roleOptions.size,
+        compact,sort:$('sort').value});
     if(!result||rev!==version||signal.aborted)return;
-    selection=result;
+    selection={...result,rowOps};
     $('fit').disabled=!selection.indices.length;
     buildOverview();
-    const keys=Object.keys(kinds).filter(k=>selectedOps.has(channelKind(k))&&
-        laneOrder.some(r=>selectedRanks.has(r)&&present.has(r+'-'+channelKind(k))));
-    $('legend').innerHTML=keys.map(k=>'<span><i class="dot" style="background:'+kinds[k][1]+'"></i>'+kinds[k][0]+'</span>').join(' ')+
-        (!keys.length?'':selectedOps.size===1&&selectedRanks.size===1?' · compact view · full event durations in ms':' · ● source rank')+
-        (keys.includes('tx')?' · TX above RX':'');
+    $('legend').innerHTML=rowOps.map(k=>'<span><i class="dot" style="background:'+kinds[k][1]+'"></i>'+kinds[k][0]+'</span>').join(' ')+
+        (compact?' · full event durations in ms':'');
     layout();
 }
 function diagram(lanes,messages=[]) {
@@ -690,11 +694,11 @@ function inspect(row) {
     section('GPU operations',['Stream','Size','Offset / peer',...sequenceHeaders,'Queued','CPU submit','CPU return','GPU start','GPU stop','CPU observed completion','GPU (μs)'],
         row.gpu.map(o=>['R'+o.rank+' · '+kinds[o.kind][0],bytes(o.size),o.peer==null?o.offset:'R'+o.peer,
             ...(oneSided?[o.peer_sequence??'—']:[o.local??'—',o.msn??'—']),...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
-    section('Memory and consumption',['Rank','Device allocated','Ready','Yielded to caller','Iterator resumed','Consumption end','Device released'],
+    section('Memory and consumption',['Rank','Device allocated','Yielded to caller','Iterator resumed','Consumption end','Device released'],
         ranks.filter(r=>row.events.some(e=>e[0]===r&&e[1]==='device')).map(r=>{
             const event=k=>row.events.find(e=>e[0]===r&&e[1]===k)||[];
             const dev=event('device'),user=event('user');
-            return ['R'+r,...[dev[2],event('ready')[2],user[2],user[4],user[3],dev[3]].map(v=>fmt(v,5))];
+            return ['R'+r,...[dev[2],user[2],user[4],user[3],dev[3]].map(v=>fmt(v,5))];
         }));
     if(row.reads.length) {
         html+='<h3>IO chunks</h3><p class="note">Each bar spans submission to observed completion. A darker stripe shows synchronous worker time when available.</p>';

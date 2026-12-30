@@ -1,6 +1,7 @@
 // Only the scrolled viewport has a backing bitmap. Lane data is released
 // when it leaves the viewport, independently of the worker's block cache.
 let overviewTracks=[],paintFrame;
+const overviewOps=[...operationOptions.keys()].filter(op=>op!=='user').concat('user');
 const windowMs=data.bandwidthWindowMs;
 const isMemory=op=>op==='stage'||op==='device';
 const hasUsage=op=>isMemory(op)||op==='io';
@@ -27,7 +28,7 @@ function buildOverview() {
     const scales=new Map();
     const physical=ranks.filter(rank=>selectedRanks.has(rank));
     if(allOps())for(const rank of physical)tracks.push({rank});
-    for(const op of operationOptions.keys()) {
+    for(const op of overviewOps) {
         if(!selectedOps.has(op))continue;
         if(physical.length>1&&physical.some(rank=>channels.has(rank+':'+op+'-bw')))
             tracks.push({op,totalRanks:physical});

@@ -55,7 +55,7 @@ def test_archive_random_access(tmp_path):
     for i in range(130):
         record['tensors'].append([name + str(i), 16])
         record['coordinator'].append(['assigned', i, 150, 0, i, 0, 0])
-        record['device'].append(['ready', i, 200+i, 0, 0, 0, 0])
+        record['users'].append([i, 200+i, 300+i, 310+i])
     (tmp_path / 'rank_0.json').write_text(json.dumps(record))
     output = tmp_path / 'model.ittrace'
     write_archive(output, report_batches(tmp_path, tmp_path, limit=0, batch_size=25))
@@ -82,7 +82,7 @@ def test_fused_members_in_partitioned_archive(tmp_path):
         if rank == 0:
             record['members'] = {0: members}
         else:
-            record['device'] = [['ready', 0, 300, 0, 0, 0, 0]]
+            record['users'] = [[0, 300, 310, 320]]
         (tmp_path / f'rank_{rank}.json').write_text(json.dumps(record))
     output = tmp_path / 'model.ittrace'
     write_archive(output, report_batches(tmp_path, tmp_path, limit=0))
@@ -97,7 +97,9 @@ def test_fused_members_in_partitioned_archive(tmp_path):
 def test_registration_lanes_are_not_tensor_events(tmp_path):
     record = empty_record(0)
     record['tensors'] = [['a', 16], ['b', 16]]
+    # A legacy ready marker must not produce a lane.
     record['device'] = [['ready', i, 300 + i, 0, 0, 0, 0] for i in (0, 1)]
+    record['users'] = [[i, 320 + i, 330 + i, 340 + i] for i in (0, 1)]
     record['window_register'] = [['window_register', -1, 120, 180, 0, 4096, 0]]
     record['host_register'] = [['host_register', -1, 180, 220, 65536, 8192, 0]]
     (tmp_path / 'rank_0.json').write_text(json.dumps(record))
@@ -105,6 +107,7 @@ def test_registration_lanes_are_not_tensor_events(tmp_path):
     write_archive(output, report_batches(tmp_path, tmp_path, limit=0, batch_size=1))
     header, raw = unpack(output)
     assert header['count'] == 2
+    assert '0:ready' not in header['lanes']
     for op, expected in [('window_register', (0, 0.00002, 0.00008, 4096)),
                          ('host_register', (65536, 0.00008, 0.00012, 8192))]:
         (offset, length, _), = header['lanes']['0:' + op]
@@ -303,6 +306,7 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
         directory = root / loader.trace.session
         record = json.loads((directory / 'rank_0.json').read_text())
         assert record['sent'] == record['received'] == []
+        assert all(event[0] != 'ready' for event in record['device'])
         response_ids = [index for kind, index, _, _, op, *_ in record['coordinator']
                         if kind == 'route' and op == 2]
         assert response_ids == [-1, -1]  # One assignment and the final empty response.
@@ -315,7 +319,7 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
         assert all(submit <= start <= finish <= done for _, _, submit, done, start, finish in row['reads'])
         assert row['gpu'][0]['kind'] == 'h2d'
         assert row['gpu'][0]['stop'] >= row['gpu'][0]['start']
-        assert {e[1] for e in row['events']} == {'stage', 'io', 'h2d', 'ready', 'device', 'user', 'tx', 'rx'}
+        assert {e[1] for e in row['events']} == {'stage', 'io', 'h2d', 'device', 'user', 'tx', 'rx'}
         request, response = row['messages']
         assert (request['sender'], request['receiver']) == (0, 'pool')
         assert (response['sender'], response['receiver']) == ('pool', 0)
