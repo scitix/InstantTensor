@@ -34,7 +34,7 @@ struct ControlHeader {
     };
 };
 
-using ControlPacket = std::array<int64_t, 7>;
+using ControlPacket = std::array<int64_t, sizeof(ControlHeader) / sizeof(int64_t)>;
 static_assert(sizeof(ControlHeader) == sizeof(ControlPacket));
 
 struct ControlMessage : ControlHeader {
