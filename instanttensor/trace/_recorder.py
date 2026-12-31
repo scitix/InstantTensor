@@ -57,7 +57,7 @@ class TraceSession:
                 else:
                     users.append([fused_id, start, resumed, released])
             record = {
-                'version': 2, 'session': self.session, 'rank': loader.rank,
+                'version': 3, 'session': self.session, 'rank': loader.rank,
                 'world_size': loader.world_size, 'host': socket.gethostname(),
                 'clock': [self.start, self.wall], 'closed': closed,
                 'config': {

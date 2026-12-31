@@ -1,6 +1,7 @@
 #pragma once
 
 #include <instant_tensor/common.hpp>
+#include <instant_tensor/pipeline/control.hpp>
 
 #include <algorithm>
 #include <array>
@@ -441,10 +442,6 @@ private:
     std::vector<UnclaimedTasks::iterator> task_by_tensor_id;
     std::vector<RankTasks> rank_tasks;
     std::vector<int> preassigned_owners;
-};
-
-struct MessageSequence {
-    int64_t global, source, destination;
 };
 
 class MessageSequencer {

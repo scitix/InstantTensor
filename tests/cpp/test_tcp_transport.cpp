@@ -227,7 +227,24 @@ static void test_disconnect() {
     sender.join();
 }
 
+static void test_transfer_packets() {
+    ControlMessage grant{TRANSFER_MSN_GRANT, 42, 1, 2};
+    grant.transfer_msn_grant.msn = {11, 5, 7};
+    auto decoded = ControlMessage::unpack(grant.pack(), 0);
+    const auto &msn = decoded.transfer_msn_grant.msn;
+    assert(msn.source == 5 && msn.destination == 7 && msn.global == 11);
+    ControlMessage put{TRANSFER_READY, 42, 1, 2};
+    put.transfer_ready.destination_offset = 4096;
+    assert(ControlMessage::unpack(put.pack(), 0).transfer_ready.destination_offset == 4096);
+    ControlMessage written{TRANSFER_WRITTEN, 42, 1, 2};
+    assert((written.pack() == ControlPacket{TRANSFER_WRITTEN, 42, 1, 2, 0, 0, 0}));
+    written.transfer_written.peer_sequence = 9;
+    assert((written.pack() == ControlPacket{TRANSFER_WRITTEN, 42, 1, 2, 9, 0, 0}));
+    assert(ControlMessage::unpack(written.pack(), 0).transfer_written.peer_sequence == 9);
+}
+
 int main() {
+    test_transfer_packets();
     test_lazy_connections();
     test_claim_frames();
     test_remote_failure();

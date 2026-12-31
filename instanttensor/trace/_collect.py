@@ -61,7 +61,7 @@ def read_session(directory):
 def validate_session(ranks):
     first = ranks[0]
     for rank in ranks:
-        if rank['version'] not in (1, 2):
+        if rank['version'] not in (1, 2, 3):
             raise ValueError(f"Unsupported trace version {rank['version']}")
         if any(rank[key] != first[key] for key in ('version', 'session', 'world_size', 'tensors')):
             raise ValueError("Inconsistent session, world size or tensor metadata")
@@ -116,8 +116,8 @@ def join_ranks(ranks):
             observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned, destination)
 
     def observe_tensor(rank, step, kind, index, source, receiver, timestamp, returned, destination=None):
-        # A sender can have two children. Both MSN grants to that sender
-        # share a control recipient but have distinct data destinations.
+        # Grants forwarded by two children share a control recipient.
+        # The data destination distinguishes the two hops.
         key = index, kind, source, receiver, destination
         if key not in messages:
             msg = dict(kind=MESSAGE_NAMES[kind], dst=receiver)
@@ -130,7 +130,10 @@ def join_ranks(ranks):
         msg[step] = timestamp
         if step in ('route', 'tx'):
             msg['src'] = rank
-            msg['sender'] = MANAGER_SENDER.get(kind, rank)
+            # From v3 the data receiver relays the grant to the sender,
+            # even when the MSN manager and receiver share a rank.
+            forwarded = kind == MSN_GRANT and receiver == source and ranks[0]['version'] >= 3
+            msg['sender'] = rank if forwarded else MANAGER_SENDER.get(kind, rank)
             msg['receiver'] = MANAGER_RECEIVER.get(kind, receiver)
         if returned is not None:
             msg['returned'] = returned

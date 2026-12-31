@@ -131,11 +131,11 @@ static void test_staging_claims() {
                   {{0, 0, 12288, {1}}, {0, 12288, 4096, {1}}});
     MockControlTransport transport(loader);
     auto first = transport.pop_outgoing().message;
-    assert(first.kind == TENSOR_CLAIM_REQUEST && first.claim_bytes == 16384);
+    assert(first.kind == TENSOR_CLAIM_REQUEST && first.tensor_claim_request.bytes == 16384);
     transport.push_incoming(ControlMessage::claim_response(0, 1, {0, 1}));
     // Both allocations must be charged even though the first read is still pending.
     auto second = transport.pop_outgoing().message;
-    assert(second.kind == TENSOR_CLAIM_REQUEST && second.claim_bytes == 0);
+    assert(second.kind == TENSOR_CLAIM_REQUEST && second.tensor_claim_request.bytes == 0);
     transport.push_incoming(ControlMessage::claim_response(0, 1, {}));
     allow_first = true;
     for (int i = 0; i < 2; ++i) loader.release(loader.next().tensor_id);
@@ -195,9 +195,14 @@ static void test_pipelined_receives() {
         assert(request.peer_rank == 2 && request.message.kind == TRANSFER_MSN_REQUEST);
         assert(request.message.tensor_id == id);
     }
-    // A missing MSN must hold back every later grant.
-    for (int64_t id = tensor_count - 1; id >= 0; --id)
-        transport.push_incoming({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+    // A missing local MSN delays receives, but must never delay forwarding the grant.
+    for (int64_t id = tensor_count - 1; id >= 0; --id) {
+        ControlMessage grant{TRANSFER_MSN_GRANT, id, 0, 1};
+        grant.transfer_msn_grant.msn = {id + 20, id + 10, id};
+        transport.push_incoming(grant);
+        auto forwarded = transport.pop_outgoing();
+        assert(forwarded.peer_rank == 0 && forwarded.message.pack() == grant.pack());
+    }
     for (size_t id = 0; id < tensor_count; ++id) {
         auto tensor = receiver.next();
         assert(tensor.tensor_id == id && *static_cast<unsigned char*>(tensor.data) == id + 1);
@@ -223,15 +228,22 @@ static void test_release_after_close_reclaims_slot() {
         auto request = transport.pop_outgoing().message;
         assert(request.kind == TRANSFER_MSN_REQUEST && request.tensor_id == id);
     }
-    transport.push_incoming({TRANSFER_MSN_GRANT, 0, 0, 1, 0, 0, 0, 0, 0});
+    ControlMessage first_grant{TRANSFER_MSN_GRANT, 0, 0, 1};
+    first_grant.transfer_msn_grant.msn = {};
+    transport.push_incoming(first_grant);
+    assert(transport.pop_outgoing().message.kind == TRANSFER_MSN_GRANT);
     auto first = receiver.next();
     assert(first.tensor_id == 0);
     receiver.request_close();
     auto third = transport.pop_outgoing().message;
     assert(third.kind == TRANSFER_MSN_REQUEST && third.tensor_id == 2);
     receiver.release(first.tensor_id);
-    for (int id = 1; id < 3; ++id)
-        transport.push_incoming({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+    for (int id = 1; id < 3; ++id) {
+        ControlMessage grant{TRANSFER_MSN_GRANT, id, 0, 1};
+        grant.transfer_msn_grant.msn = {id, id, id};
+        transport.push_incoming(grant);
+        assert(transport.pop_outgoing().message.kind == TRANSFER_MSN_GRANT);
+    }
     assert(transport.pop_outgoing().message.kind == RANK_DONE);
     transport.push_incoming({FINISHED});
     receiver.close();
@@ -259,7 +271,10 @@ static void test_failure_during_transfer_poll() {
     for (int id = 0; id < 2; ++id) {
         transport.push_incoming({TRANSFER_REQUEST, id, 0, 1});
         assert(transport.pop_outgoing().message.kind == TRANSFER_MSN_REQUEST);
-        transport.push_incoming({TRANSFER_MSN_GRANT, id, 0, 1, 0, 0, id, id, id});
+        ControlMessage grant{TRANSFER_MSN_GRANT, id, 0, 1};
+        grant.transfer_msn_grant.msn = {id, id, id};
+        transport.push_incoming(grant);
+        assert(transport.pop_outgoing().message.kind == TRANSFER_MSN_GRANT);
     }
     // The device manager handles this request after enqueuing both grants.
     transport.push_incoming({TRANSFER_REQUEST, 2, 0, 1});
@@ -379,12 +394,15 @@ static void test_one_sided_forwarding() {
     for (int64_t id = 0; id < count; ++id) {
         auto ready = transport.pop_outgoing();
         assert(ready.peer_rank == 0 && ready.message.kind == TRANSFER_READY);
-        assert(ready.message.tensor_id == id && ready.message.peer_sequence == 0);
-        memset(static_cast<char*>(pool) + ready.message.destination_offset, id + 1, 16);
+        assert(ready.message.tensor_id == id);
+        memset(static_cast<char*>(pool) + ready.message.transfer_ready.destination_offset, id + 1, 16);
     }
     assert(waits == 0);
-    for (int64_t id = count - 1; id >= 0; --id)
-        transport.push_incoming({TRANSFER_WRITTEN, id, 0, 1, 0, 0, 0, 0, 0, id});
+    for (int64_t id = count - 1; id >= 0; --id) {
+        ControlMessage written{TRANSFER_WRITTEN, id, 0, 1};
+        written.transfer_written.peer_sequence = id;
+        transport.push_incoming(written);
+    }
     for (int64_t id = 0; id < count; ++id) {
         auto tensor = middle.next();
         assert(waits_complete > id && tensor.tensor_id == static_cast<size_t>(id));
@@ -400,14 +418,14 @@ static void test_one_sided_forwarding() {
     for (int peer : {2, 3}) {
         for (int64_t id = count - 1; id >= 0; --id) {
             ControlMessage ready{TRANSFER_READY, id, 1, peer};
-            ready.destination_offset = 256 + 16 * id;
+            ready.transfer_ready.destination_offset = 256 + 16 * id;
             transport.push_incoming(ready);
         }
         for (int64_t sequence = 0; sequence < count; ++sequence) {
             auto written = transport.pop_outgoing();
             assert(written.peer_rank == peer && written.message.kind == TRANSFER_WRITTEN);
             assert(written.message.tensor_id == count - 1 - sequence);
-            assert(written.message.peer_sequence == sequence && puts_complete > (peer - 2) * count + sequence);
+            assert(written.message.transfer_written.peer_sequence == sequence && puts_complete > (peer - 2) * count + sequence);
         }
     }
     assert(transport.pop_outgoing().message.kind == RANK_DONE);
@@ -456,7 +474,9 @@ static void test_failed_rma_teardown(bool abort_succeeds) {
         transport.push_incoming({TENSOR_CLAIM_RESPONSE, -1, 0, 1});
         transport.push_incoming({TRANSFER_REQUEST, 0, 0, 1});
         assert(transport.pop_outgoing().message.kind == TRANSFER_READY);
-        transport.push_incoming({TRANSFER_WRITTEN, 0, 0, 1});
+        ControlMessage written{TRANSFER_WRITTEN, 0, 0, 1};
+        written.transfer_written.peer_sequence = 0;
+        transport.push_incoming(written);
         while (!wait_pending) std::this_thread::yield();
         receiver.fail("injected RMA failure");
         receiver.request_close();

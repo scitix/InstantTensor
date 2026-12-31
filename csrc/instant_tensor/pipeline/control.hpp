@@ -1,14 +1,14 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace instanttensor {
-
-using ControlPacket = std::array<int64_t, 9>;
 
 // Ranks are communicator-local. Claim responses carry all IDs after the header.
 enum ControlKind {
@@ -16,62 +16,59 @@ enum ControlKind {
     TRANSFER_REQUEST, TRANSFER_MSN_REQUEST, TRANSFER_MSN_GRANT,
     RANK_DONE, FINISHED, FAILED, SHUTDOWN, TRANSFER_READY, TRANSFER_WRITTEN
 };
-struct ControlMessage {
-    int64_t kind, tensor_id, source_rank, destination_rank, origin_rank, buffer_phase;
-    int64_t source_msn, destination_msn, global_msn;
-    // READY and WRITTEN reuse the unused MSN slots on the wire.
-    int64_t peer_sequence = 0, destination_offset = 0;
-    int64_t claim_bytes = 0;
+
+struct MessageSequence {
+    int64_t global, source, destination;
+};
+
+struct ControlHeader {
+    int64_t kind, tensor_id, source_rank, destination_rank;
+    union {
+        struct { int64_t bytes; } tensor_claim_request;
+        struct { int64_t count; } tensor_claim_response;
+        struct { int64_t origin_rank, buffer_phase; } transfer_request;
+        struct { MessageSequence msn; } transfer_msn_grant;
+        struct { int64_t destination_offset; } transfer_ready;
+        struct { int64_t peer_sequence; } transfer_written;
+        std::array<int64_t, 3> empty;
+    };
+};
+
+using ControlPacket = std::array<int64_t, 7>;
+static_assert(sizeof(ControlHeader) == sizeof(ControlPacket));
+
+struct ControlMessage : ControlHeader {
     std::vector<int64_t> claimed_tensor_ids{};
+
+    // Zero unused words so short messages never send stale payload bytes.
+    ControlMessage(int64_t kind = 0, int64_t tensor_id = 0, int64_t source_rank = 0, int64_t destination_rank = 0)
+        : ControlHeader{kind, tensor_id, source_rank, destination_rank, {.empty = {}}} {}
 
     static ControlMessage claim_response(int source, int destination, std::vector<int64_t> ids) {
         ControlMessage response{TENSOR_CLAIM_RESPONSE, -1, source, destination};
+        response.tensor_claim_response.count = static_cast<int64_t>(ids.size());
         response.claimed_tensor_ids = std::move(ids);
         return response;
     }
 
     ControlPacket pack() const {
-        if (this->kind == TENSOR_CLAIM_REQUEST)
-            return {this->kind, 0, this->source_rank, this->destination_rank, this->claim_bytes};
-        if (this->kind == TENSOR_CLAIM_RESPONSE)
-            return {this->kind, -1, this->source_rank, this->destination_rank,
-                    static_cast<int64_t>(this->claimed_tensor_ids.size())};
-        return {this->kind, this->tensor_id, this->source_rank, this->destination_rank,
-                this->origin_rank, this->buffer_phase,
-                this->uses_peer_fields() ? this->peer_sequence : this->source_msn,
-                this->uses_peer_fields() ? this->destination_offset : this->destination_msn,
-                this->global_msn};
+        return std::bit_cast<ControlPacket>(static_cast<const ControlHeader&>(*this));
     }
+
     static ControlMessage unpack(const ControlPacket &packet, size_t max_claim_count) {
-        const auto &[kind, id, src, dst, origin, phase, first, second, global] = packet;
-        // Claims reuse the origin slot for the request budget or response count.
-        if (kind == TENSOR_CLAIM_REQUEST) {
-            ControlMessage request{kind, id, src, dst};
-            request.claim_bytes = origin;
-            return request;
-        }
-        if (kind == TENSOR_CLAIM_RESPONSE) {
-            int64_t count = origin;
-            if (id != -1)
+        ControlHeader header;
+        std::memcpy(&header, packet.data(), sizeof(header));
+        ControlMessage message;
+        static_cast<ControlHeader&>(message) = header;
+        if (header.kind == TENSOR_CLAIM_RESPONSE) {
+            if (header.tensor_id != -1)
                 throw std::runtime_error("Unexpected inline tensor ID in TCP claim response");
+            auto count = header.tensor_claim_response.count;
             if (count < 0 || size_t(count) > max_claim_count)
                 throw std::runtime_error("Invalid TCP claim response length");
-            ControlMessage response{kind, id, src, dst};
-            response.claimed_tensor_ids.resize(count);
-            return response;
-        }
-        ControlMessage message{kind, id, src, dst, origin, phase, 0, 0, global};
-        if (message.uses_peer_fields()) {
-            message.peer_sequence = first;
-            message.destination_offset = second;
-        } else {
-            message.source_msn = first;
-            message.destination_msn = second;
+            message.claimed_tensor_ids.resize(count);
         }
         return message;
-    }
-    bool uses_peer_fields() const {
-        return this->kind == TRANSFER_READY || this->kind == TRANSFER_WRITTEN;
     }
 };
 struct RoutedControlMessage { int peer_rank; ControlMessage message; };

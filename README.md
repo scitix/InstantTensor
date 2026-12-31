@@ -341,7 +341,8 @@ Each open gets its own session ID. For distributed loads, collect all
 `rank_*.json` files in the same directory. Cross-host alignment relies on
 synchronized system clocks. The report shows rank-local IO, GPU copies, NCCL,
 control messages and user consumption. Tensor claims have a task pool manager
-lane. Two-sided transfers also have an MSN manager lane. One-sided transfers
+lane. For two-sided transfers the MSN manager grants sequence numbers to
+the receiver, which forwards the grant to the sender. One-sided transfers
 show READY and WRITTEN messages between peers. Each control lane shows TX above RX.
 
 Select any combination of ranks and operations to compare them on a shared

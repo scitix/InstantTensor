@@ -91,6 +91,7 @@ body.dragging { outline:4px solid #099b91; outline-offset:-4px }
 .message-link { pointer-events:none; stroke:#46647c; stroke-width:1.1; fill:none; marker-end:url(#arrow) }
 .time-link { opacity:.8; stroke-dasharray:3 2 }
 .flow { display:grid; grid-template-columns:110px 1fr 46px 1fr 60px 1fr; min-width:770px; align-items:center; padding:9px 12px; font-size:12px }
+.flow.relay { grid-template-columns:110px 1fr repeat(3,46px 1fr); min-width:930px }
 .flow + .flow { border-top:1px solid var(--line) }
 .flow .node { padding:5px 9px; border:1px solid #dbe4ea; background:#f6f9fb; border-radius:5px }
 .flow .branch { display:grid; gap:6px }
@@ -619,7 +620,7 @@ function diagram(lanes,messages=[]) {
     return '<div class="scroll"><svg style="width:'+width+'px;height:'+(lanes.length*22+32)+'px">'+svg+'</svg></div>';
 }
 const messagePath = m=>laneName(m.sender)+' → '+laneName(m.receiver);
-// A transfer hop uses either READY/WRITTEN or the two MSN grants.
+// Two-sided receivers relay the grant. Older traces show two direct grants.
 // A data sender can have both a local and a remote child. Older traces
 // have a single successor and only record the data sender.
 function controlFlow(row) {
@@ -650,12 +651,19 @@ function controlFlow(row) {
             continue;
         }
         const msn=messages.find(m=>m.kind==='TRANSFER_MSN_REQUEST');
-        const grants=[op.rank,op.peer].map(r=>messages.find(m=>m.kind==='TRANSFER_MSN_GRANT'&&m.dst===r));
-        if(!request||!msn||grants.some(m=>!m))continue;
-        flows.push('<div class="flow"><div>R'+escapeHTML(op.rank)+' → R'+escapeHTML(op.peer)+
-            '<small>MSN '+escapeHTML(op.msn)+'</small></div>'+node(request)+next+node(msn)+
-            '<svg viewBox="0 0 60 100" preserveAspectRatio="none">'+arrow('M1 50 H23 V23 H58')+
-            arrow('M23 50 V77 H58')+'</svg><div class="branch">'+grants.map(node).join('')+'</div></div>');
+        const grant=messages.find(m=>m.kind==='TRANSFER_MSN_GRANT'&&m.dst===op.peer);
+        if(!request||!msn||!grant)continue;
+        const prefix='<div>R'+escapeHTML(op.rank)+' → R'+escapeHTML(op.peer)+
+            '<small>MSN '+escapeHTML(op.msn)+'</small></div>'+node(request)+next+node(msn);
+        const senderGrant=messages.find(m=>m.kind==='TRANSFER_MSN_GRANT'&&m.dst===op.rank);
+        if(!senderGrant)continue;
+        if(senderGrant.sender===op.peer) {
+            flows.push('<div class="flow relay">'+prefix+next+node(grant)+next+node(senderGrant)+'</div>');
+        } else {
+            flows.push('<div class="flow">'+prefix+
+                '<svg viewBox="0 0 60 100" preserveAspectRatio="none">'+arrow('M1 50 H23 V23 H58')+
+                arrow('M23 50 V77 H58')+'</svg><div class="branch">'+node(senderGrant)+node(grant)+'</div></div>');
+        }
     }
     return flows.length?'<h3>Control dependencies</h3><div class="scroll">'+flows.join('')+'</div>':'';
 }

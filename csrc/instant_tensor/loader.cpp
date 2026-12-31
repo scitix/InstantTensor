@@ -815,8 +815,9 @@ void Loader::run_device_manager() {
             int buffer_phase = tensor_state.buffer_phase +
                 (topology.logical_rank(this->rank) > topology.logical_rank(next_rank));
             ++tensor_state.pending_forward_count;
-            this->scheduler_to_loader.push({next_rank, {TRANSFER_REQUEST, static_cast<int64_t>(tensor_id), this->rank,
-                next_rank, tensor_state.origin_rank, buffer_phase, 0, 0, 0}});
+            ControlMessage request{TRANSFER_REQUEST, static_cast<int64_t>(tensor_id), this->rank, next_rank};
+            request.transfer_request = {tensor_state.origin_rank, buffer_phase};
+            this->scheduler_to_loader.push({next_rank, request});
         }
     };
     auto release_unused_tensors = [&]() {
@@ -842,7 +843,8 @@ void Loader::run_device_manager() {
         return made_progress;
     };
     auto queue_nccl_two_sided = [&](const ControlMessage &message) {
-        const int64_t local_msn = this->rank == message.source_rank ? message.source_msn : message.destination_msn;
+        const auto &msn = message.transfer_msn_grant.msn;
+        const int64_t local_msn = this->rank == message.source_rank ? msn.source : msn.destination;
         if (local_msn < next_submission_msn || !transfer_grants_by_msn.emplace(local_msn, message).second)
             throw std::logic_error("duplicate or stale MSN grant");
         // Only a gap in the local MSN sequence delays submission.
@@ -851,7 +853,8 @@ void Loader::run_device_manager() {
             bool is_send = this->rank == grant.source_rank;
             size_t tensor_id = grant.tensor_id;
             if (this->recorder) {
-                this->recorder->device.mark(is_send ? "send" : "recv", tensor_id, next_submission_msn, grant.global_msn);
+                this->recorder->device.mark(is_send ? "send" : "recv", tensor_id, next_submission_msn,
+                                            grant.transfer_msn_grant.msn.global);
             }
             this->transfer_send_recv_queue.push({tensor_id, device_tensors.at(tensor_id).device_offset,
                 static_cast<int>(is_send ? grant.destination_rank : grant.source_rank), is_send, next_submission_msn});
@@ -870,7 +873,7 @@ void Loader::run_device_manager() {
             if (this->recorder) this->recorder->device.mark(put ? "put" : "wait", id, trace_id, next_transfer_id);
             auto &queue = put ? this->transfer_send_queue : this->transfer_recv_queue;
             queue.push({id, device_tensors.at(id).device_offset, peer, put, trace_id, next_transfer_id,
-                        static_cast<size_t>(notification.destination_offset)});
+                        put ? static_cast<size_t>(notification.transfer_ready.destination_offset) : 0});
             ++pending_transfer_count;
         };
 
@@ -881,8 +884,9 @@ void Loader::run_device_manager() {
         }
 
         // WaitSignal counts signals from this peer, so only WRITTEN needs reordering.
-        if (message.peer_sequence != state.next_wait) {
-            if (message.peer_sequence < state.next_wait || !state.written.emplace(message.peer_sequence, message).second)
+        const int64_t sequence = message.transfer_written.peer_sequence;
+        if (sequence != state.next_wait) {
+            if (sequence < state.next_wait || !state.written.emplace(sequence, message).second)
                 throw std::logic_error("duplicate or stale WRITTEN notification");
             return;
         }
@@ -904,7 +908,7 @@ void Loader::run_device_manager() {
                     int peer = completed_transfer.peer_rank;
                     ControlMessage written{TRANSFER_WRITTEN, static_cast<int64_t>(completed_transfer.tensor_id),
                                            this->rank, peer};
-                    written.peer_sequence = completed_transfer.peer_sequence;
+                    written.transfer_written.peer_sequence = completed_transfer.peer_sequence;
                     this->scheduler_to_loader.push({peer, written});
                 }
                 --device_tensors.at(completed_transfer.tensor_id).pending_forward_count;
@@ -937,20 +941,20 @@ void Loader::run_device_manager() {
         // Try remote requests before local copies, preventing continuous local
         // IO from starving a tensor that already occupies an upstream buffer.
         for (auto it = pending_transfer_requests.begin(); it != pending_transfer_requests.end();) {
-            if (!try_allocate_device_tensor(it->tensor_id, it->buffer_phase, it->origin_rank)) {
+            const auto &request = it->transfer_request;
+            if (!try_allocate_device_tensor(it->tensor_id, request.buffer_phase, request.origin_rank)) {
                 ++it;
                 continue;
             }
-            auto request = *it;
             if (this->one_sided()) {
-                request.kind = TRANSFER_READY;
-                request.destination_offset = device_tensors.at(request.tensor_id).device_offset;
-                this->scheduler_to_loader.push({static_cast<int>(request.source_rank), request});
+                ControlMessage ready{TRANSFER_READY, it->tensor_id, it->source_rank, it->destination_rank};
+                ready.transfer_ready.destination_offset = device_tensors.at(it->tensor_id).device_offset;
+                this->scheduler_to_loader.push({static_cast<int>(it->source_rank), ready});
             } else {
                 // A numbered message already has both buffers reserved and its
                 // source data ready. Allocation must never block an MSN window.
-                request.kind = TRANSFER_MSN_REQUEST;
-                this->scheduler_to_loader.push({this->msn_allocator_rank(), request});
+                this->scheduler_to_loader.push({this->msn_allocator_rank(),
+                    {TRANSFER_MSN_REQUEST, it->tensor_id, it->source_rank, it->destination_rank}});
             }
             it = pending_transfer_requests.erase(it);
             made_progress = true;
@@ -1035,7 +1039,7 @@ void Loader::run_coordinator() {
         size_t claim_bytes;
         if (this->io_to_coordinator_claim_requests.pop(claim_bytes)) {
             ControlMessage request{TENSOR_CLAIM_REQUEST, 0, this->rank, claim_rank};
-            request.claim_bytes = claim_bytes;
+            request.tensor_claim_request.bytes = claim_bytes;
             route_control_message(claim_rank, std::move(request));
             made_progress = true;
         }
@@ -1047,9 +1051,9 @@ void Loader::run_coordinator() {
                 case TENSOR_CLAIM_REQUEST: {
                     if (this->rank != claim_rank) throw std::logic_error("tensor claim sent to the wrong rank");
                     int requester = control_message.source_rank;
-                    if (size_t(control_message.claim_bytes) > this->io_context.staging_size)
+                    if (size_t(control_message.tensor_claim_request.bytes) > this->io_context.staging_size)
                         throw std::logic_error("invalid claim staging budget");
-                    auto ids = global_tensor_tasks->claim_batch(requester, control_message.claim_bytes);
+                    auto ids = global_tensor_tasks->claim_batch(requester, control_message.tensor_claim_request.bytes);
                     route_control_message(requester, ControlMessage::claim_response(claim_rank, requester, std::move(ids)));
                     break;
                 }
@@ -1067,23 +1071,26 @@ void Loader::run_coordinator() {
                 }
                 case TRANSFER_MSN_REQUEST: {
                     if (!transfer_msn_allocator) throw std::logic_error("MSN request sent to the wrong rank");
-                    auto assigned_sequences = transfer_msn_allocator->allocate(control_message.source_rank, control_message.destination_rank);
                     control_message.kind = TRANSFER_MSN_GRANT;
-                    control_message.source_msn = assigned_sequences.source;
-                    control_message.destination_msn = assigned_sequences.destination;
-                    control_message.global_msn = assigned_sequences.global;
-                    route_control_message(control_message.source_rank, control_message);
+                    control_message.transfer_msn_grant.msn = transfer_msn_allocator->allocate(
+                        control_message.source_rank, control_message.destination_rank);
                     route_control_message(control_message.destination_rank, control_message);
                     break;
                 }
-                case TRANSFER_REQUEST: case TRANSFER_MSN_GRANT: case TRANSFER_READY: case TRANSFER_WRITTEN:
+                case TRANSFER_MSN_GRANT:
+                    // Only the data receiver relays the grant. A gap in its
+                    // local MSN sequence must never delay the sender's grant.
+                    if (this->rank == control_message.destination_rank)
+                        route_control_message(control_message.source_rank, control_message);
+                    [[fallthrough]];
+                case TRANSFER_REQUEST: case TRANSFER_READY: case TRANSFER_WRITTEN:
                     this->loader_to_device_manager_control.push(control_message);
                     break;
                 case RANK_DONE:
                     drained_ranks.insert(control_message.source_rank);
                     if (drained_ranks.size() == static_cast<size_t>(this->world_size))
                         for (int rank = 0; rank < this->world_size; ++rank)
-                            route_control_message(rank, {FINISHED, 0, 0, 0, 0, 0, 0, 0, 0});
+                            route_control_message(rank, {FINISHED});
                     break;
                 case FINISHED:
                     this->finish_control();
@@ -1093,7 +1100,7 @@ void Loader::run_coordinator() {
             made_progress = true;
         }
         if (!reported_rank_drained && this->storage_io_drained && this->device_tensors_drained) {
-            route_control_message(0, {RANK_DONE, 0, this->rank, 0, 0, 0, 0, 0, 0});
+            route_control_message(0, {RANK_DONE, 0, this->rank});
             reported_rank_drained = true;
             made_progress = true;
         }

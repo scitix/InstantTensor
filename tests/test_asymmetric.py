@@ -32,7 +32,7 @@ def test_asymmetric_distributed_loading(mode, tmp_path):
         sent = Counter((peer, tuple(packet)) for r in ranks for packet, peer, start, end in r['sent'])
         received = Counter((r['rank'], tuple(packet)) for r in ranks for packet, timestamp in r['received'])
         assert sent and sent == received
-        assert all(len(packet) == 9 for _, packet in sent)
+        assert all(len(packet) == 7 for _, packet in sent)
         assert all(packet[1] == -1 for _, packet in sent if packet[0] == CLAIM_RESPONSE)
         for row in collect(session)['rows']:
             response, = [m for m in row['messages'] if m['kind'] == 'TENSOR_CLAIM_RESPONSE']
@@ -45,6 +45,15 @@ def test_asymmetric_distributed_loading(mode, tmp_path):
                        and m['transfer_dst'] == op['peer']]
                 assert len(hop) == (3 if op['kind'] == 'put' else 4)
                 assert all('route' in m and 'dispatch' in m for m in hop)
+                if op['kind'] == 'send':
+                    assert [m['kind'] for m in hop] == [
+                        'TRANSFER_REQUEST', 'TRANSFER_MSN_REQUEST', 'TRANSFER_MSN_GRANT', 'TRANSFER_MSN_GRANT']
+                    _, _, grant, forwarded = hop
+                    assert (grant['sender'], grant['receiver']) == ('msn', op['peer'])
+                    assert (forwarded['sender'], forwarded['receiver']) == (op['peer'], op['rank'])
+                    assert grant['dispatch'] <= forwarded['route'] <= forwarded['dispatch'] <= op['queued']
+                    recv, = [e for e in row['gpu'] if e['kind'] == 'recv' and e['msn'] == op['msn']]
+                    assert (recv['rank'], recv['peer']) == (op['peer'], op['rank'])
 
 
 def worker():
