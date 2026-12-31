@@ -296,8 +296,10 @@ reads, GPU copies and NCCL transfers. Each fused tensor starts at a 16 B
 boundary on the GPU. Its members only need alignment to their own element
 sizes. The iterator yields each member separately.
 
-Fusion is capped at `max_tensor_size + 2 * chunk_size` and must fit both
-pools, including page padding for IO. The final pool reserves space for two
+Fusion targets `target_fuse_size = 8 * chunk_size` (16 MiB for MMAP and
+64 MiB for other backends by default). A group can absorb a shorter neighbor
+on either side up to `max_tensor_size + 2 * target_fuse_size`. Each group
+must fit both pools, including page padding for IO. The final pool reserves space for two
 copies of the largest resulting fused tensor (three with `NETWORK_FIRST`)
 plus at least one shared alignment unit.
 Staging capacity must be a positive multiple of the page size, and device

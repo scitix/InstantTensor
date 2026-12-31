@@ -246,7 +246,7 @@ private:
     size_t worker_count = 0;
     std::vector<std::thread> worker_threads;
 
-    alignas(64) std::atomic<uint32_t> task_generation{0};
+    alignas(CACHE_LINE_SIZE) std::atomic<uint32_t> task_generation{0};
 
     void enqueue_task(TaskItem&& task) {
         this->task_queue.push(std::move(task));
@@ -348,7 +348,7 @@ private:
 // Submitter and Reaper may be the same thread only if the caller bounds the
 // number of outstanding tasks so task/result queues cannot fill each other.
 template<typename Payload, typename Result,
-         size_t TaskQueueCapacity = 1024, size_t ResultQueueCapacity = 1024>
+         size_t TaskQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY, size_t ResultQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 class SingleWorkerDriverExecutor
   : public ExecutorCore<Payload, Result, SPSCQueue, SPSCQueue,
                         TaskQueueCapacity, ResultQueueCapacity> {
@@ -375,7 +375,7 @@ public:
 // Submitter and Reaper may be the same thread only if the caller bounds the
 // number of outstanding tasks so task/result queues cannot fill each other.
 template<typename Payload, typename Result,
-         size_t TaskQueueCapacity = 1024, size_t ResultQueueCapacity = 1024>
+         size_t TaskQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY, size_t ResultQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 class MultiWorkerDriverExecutor
   : public ExecutorCore<Payload, Result, SPMCQueue, MPSCQueue,
                         TaskQueueCapacity, ResultQueueCapacity> {

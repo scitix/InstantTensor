@@ -21,7 +21,7 @@ struct Event {
     int64_t transfer_destination = -1;
 };
 
-struct alignas(64) Log {
+struct alignas(CACHE_LINE_SIZE) Log {
     std::deque<Event> events;
 
     void mark(const char *kind, int64_t tensor_id, int64_t arg0 = 0, int64_t arg1 = 0, int64_t arg2 = 0,
@@ -37,7 +37,7 @@ struct alignas(64) Log {
 
 // The IO thread owns each slot until submission. A synchronous worker writes
 // the execution interval before publishing the result back to the IO thread.
-struct alignas(64) ReadTiming {
+struct alignas(CACHE_LINE_SIZE) ReadTiming {
     int64_t submitted = 0, started = 0, finished = 0;
 };
 

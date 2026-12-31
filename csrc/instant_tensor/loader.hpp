@@ -60,11 +60,6 @@ public:
 private:
     friend class MockControlTransport;
 
-    static constexpr size_t max_submitting_fused_tensors = 8;
-    static constexpr size_t copy_depth = 2;
-    static constexpr size_t copy_slice_size = 16 << 20;
-    static constexpr int64_t transfer_depth = 2;
-
     unique_ptr<tracing::Recorder> recorder;
     IOContext io_context;
     vector<FusedTensor> fused_tensors;

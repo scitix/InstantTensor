@@ -19,13 +19,16 @@ def plan(sizes, *, widths=None, targets=None, staging=1 << 30, device=1 << 30, o
 
 
 def test_full_groups_and_short_remainders():
-    assert [t.size for t in plan([1024] * 17)] == [8192, 9216]
-    assert [t.size for t in plan([3072] * 6 + [2048, 1024])] == [9216, 12288]
-    assert [t.size for t in plan([8192, 16, 8192, 16])] == [8208, 8208]
-    assert [t.size for t in plan([16, 8192, 8192])] == [8208, 8192]
-    assert [t.size for t in plan([24576, 16])] == [24592]
-    assert [t.size for t in plan([8191, 32768, 8191])] == [49150]
-    assert [t.size for t in plan([32768, 24576, 4096])] == [32768, 28672]
+    chunk = 8192
+    target = 8 * chunk
+    assert [t.size for t in plan([chunk] * 16)] == [target, target]
+    assert [t.size for t in plan([chunk] * 17)] == [target, target + chunk]
+    assert [t.size for t in plan([3 * chunk] * 6 + [2 * chunk, chunk])] == [9 * chunk, 12 * chunk]
+    assert [t.size for t in plan([target, 16, target, 16])] == [target + 16, target + 16]
+    assert [t.size for t in plan([16, target, target])] == [target + 16, target]
+    # A large tensor can absorb nearly eight chunks on each side.
+    sizes = [target - 1, 4 * target, target - 1]
+    assert [t.size for t in plan(sizes)] == [sum(sizes)]
 
 
 def test_boundaries_and_tight_budgets():
@@ -45,8 +48,8 @@ def test_member_alignment_survives_group_fusion():
     assert [t.size for t in plan([1, 3, 4, 8], widths=[1, 1, 4, 8])] == [16]
     # The short group after the large tensor starts with bytes but also
     # contains a float64. Moving it by four bytes would misalign that member.
-    assert [t.size for t in plan([8196, 8, 8], widths=[4, 1, 8])] == [8196, 16]
-    assert [t.size for t in plan([8200, 8, 8], widths=[4, 1, 8])] == [8216]
+    assert [t.size for t in plan([65540, 8, 8], widths=[4, 1, 8])] == [65540, 16]
+    assert [t.size for t in plan([65544, 8, 8], widths=[4, 1, 8])] == [65560]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')

@@ -1,7 +1,8 @@
 from contextlib import nullcontext
 
 import pytest
-from instanttensor._C import FusedTensor, MAX_TENSOR_ALIGNMENT
+from instanttensor._C import FusedTensor
+from instanttensor._internal import constants
 from instanttensor._internal.buffers import resolve_buffer_sizes
 
 
@@ -19,6 +20,11 @@ def test_default_uses_byte_weighted_quantile():
     assert result.staging == 24576
     assert result.aligned_max_fused_tensor_size == 16384
     assert result.device == 32768 + (512 << 20)
+
+
+def test_byte_quantile_rounds_down_to_whole_bytes():
+    # 90% of 40961 is 36864.9. The first nine tensors cover 36864 bytes.
+    assert resolve([4096] * 9 + [4097]).staging == 8192
 
 
 def test_default_staging_scales_with_larger_of_quantile_and_chunk_size():
@@ -78,8 +84,8 @@ def test_empty_union_and_zero_tensors():
     for sizes in ([],[0,0]):
         result=resolve(sizes)
         assert result.staging == 4096
-        assert result.aligned_max_fused_tensor_size == MAX_TENSOR_ALIGNMENT
-        assert result.device == 3 * MAX_TENSOR_ALIGNMENT
+        assert result.aligned_max_fused_tensor_size == constants.MAX_TENSOR_ALIGNMENT
+        assert result.device == 3 * constants.MAX_TENSOR_ALIGNMENT
         for field in ("device_size", "staging_size", "device_budget", "staging_budget"):
             with pytest.raises(ValueError):
                 resolve(sizes, **{field: 0})
@@ -87,7 +93,7 @@ def test_empty_union_and_zero_tensors():
 
 @pytest.mark.parametrize("sizes, staging", [([], 4096), ([0, 0], 4096), ([0, 1], 4096)])
 def test_budget_must_fit_both_aligned_regions_and_shared_capacity(sizes, staging):
-    minimum = 3 * MAX_TENSOR_ALIGNMENT
+    minimum = 3 * constants.MAX_TENSOR_ALIGNMENT
     result = resolve(sizes, staging_budget=staging, device_budget=minimum)
     assert result.staging == staging
     assert result.device == minimum

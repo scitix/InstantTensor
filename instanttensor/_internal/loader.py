@@ -8,6 +8,7 @@ import warnings
 import torch # must before instanttensor._C
 import torch.distributed as dist
 import instanttensor._C as _C
+from . import constants
 from .resources import negotiate_resources
 from .buffers import resolve_buffer_sizes
 from .tensor_fusion import fuse_tensor_io
@@ -115,8 +116,6 @@ default_backend = [Backend.URING, Backend.AIO]
 default_buffered_io_backend = [Backend.URING_BUFFERED, Backend.MMAP]
 default_in_memory_backend = [Backend.MMAP]
 available_in_memory_backends = [Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED]
-MAX_IO_DEPTH = _C.MAX_IO_DEPTH
-MAX_CHUNK_SIZE = _C.MAX_CHUNK_SIZE
 
 
 BackendCandidate = Union[Backend, BackendPolicy]
@@ -521,7 +520,8 @@ class safe_open:
             Must be a multiple of the tensor alignment (16 B).
             Explicit pool sizes limit fusion. Unusable sizes raise an error.
         chunk_size: Target storage read size, rounded up to a page. Adjacent
-            tensors with identical target ranks can be fused. A final
+            tensors with identical target ranks can be fused into groups targeting
+            eight chunks, subject to the buffer budgets. A final
             chunk smaller than half the target joins the previous read if
             the combined size stays within 1 GiB.
         io_depth: Maximum number of outstanding storage reads on this rank.
@@ -703,7 +703,7 @@ class safe_open:
                 if candidate in available_in_memory_backends
             ]
         if max_free_mem_usage is None:
-            max_free_mem_usage = 0.5
+            max_free_mem_usage = constants.DEFAULT_MAX_FREE_MEM_USAGE
 
         resources_started_at = time.perf_counter()
         resources = negotiate_resources(self.process_group, device=self.device,
@@ -722,31 +722,30 @@ class safe_open:
         )
         self.backend_seconds = time.perf_counter() - backend_started_at
 
-        default_cpu_io_depth = max(min(32, self.cpus - 4), 1)
         if chunk_size is None:
-            chunk_size = (2 if backend == Backend.MMAP else 8) * 1024 * 1024
+            chunk_size = constants.MMAP_CHUNK_SIZE if backend == Backend.MMAP else constants.DEFAULT_CHUNK_SIZE
         if io_depth is None:
             if backend in (Backend.MMAP, Backend.URING_BUFFERED, Backend.AIO_BUFFERED):
-                io_depth = default_cpu_io_depth
+                io_depth = max(min(constants.MAX_CPU_IO_DEPTH, self.cpus - constants.RESERVED_CPUS), 1)
             elif backend in (Backend.URING, Backend.AIO):
-                io_depth = max(512 // self.max_local_world_size, 3)
+                io_depth = max(constants.DIRECT_IO_DEPTH_PER_NODE // self.max_local_world_size, 1)
             elif backend == Backend.CUFILE:
-                io_depth = max(32 // self.max_local_world_size, 1)
+                io_depth = max(constants.CUFILE_IO_DEPTH_PER_NODE // self.max_local_world_size, 1)
             elif backend == Backend.FGDS:
-                io_depth = max(16 // self.max_local_world_size, 1)
+                io_depth = max(constants.FGDS_IO_DEPTH_PER_NODE // self.max_local_world_size, 1)
 
         if chunk_size <= 0:
             raise ValueError("chunk_size must be greater than zero")
         page_size = os.sysconf("SC_PAGE_SIZE")
         aligned_chunk_size = ((chunk_size + page_size - 1) // page_size) * page_size
-        if aligned_chunk_size > MAX_CHUNK_SIZE:
+        if aligned_chunk_size > constants.MAX_CHUNK_SIZE:
             raise ValueError(
-                f"chunk_size must be no greater than {MAX_CHUNK_SIZE} B after page alignment"
+                f"chunk_size must be no greater than {constants.MAX_CHUNK_SIZE} B after page alignment"
             )
         if io_depth <= 0:
             raise ValueError("io_depth must be greater than zero")
-        if io_depth > MAX_IO_DEPTH:
-            raise ValueError(f"io_depth must not exceed {MAX_IO_DEPTH}")
+        if io_depth > constants.MAX_IO_DEPTH:
+            raise ValueError(f"io_depth must not exceed {constants.MAX_IO_DEPTH}")
 
         self.chunk_size = aligned_chunk_size
         self.io_depth = io_depth
@@ -788,7 +787,7 @@ class safe_open:
             filenames = filenames[start:end]
         try:
             if filenames:
-                with ThreadPoolExecutor(max_workers=min(16, len(filenames))) as workers:
+                with ThreadPoolExecutor(max_workers=min(constants.MAX_METADATA_WORKERS, len(filenames))) as workers:
                     results = list(workers.map(read_safetensors_metadata, filenames))
             else:
                 results = []

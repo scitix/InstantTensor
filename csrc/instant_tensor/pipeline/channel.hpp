@@ -1,4 +1,6 @@
 #pragma once
+
+#include <instant_tensor/constants.hpp>
 #include <atomic>
 #include <cstddef>
 #include <utility>
@@ -8,16 +10,16 @@ namespace instanttensor {
 // Unbounded SPSC mailbox for tensor/control descriptors (never payload).
 // Publish one value at a time and reclaim a whole block after its last pop.
 // Destroy only after both owners stop.
-template<class T, std::size_t BlockSize = 4> class Channel {
+template<class T, std::size_t BlockSize = CHANNEL_BLOCK_SIZE> class Channel {
     static_assert(BlockSize > 0);
     struct Block {
         std::atomic<std::size_t> published{0};
         T values[BlockSize];
         Block *next = nullptr;
     };
-    alignas(64) Block *head = new Block;
+    alignas(CACHE_LINE_SIZE) Block *head = new Block;
     std::size_t read_index = 0;
-    alignas(64) Block *tail = this->head;
+    alignas(CACHE_LINE_SIZE) Block *tail = this->head;
     std::size_t write_index = 0;
 public:
     Channel() = default;

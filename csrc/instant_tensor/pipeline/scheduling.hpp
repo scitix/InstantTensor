@@ -20,8 +20,6 @@
 
 namespace instanttensor {
 
-constexpr size_t MAX_TENSOR_ALIGNMENT = 16;
-
 template<size_t N> class QueueStatistics {
     using Clock = std::chrono::steady_clock;
     std::array<size_t, N> counts{};
@@ -173,9 +171,6 @@ inline size_t next_read_size(size_t remaining, size_t chunk_size) {
 }
 
 class TensorTaskPool {
-    static constexpr size_t claim_limit_divisor = 8;
-    static constexpr size_t min_claim_limit_bytes = 128ULL << 20;
-
     using UnclaimedTasks = std::map<size_t, size_t>; // Global order index -> tensor ID.
 
 public:
@@ -236,8 +231,8 @@ public:
         auto &state = this->rank_tasks.at(rank);
         // Freeze the limit for this batch. Stealing and policies without
         // preassignment have zero remaining assigned bytes and use the floor.
-        size_t limit = std::max(state.remaining_preassigned_bytes / this->claim_limit_divisor,
-                                this->min_claim_limit_bytes);
+        size_t limit = std::max(state.remaining_preassigned_bytes / CLAIM_LIMIT_DIVISOR,
+                                MIN_CLAIM_LIMIT_BYTES);
         size_t budget = std::min(free_staging_bytes, limit);
         for (;;) {
             auto task = this->next_task(state, rank);

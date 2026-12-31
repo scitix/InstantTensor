@@ -59,7 +59,7 @@ private:
     std::optional<TaskItem> pending_task;
 };
 
-template<size_t TaskQueueCapacity = 1024, size_t ResultQueueCapacity = 1024>
+template<size_t TaskQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY, size_t ResultQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 class SingleWorkerFunctionExecutor
   : public SingleWorkerDriverExecutor<std::function<std::any()>, std::any,
                                       TaskQueueCapacity, ResultQueueCapacity> {
@@ -135,7 +135,7 @@ private:
     }
 };
 
-template<size_t TaskQueueCapacity = 1024, size_t ResultQueueCapacity = 1024>
+template<size_t TaskQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY, size_t ResultQueueCapacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 class MultiWorkerFunctionExecutor
   : public MultiWorkerDriverExecutor<std::function<std::any()>, std::any,
                                      TaskQueueCapacity, ResultQueueCapacity> {

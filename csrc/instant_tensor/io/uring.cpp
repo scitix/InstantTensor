@@ -34,8 +34,6 @@ private:
 
 // The IO worker owns both SQ and CQ. CUDA sees only complete logical reads.
 
-#define IO_URING_REGISTER_BUFFER_SIZE (1<<30) // 1GiB buffer size limit
-
 // ─── file open / close ───────────────────────────────────────────────────────
 
 namespace {
@@ -265,7 +263,7 @@ void UringBackend::init_buffer() {
         size_t size = this->context.host_staging_buffer_entry.size;
         vector<struct iovec> iovs;
         while(size > 0) {
-            size_t iov_size = std::min(size, (size_t)IO_URING_REGISTER_BUFFER_SIZE);
+            size_t iov_size = std::min(size, URING_REGISTRATION_CHUNK_SIZE);
             iovs.push_back({ptr, iov_size});
             ptr = (char*)ptr + iov_size;
             size -= iov_size;
@@ -306,8 +304,8 @@ IOSubmitStatus UringBackend::submit_read(int slot_id) {
         : this->context.file_info[chunk.file_index].fd;
     int buffer_index = -1;
     if (this->uring_register_buffer) {
-        size_t left = buffer_offset / IO_URING_REGISTER_BUFFER_SIZE;
-        size_t right = (buffer_offset + remaining_aligned_size - 1) / IO_URING_REGISTER_BUFFER_SIZE;
+        size_t left = buffer_offset / URING_REGISTRATION_CHUNK_SIZE;
+        size_t right = (buffer_offset + remaining_aligned_size - 1) / URING_REGISTRATION_CHUNK_SIZE;
         if (left == right) {
             buffer_index = static_cast<int>(left);
         }

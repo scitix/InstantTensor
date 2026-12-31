@@ -15,7 +15,7 @@ from unittest import mock
 
 import torch
 from instanttensor import Backend, safe_open
-from instanttensor._internal import cgroup, resources
+from instanttensor._internal import cgroup, constants, resources
 
 import instanttensor._internal.loader as impl
 
@@ -112,6 +112,14 @@ class IOParamsTest(unittest.TestCase):
                     world_size=8, max_local_world_size=2, io_depth=7)
                 self.assertEqual(explicit.io_depth, 7)
 
+    def test_direct_io_default_depth_floors_at_one(self):
+        for backend in (Backend.AIO, Backend.URING):
+            for ranks, depth in ((256, 2), (1024, 1)):
+                with self.subTest(backend=backend, ranks=ranks):
+                    loader = self.determine_io_params(selected_backend=backend, in_memory=False,
+                                                      world_size=ranks, max_local_world_size=ranks)
+                    self.assertEqual(loader.io_depth, depth)
+
     def test_tensor_filter_requires_string_list(self):
         for filters in ("weight", [1], lambda name: True):
             with self.subTest(filters=filters), self.assertRaises(TypeError):
@@ -174,10 +182,9 @@ class IOParamsTest(unittest.TestCase):
             {backend.name: backend.value for backend in impl.Backend},
             impl._C.backend_values(),
         )
-        self.assertEqual(
-            impl.MAX_IO_DEPTH,
-            impl._C.MAX_IO_DEPTH,
-        )
+        for name in ("MAX_IO_DEPTH", "MAX_CHUNK_SIZE", "MAX_TENSOR_ALIGNMENT", "CUDA_HOST_REGISTRATION_CHUNK_SIZE"):
+            with self.subTest(name=name):
+                self.assertEqual(getattr(constants, name), getattr(impl._C, name))
 
     def test_mmap_default_depth_matches_cpu_budget(self):
         loader = self.determine_io_params(
@@ -215,7 +222,7 @@ class IOParamsTest(unittest.TestCase):
 
     def test_invalid_io_depth_is_rejected_for_every_backend(self):
         for backend in Backend:
-            for depth in (0, -1, impl.MAX_IO_DEPTH + 1):
+            for depth in (0, -1, constants.MAX_IO_DEPTH + 1):
                 with self.subTest(backend=backend, depth=depth), self.assertRaisesRegex(ValueError, 'io_depth'):
                     self.determine_io_params(selected_backend=backend, in_memory=False, io_depth=depth)
 
@@ -240,7 +247,7 @@ class IOParamsTest(unittest.TestCase):
             self.determine_io_params(
                 selected_backend=impl.Backend.URING,
                 in_memory=False,
-                io_depth=impl.MAX_IO_DEPTH + 1,
+                io_depth=constants.MAX_IO_DEPTH + 1,
             )
 
 

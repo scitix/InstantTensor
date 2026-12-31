@@ -57,6 +57,7 @@ PYBIND11_MODULE(_C, m) {
     m.attr("MAX_IO_DEPTH") = pybind11::int_(instanttensor::MAX_IO_DEPTH);
     m.attr("MAX_CHUNK_SIZE") = pybind11::int_(instanttensor::MAX_CHUNK_SIZE);
     m.attr("MAX_TENSOR_ALIGNMENT") = pybind11::int_(instanttensor::MAX_TENSOR_ALIGNMENT);
+    m.attr("CUDA_HOST_REGISTRATION_CHUNK_SIZE") = pybind11::int_(instanttensor::CUDA_HOST_REGISTRATION_CHUNK_SIZE);
 
     namespace py = pybind11;
     using std::vector;

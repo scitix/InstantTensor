@@ -7,7 +7,7 @@ import time
 import uuid
 import warnings
 
-from instanttensor._C import MAX_TENSOR_ALIGNMENT
+from instanttensor._internal import constants
 
 
 class TraceSession:
@@ -65,7 +65,7 @@ class TraceSession:
                     'transfer_backend': loader.transfer_backend.name,
                     'transfer_policy': loader.transfer_policy.name,
                     'io_depth': loader.io_depth, 'chunk_size': loader.chunk_size,
-                    'page_size': os.sysconf('SC_PAGE_SIZE'), 'tensor_alignment': MAX_TENSOR_ALIGNMENT,
+                    'page_size': os.sysconf('SC_PAGE_SIZE'), 'tensor_alignment': constants.MAX_TENSOR_ALIGNMENT,
                     'staging_buffer_size': loader.staging_buffer_size,
                     'device_buffer_size': loader.device_buffer_size, 'copy': loader.copy,
                 },

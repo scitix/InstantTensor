@@ -4,6 +4,7 @@ from unittest import mock
 import torch
 
 import instanttensor._internal.loader as impl
+from instanttensor._internal import constants
 
 
 class ChunkLimitTest(unittest.TestCase):
@@ -15,7 +16,7 @@ class ChunkLimitTest(unittest.TestCase):
         loader.device = torch.device("cuda:0")
 
         config = impl.resolve_open_config(
-            chunk_size=impl.MAX_CHUNK_SIZE + 1,
+            chunk_size=constants.MAX_CHUNK_SIZE + 1,
             io_depth=1,
             max_free_mem_usage=1.0,
             backend=impl.Backend.URING,

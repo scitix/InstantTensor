@@ -7,7 +7,7 @@ namespace instanttensor {
 
 void HostBufferCacheEntry::register_next_chunk(tracing::Recorder *recorder) {
     // Keep registration boundaries stable even when a smaller loader reuses this allocation.
-    size_t bytes = std::min(this->registration_chunk_size, this->size - this->registered_bytes);
+    size_t bytes = std::min(CUDA_HOST_REGISTRATION_CHUNK_SIZE, this->size - this->registered_bytes);
     const auto start = recorder ? tracing::now() : 0;
     CUDA_CHECK(cudaHostRegister((char*)this->ptr + this->registered_bytes, bytes, 0));
     if (recorder) recorder->host_register.span("host_register", -1, start, tracing::now(), this->registered_bytes, bytes);
@@ -16,7 +16,7 @@ void HostBufferCacheEntry::register_next_chunk(tracing::Recorder *recorder) {
 
 void HostBufferCacheEntry::release() {
     while (this->registered_bytes) {
-        size_t offset = ROUND_DOWN(this->registered_bytes - 1, this->registration_chunk_size);
+        size_t offset = ROUND_DOWN(this->registered_bytes - 1, CUDA_HOST_REGISTRATION_CHUNK_SIZE);
         CUDA_CHECK(cudaHostUnregister((char*)this->ptr + offset));
         this->registered_bytes = offset;
     }
@@ -432,7 +432,7 @@ void Loader::run_storage_io() {
     using IOReadStates = std::map<size_t, IOReadState>;
     IOReadStates io_read_states;
     vector<IOReadStates::iterator> submitting_fused_tensors;
-    submitting_fused_tensors.reserve(this->max_submitting_fused_tensors);
+    submitting_fused_tensors.reserve(MAX_SUBMITTING_FUSED_TENSORS);
     vector<int64_t> claim_batch;
     size_t next_claim_index = 0;
     bool claims_exhausted = false;
@@ -541,7 +541,7 @@ void Loader::run_storage_io() {
                 // reads, so reserve staging only if it would win this slot.
                 auto selected = std::min_element(submitting_fused_tensors.begin(), submitting_fused_tensors.end(),
                     [](auto a, auto b) { return a->second.pending_chunk_count < b->second.pending_chunk_count; });
-                if (!claims_exhausted && submitting_fused_tensors.size() < this->max_submitting_fused_tensors &&
+                if (!claims_exhausted && submitting_fused_tensors.size() < MAX_SUBMITTING_FUSED_TENSORS &&
                     (selected == submitting_fused_tensors.end() || (*selected)->second.pending_chunk_count > 0)) {
                     auto next = allocate_next_fused_tensor();
                     if (next != io_read_states.end()) {
@@ -587,8 +587,8 @@ void Loader::run_staging_to_device_copy() {
     GPUStream copy_stream;
     unique_ptr<tracing::GPURecorder> gpu_recorder;
     if (this->recorder) gpu_recorder = std::make_unique<tracing::GPURecorder>(
-        this->recorder->copy, copy_stream.stream, this->copy_depth);
-    std::array<GPUEvent, Loader::copy_depth> copy_events;
+        this->recorder->copy, copy_stream.stream, STAGING_COPY_DEPTH);
+    std::array<GPUEvent, STAGING_COPY_DEPTH> copy_events;
     struct CopySliceCompletion { size_t event_slot; bool is_final_slice; StagingCopyTask copy_task; };
     std::deque<CopySliceCompletion> in_flight_copy_slices;
     std::optional<StagingCopyTask> active_copy;
@@ -614,18 +614,18 @@ void Loader::run_staging_to_device_copy() {
             slice_staging_offset = queued_copy.logical_staging_offset;
             submitted_copy_bytes = 0;
         }
-        if (active_copy && in_flight_copy_slices.size() < this->copy_depth &&
+        if (active_copy && in_flight_copy_slices.size() < STAGING_COPY_DEPTH &&
             (!this->uses_host_staging || slice_staging_offset < host_buffer.registered_bytes ||
              !this->fused_tensors[active_copy->tensor_id].size)) {
             const auto &tensor = this->fused_tensors[active_copy->tensor_id];
-            size_t copy_size = std::min(this->copy_slice_size, tensor.size - submitted_copy_bytes);
+            size_t copy_size = std::min(STAGING_COPY_SLICE_SIZE, tensor.size - submitted_copy_bytes);
             if (this->uses_host_staging) {
                 // One H2D operation must stay within a single cudaHostRegister range,
                 // even when both adjacent ranges are already registered.
-                size_t chunk_size = host_buffer.registration_chunk_size;
+                size_t chunk_size = CUDA_HOST_REGISTRATION_CHUNK_SIZE;
                 copy_size = std::min(copy_size, chunk_size - slice_staging_offset % chunk_size);
             }
-            size_t event_slot = next_event_index++ % this->copy_depth;
+            size_t event_slot = next_event_index++ % STAGING_COPY_DEPTH;
             if (gpu_recorder)
                 gpu_recorder->begin(event_slot, active_copy->tensor_id, submitted_copy_bytes, copy_size);
             if (copy_size) CUDA_CHECK(cudaMemcpyAsync(
@@ -665,7 +665,7 @@ void Loader::run_p2p_transfer() {
             RankTransferTask task;
             GPUEvent completion;
         };
-        std::array<Slot, Loader::transfer_depth> slots;
+        std::array<Slot, TRANSFER_DEPTH> slots;
         int64_t submitted = 0, completed = 0;
         unique_ptr<tracing::GPURecorder> recorder;
     };
@@ -678,9 +678,9 @@ void Loader::run_p2p_transfer() {
     std::deque<tracing::GPUOperation> wait_log;
     if (this->recorder && this->world_size > 1) {
         transfers.recorder = std::make_unique<tracing::GPURecorder>(
-            this->recorder->transfer, transfers.stream.stream, this->transfer_depth);
+            this->recorder->transfer, transfers.stream.stream, TRANSFER_DEPTH);
         if (waits) waits->recorder = std::make_unique<tracing::GPURecorder>(
-            wait_log, waits->stream.stream, this->transfer_depth);
+            wait_log, waits->stream.stream, TRANSFER_DEPTH);
     }
 
     if (this->one_sided() && !this->transfer_window_ready) {
@@ -692,7 +692,7 @@ void Loader::run_p2p_transfer() {
         bool made_progress = false;
         // Only the oldest event on each stream needs polling.
         while (queue.completed < queue.submitted) {
-            size_t index = queue.completed % this->transfer_depth;
+            size_t index = queue.completed % TRANSFER_DEPTH;
             auto &oldest = queue.slots[index];
             if (!oldest.completion.is_complete()) break;
             if (queue.recorder) queue.recorder->complete(index);
@@ -700,8 +700,8 @@ void Loader::run_p2p_transfer() {
             ++queue.completed;
             made_progress = true;
         }
-        if (queue.submitted - queue.completed == this->transfer_depth) return made_progress;
-        size_t index = queue.submitted % this->transfer_depth;
+        if (queue.submitted - queue.completed == TRANSFER_DEPTH) return made_progress;
+        size_t index = queue.submitted % TRANSFER_DEPTH;
         auto &slot = queue.slots[index];
         if (!submissions.pop(slot.task)) return made_progress;
         const auto &task = slot.task;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <instant_tensor/constants.hpp>
+
 #include <instant_tensor/pipeline/channel.hpp>
 #include <instant_tensor/pipeline/control.hpp>
 #include <instant_tensor/tracing/recorder.hpp>
@@ -62,7 +64,7 @@ class TCPTransport {
         int fd, peer;
         bool outgoing;
         Phase phase;
-        Clock::time_point deadline = Clock::now() + std::chrono::seconds(10);
+        Clock::time_point deadline = Clock::now() + std::chrono::seconds(TCP_HANDSHAKE_TIMEOUT_SECONDS);
         std::array<int64_t, 2> hello{};
         ControlPacket incoming_header{};
         std::optional<ControlMessage> incoming;
@@ -247,7 +249,7 @@ class TCPTransport {
 
     void receive(Connection &conn, Channel<ControlMessage> &inbox, const std::function<void(int)> &on_failure) {
         // Return to epoll periodically even when a single peer stays readable.
-        for (int i = 0; i < 64; ++i) {
+        for (int i = 0; i < TCP_RECEIVE_BATCH_SIZE; ++i) {
             if (!conn.incoming) {
                 if (!progress(conn, conn.incoming_header, false)) return;
                 conn.incoming = ControlMessage::unpack(conn.incoming_header, this->max_claim_count);
@@ -302,13 +304,14 @@ public:
         // Every non-root coordinator issues an initial claim. Catch ranks
         // that cannot reach the root before they have any socket to fail.
         auto start = Clock::now();
-        auto next_timeout_check = start + std::chrono::seconds(1);
-        epoll_event events[64];
+        auto next_timeout_check = start + std::chrono::milliseconds(TCP_TIMEOUT_CHECK_MS);
+        epoll_event events[TCP_EPOLL_BATCH_SIZE];
         while (!this->closing || (this->failed ? !this->send_socket_by_dst_rank.empty()
                                               : !this->connections_by_socket.empty())) {
             bool awaiting_claims = !this->closing && this->rank == claim_rank &&
                                    this->sources.size() + 1 < this->endpoints.size();
-            int count = epoll_wait(this->poll_fd, events, 64, this->handshakes || awaiting_claims ? 1000 : -1);
+            int count = epoll_wait(this->poll_fd, events, TCP_EPOLL_BATCH_SIZE,
+                                   this->handshakes || awaiting_claims ? TCP_TIMEOUT_CHECK_MS : -1);
             if (count < 0) {
                 if (errno == EINTR) continue;
                 throw std::system_error(errno, std::generic_category(), "epoll_wait");
@@ -340,9 +343,9 @@ public:
             if (!this->handshakes && !awaiting_claims) continue;
             auto now = Clock::now();
             if (now < next_timeout_check) continue;
-            next_timeout_check = now + std::chrono::seconds(1);
+            next_timeout_check = now + std::chrono::milliseconds(TCP_TIMEOUT_CHECK_MS);
             if (awaiting_claims && !this->closing && this->sources.size() + 1 < this->endpoints.size() &&
-                now - start > std::chrono::seconds(30))
+                now - start > std::chrono::seconds(TCP_INITIAL_CLAIM_TIMEOUT_SECONDS))
                 throw std::runtime_error("Timed out waiting for initial TCP connections to the tensor claim rank");
             if (this->handshakes) {
                 for (auto it = this->connections_by_socket.begin(); it != this->connections_by_socket.end();) {

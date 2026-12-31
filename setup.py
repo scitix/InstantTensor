@@ -101,7 +101,7 @@ def get_ext_modules():
             include_dirs=include_dirs,
             libraries=["dl"],
             extra_objects=[libaio_static, liburing_static],
-            depends=[libaio_static_version_script],
+            depends=[libaio_static_version_script, "csrc/instant_tensor/constants.hpp"],
             extra_compile_args=cxx_flags,
             extra_link_args=[
                 f"-Wl,--version-script={libaio_static_version_script_path}",

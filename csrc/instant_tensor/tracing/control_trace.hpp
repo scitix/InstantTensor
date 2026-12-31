@@ -1,5 +1,7 @@
 #pragma once
 
+#include <instant_tensor/constants.hpp>
+
 #include <instant_tensor/pipeline/control.hpp>
 #include <charconv>
 #include <string>
@@ -15,8 +17,8 @@ class ControlTrace {
         ControlPacket packet;
         std::array<int64_t, N> metadata;
     };
-    alignas(64) std::vector<Record<3>> sent;
-    alignas(64) std::vector<Record<1>> received;
+    alignas(CACHE_LINE_SIZE) std::vector<Record<3>> sent;
+    alignas(CACHE_LINE_SIZE) std::vector<Record<1>> received;
 
     template<size_t N>
     static std::string serialize(const std::vector<Record<N>> &records) {

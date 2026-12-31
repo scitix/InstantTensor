@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from instanttensor import Backend, safe_open
+from instanttensor._internal import constants
 from instanttensor.trace.__main__ import main
 from instanttensor.trace._archive import MAGIC, PREFIX, VERSION, write_archive
 from instanttensor.trace._batches import report_batches
@@ -280,7 +281,6 @@ def test_one_sided_transfer_trace(tmp_path):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
     from safetensors.torch import save_file
-    from instanttensor._C import MAX_TENSOR_ALIGNMENT
 
     path = str(tmp_path / 'data.safetensors')
     root = tmp_path / 'traces'
@@ -312,7 +312,7 @@ def test_trace_on_open_and_early_close(tmp_path, monkeypatch):
         assert response_ids == [-1, -1]  # One assignment and the final empty response.
         report = collect(directory)
         assert report['ranks'][0]['page_size'] == os.sysconf('SC_PAGE_SIZE')
-        assert report['ranks'][0]['tensor_alignment'] == MAX_TENSOR_ALIGNMENT
+        assert report['ranks'][0]['tensor_alignment'] == constants.MAX_TENSOR_ALIGNMENT
         row, = report['rows']
         assert row['name'] == name and row['size'] == values.nbytes
         assert len(row['reads']) == 5
@@ -338,9 +338,9 @@ def test_staging_waits_for_first_read_slot(tmp_path, monkeypatch):
     tensors = {f't{i}': torch.full((4 * page,), i, dtype=torch.uint8) for i in range(3)}
     save_file(tensors, path)
     monkeypatch.setenv('INSTANTTENSOR_TRACE_DIR', str(tmp_path))
-    # All tensors fit in one batch, but only one chunk can be in flight.
+    # Keep each tensor separate while allowing the whole batch in staging.
     with safe_open(path, 'pt', 0, backend=Backend.MMAP, chunk_size=page, io_depth=1,
-                   staging_buffer_size=16 * page, device_buffer_size=16 * page) as loader:
+                   staging_buffer_size=16 * page, device_buffer_size=8 * page + 16) as loader:
         for name, tensor in loader.tensors():
             assert torch.equal(tensor.cpu(), tensors[name])
 
@@ -374,7 +374,7 @@ def test_multifile_trace_filenames(tmp_path, monkeypatch):
 def test_h2d_registration_boundary(tmp_path, monkeypatch, on_open):
     from safetensors.torch import save_file
 
-    registration_size = 64 << 20
+    registration_size = constants.CUDA_HOST_REGISTRATION_CHUNK_SIZE
     values = torch.arange(2 * registration_size, dtype=torch.uint8)
     path = tmp_path / 'boundary.safetensors'
     save_file({'weight': values}, str(path))

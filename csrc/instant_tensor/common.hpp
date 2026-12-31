@@ -1,5 +1,7 @@
 #pragma once
 
+#include <instant_tensor/constants.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -16,8 +18,6 @@
 
 namespace instanttensor {
 
-inline constexpr size_t MAX_IO_DEPTH = 1024;
-inline constexpr size_t MAX_CHUNK_SIZE = 1ULL << 30;
 const size_t PAGE_SIZE = sysconf(_SC_PAGESIZE);// typically 4096
 
 using std::string;

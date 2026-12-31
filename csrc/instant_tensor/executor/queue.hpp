@@ -1,5 +1,7 @@
 #pragma once
 
+#include <instant_tensor/constants.hpp>
+
 #include <atomic_queue/atomic_queue.h>
 
 #include <cstddef>
@@ -88,16 +90,16 @@ public:
     }
 };
 
-template<typename T, size_t Capacity = 1024>
+template<typename T, size_t Capacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 using SPSCQueue = AtomicQueueAdapter<T, Capacity, true>;
 
-template<typename T, size_t Capacity = 1024>
+template<typename T, size_t Capacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 using MPMCQueue = AtomicQueueAdapter<T, Capacity, false>;
 
-template<typename T, size_t Capacity = 1024>
+template<typename T, size_t Capacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 using SPMCQueue = MPMCQueue<T, Capacity>;
 
-template<typename T, size_t Capacity = 1024>
+template<typename T, size_t Capacity = DEFAULT_EXECUTOR_QUEUE_CAPACITY>
 using MPSCQueue = MPMCQueue<T, Capacity>;
 
 } // namespace instanttensor

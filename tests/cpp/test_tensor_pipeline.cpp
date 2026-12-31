@@ -143,9 +143,8 @@ static void test_fewest_pending_chunks_first() {
 static void test_tensor_submission_limit() {
     // Hold all completions until tensor 0 submits its second chunk and
     // the next tensor takes its place in the submission window.
-    constexpr size_t max_submitting_fused_tensors = 8;
-    constexpr size_t tensor_count = max_submitting_fused_tensors + 1;
-    constexpr size_t io_depth = max_submitting_fused_tensors + 2;
+    constexpr size_t tensor_count = MAX_SUBMITTING_FUSED_TENSORS + 1;
+    constexpr size_t io_depth = MAX_SUBMITTING_FUSED_TENSORS + 2;
     submissions = 0;
     submitted_offsets.clear();
     allow_first = true;
@@ -157,9 +156,9 @@ static void test_tensor_submission_limit() {
     loader.close();
     hold_completions_until = 0;
     assert(submitted_offsets.size() == 2 * tensor_count);
-    for (size_t id = 0; id < max_submitting_fused_tensors; ++id) assert(submitted_offsets[id] == id * 8192);
-    assert(submitted_offsets[max_submitting_fused_tensors] == 4096);
-    assert(submitted_offsets[max_submitting_fused_tensors + 1] == max_submitting_fused_tensors * 8192);
+    for (size_t id = 0; id < MAX_SUBMITTING_FUSED_TENSORS; ++id) assert(submitted_offsets[id] == id * 8192);
+    assert(submitted_offsets[MAX_SUBMITTING_FUSED_TENSORS] == 4096);
+    assert(submitted_offsets[MAX_SUBMITTING_FUSED_TENSORS + 1] == MAX_SUBMITTING_FUSED_TENSORS * 8192);
 }
 
 static void test_staging_claims() {
@@ -642,7 +641,7 @@ static void test_one_sided_startup() {
     // modes still register and warm up exactly once, even on an idle rank.
     const auto host_register = cudaHostRegister_fn;
     static int host_chunks;
-    constexpr size_t chunk = HostBufferCacheEntry::registration_chunk_size;
+    constexpr size_t chunk = CUDA_HOST_REGISTRATION_CHUNK_SIZE;
     cudaHostRegister_fn = [](void*, size_t bytes, unsigned) {
         assert(std::this_thread::get_id() == caller);
         assert(bytes == (host_chunks == 0 ? chunk : PAGE_SIZE));
@@ -798,7 +797,7 @@ static void test_demand_host_registration() {
     static void *first = nullptr;
     static bool eager_host = false;
     static int registrations = 0, releases = 0;
-    constexpr size_t chunk = HostBufferCacheEntry::registration_chunk_size;
+    constexpr size_t chunk = CUDA_HOST_REGISTRATION_CHUNK_SIZE;
     const size_t capacity = chunk + PAGE_SIZE;
     cudaHostRegister_fn = [](void *ptr, size_t bytes, unsigned) {
         assert((std::this_thread::get_id() == caller) == eager_host);
