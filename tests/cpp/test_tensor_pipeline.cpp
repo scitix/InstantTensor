@@ -89,6 +89,45 @@ public:
 }
 #include "../../csrc/instant_tensor/loader.cpp"
 
+template<size_t BlockSize>
+static void test_channel_blocks() {
+    Channel<size_t, BlockSize> channel;
+    size_t value = 0;
+    assert(!channel.pop(value));
+    for (size_t i = 0; i < 2 * BlockSize; ++i) {
+        channel.push(i);
+        assert(channel.pop(value) && value == i);
+        assert(!channel.pop(value));
+    }
+
+    // Cross block boundaries while both ends are active.
+    constexpr size_t count = 100003;
+    std::thread producer([&] {
+        for (size_t i = 0; i < count; ++i) channel.push(i);
+    });
+    for (size_t i = 0; i < count; ++i) {
+        while (!channel.pop(value)) std::this_thread::yield();
+        assert(value == i);
+    }
+    producer.join();
+    assert(!channel.pop(value));
+}
+
+static void test_channel_partial_drain() {
+    std::weak_ptr<int> pending;
+    {
+        Channel<std::shared_ptr<int>> channel;
+        for (int i = 0; i < 10; ++i) channel.push(std::make_shared<int>(i));
+        auto last = std::make_shared<int>(10);
+        pending = last;
+        channel.push(std::move(last));
+        std::shared_ptr<int> value;
+        for (int i = 0; i < 5; ++i) assert(channel.pop(value) && *value == i);
+        assert(!pending.expired());
+    }
+    assert(pending.expired());
+}
+
 static void test_fewest_pending_chunks_first() {
     // Hold A0 while each B chunk finishes immediately. B should get the
     // next two slots as well, even though A has more chunks to submit.
@@ -826,6 +865,10 @@ static void test_demand_host_registration() {
 }
 
 int main() {
+    test_channel_blocks<1>();
+    test_channel_blocks<3>();
+    test_channel_blocks<4>();
+    test_channel_partial_drain();
     unsetenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN");
     unsetenv("INSTANTTENSOR_EXP_WINDOW_REGISTER_ON_OPEN");
     cuda_binding::lib_handle = reinterpret_cast<void*>(2);

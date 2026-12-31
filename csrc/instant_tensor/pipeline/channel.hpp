@@ -1,44 +1,56 @@
 #pragma once
 #include <atomic>
-#include <optional>
+#include <cstddef>
 #include <utility>
 
 namespace instanttensor {
 
-// SPSC mailbox for tensor/control descriptors (never payload). An unconsumed
-// result must not block the producer from handling a release or a close request.
-// Nodes are reclaimed by the consumer; destroy only after both owners stop.
-template<class T> class Channel {
-    struct Node {
-        std::atomic<Node*> next{nullptr};
-        std::optional<T> value;
-        Node() = default;
-        explicit Node(T value) : value(std::move(value)) {}
+// Unbounded SPSC mailbox for tensor/control descriptors (never payload).
+// Publish one value at a time and reclaim a whole block after its last pop.
+// Destroy only after both owners stop.
+template<class T, std::size_t BlockSize = 4> class Channel {
+    static_assert(BlockSize > 0);
+    struct Block {
+        std::atomic<std::size_t> published{0};
+        T values[BlockSize];
+        Block *next = nullptr;
     };
-    alignas(64) Node *head = new Node();
-    alignas(64) Node *tail = this->head;
+    alignas(64) Block *head = new Block;
+    std::size_t read_index = 0;
+    alignas(64) Block *tail = this->head;
+    std::size_t write_index = 0;
 public:
     Channel() = default;
     Channel(const Channel&) = delete;
     ~Channel() {
-        while (auto next = this->head->next.load()) {
-            delete this->head;
-            this->head = next;
+        while (this->head) {
+            Block *block = this->head;
+            this->head = block->next;
+            delete block;
         }
-        delete this->head;
     }
     void push(T value) {
-        Node *next = new Node(std::move(value));
-        this->tail->next.store(next, std::memory_order_release);
-        this->tail = next;
+        Block *block = this->tail;
+        const auto index = this->write_index;
+        block->values[index] = std::move(value);
+        if (index + 1 == BlockSize) {
+            // Link the successor before publishing the last value. The consumer
+            // may delete this block immediately after the release store.
+            block->next = new Block;
+            this->tail = block->next;
+            this->write_index = 0;
+        } else ++this->write_index;
+        block->published.store(index + 1, std::memory_order_release);
     }
     bool pop(T &value) {
-        Node *next = this->head->next.load(std::memory_order_acquire);
-        if (!next) return false;
-        value = std::move(*next->value);
-        next->value.reset();
-        delete this->head;
-        this->head = next;
+        Block *block = this->head;
+        if (this->read_index == block->published.load(std::memory_order_acquire)) return false;
+        value = std::move(block->values[this->read_index]);
+        if (++this->read_index == BlockSize) {
+            this->head = block->next;
+            this->read_index = 0;
+            delete block;
+        }
         return true;
     }
 };
