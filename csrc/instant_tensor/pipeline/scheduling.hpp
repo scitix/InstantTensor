@@ -455,17 +455,39 @@ private:
 
 class MessageSequencer {
 public:
-    explicit MessageSequencer(size_t world_size) : next(world_size, 0) {}
+    MessageSequencer(size_t world_size, size_t comm_count) : ranks(world_size), comm_count(comm_count) {
+        this->last_use.fill(-1);
+    }
     MessageSequence allocate(int source, int destination) {
         if (source == destination) throw std::invalid_argument("self transfer");
         // A single owner assigns all three counters. Each endpoint's order is
         // a projection of the global order, so a wait cycle cannot form.
-        MessageSequence result{this->global++, this->next.at(source)++, this->next.at(destination)++};
-        return result;
+        auto &sender = this->ranks.at(source);
+        auto &receiver = this->ranks.at(destination);
+        // Prefer the oldest opposite-direction activity at either endpoint.
+        // Break ties by the last use of the communicator, then by index.
+        auto last_use_msn = [&](size_t comm) {
+            return std::pair{std::max(sender.history[comm].last_recv, receiver.history[comm].last_send),
+                             this->last_use[comm]};
+        };
+        int64_t selected = 0;
+        for (size_t i = 1; i < this->comm_count; ++i)
+            if (last_use_msn(i) < last_use_msn(selected)) selected = i;
+        sender.history[selected].last_send = this->global;
+        receiver.history[selected].last_recv = this->global;
+        this->last_use[selected] = this->global;
+        return {this->global++, sender.next_msn++, receiver.next_msn++, selected};
     }
 private:
+    struct RankState {
+        struct History { int64_t last_send = -1, last_recv = -1; };
+        std::array<History, TWO_SIDED_COMM_COUNT> history;
+        int64_t next_msn = 0;
+    };
     int64_t global = 0;
-    std::vector<int64_t> next;
+    std::vector<RankState> ranks;
+    const size_t comm_count;
+    std::array<int64_t, TWO_SIDED_COMM_COUNT> last_use;
 };
 
 } // namespace instanttensor

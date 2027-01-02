@@ -19,6 +19,7 @@ enum ControlKind {
 
 struct MessageSequence {
     int64_t global, source, destination;
+    int64_t comm_index;
 };
 
 struct ControlHeader {
@@ -30,7 +31,7 @@ struct ControlHeader {
         struct { MessageSequence msn; } transfer_msn_grant;
         struct { int64_t destination_offset; } transfer_ready;
         struct { int64_t peer_sequence; } transfer_written;
-        std::array<int64_t, 3> empty;
+        std::array<int64_t, sizeof(MessageSequence) / sizeof(int64_t)> empty;
     };
 };
 

@@ -185,13 +185,27 @@ static void test_staging_claims() {
 
 // Simulate rank 1 receiving enough tensors to reuse the P2P event slots.
 static void test_pipelined_receives() {
-    constexpr int64_t tensor_count = 24;
+    constexpr int64_t depth = TWO_SIDED_TRANSFER_DEPTH;
+    constexpr int64_t tensor_count = 3 * depth;
     struct MockEvent { int64_t sequence; void *destination; };
-    static int64_t submitted = 0;
+    static int64_t submitted = 0, completed = 0;
     static void *receive_buffer = nullptr;
+    static cudaStream_t streams[2]{};
+    static auto comm_index = [](int64_t id) { return id < depth ? 0 : (id - depth) % 2; };
+    auto create_stream = cudaStreamCreateWithFlags_fn;
+    static std::atomic<uintptr_t> next_stream{1};
+    cudaStreamCreateWithFlags_fn = [](cudaStream_t *stream, unsigned) {
+        *stream = reinterpret_cast<void*>(next_stream++);
+        return cudaSuccess;
+    };
     nccl_binding::lib_handle = reinterpret_cast<void*>(2);
-    ncclRecv_fn = [](void *dst, size_t size, ncclDataType_t, int peer, ncclComm_t, cudaStream_t) {
+    ncclRecv_fn = [](void *dst, size_t size, ncclDataType_t, int peer, ncclComm_t comm, cudaStream_t stream) {
         assert(peer == 0 && size == 16);
+        assert(submitted - completed < depth);
+        const auto index = comm_index(submitted);
+        assert(comm == reinterpret_cast<void*>(index + 1));
+        if (!streams[index]) streams[index] = stream;
+        assert(streams[index] == stream && streams[1 - index] != stream);
         receive_buffer = dst;
         return ncclSuccess;
     };
@@ -207,8 +221,11 @@ static void test_pipelined_receives() {
     };
     cudaEventQuery_fn = [](cudaEvent_t event) {
         auto &pending = *static_cast<MockEvent*>(event);
-        // Each receive except the last needs a later submission to complete.
-        if (pending.sequence == submitted && submitted < tensor_count) return cudaErrorNotReady;
+        // Fill the shared depth on comm 0. Hold its first recycled slot
+        // until comm 1 completes a receive and frees a shared slot.
+        if (pending.sequence == depth + 1 && submitted <= 2 * depth) return cudaErrorNotReady;
+        if (submitted - completed < depth && submitted < tensor_count) return cudaErrorNotReady;
+        ++completed;
         memset(pending.destination, pending.sequence, 16);
         pending.destination = nullptr;
         return cudaSuccess;
@@ -236,19 +253,26 @@ static void test_pipelined_receives() {
     // A missing local MSN delays receives, but must never delay forwarding the grant.
     for (int64_t id = tensor_count - 1; id >= 0; --id) {
         ControlMessage grant{TRANSFER_MSN_GRANT, id, 0, 1};
-        grant.transfer_msn_grant.msn = {id + 20, id + 10, id};
+        grant.transfer_msn_grant.msn = {id + 20, id + 10, id, comm_index(id)};
         transport.push_incoming(grant);
         auto forwarded = transport.pop_outgoing();
         assert(forwarded.peer_rank == 0 && forwarded.message.pack() == grant.pack());
     }
-    for (size_t id = 0; id < tensor_count; ++id) {
+    std::array<bool, tensor_count> seen{};
+    for (size_t i = 0; i < tensor_count; ++i) {
         auto tensor = receiver.next();
-        assert(tensor.tensor_id == id && *static_cast<unsigned char*>(tensor.data) == id + 1);
+        size_t id = tensor.tensor_id;
+        assert(id < tensor_count && !seen[id]);
+        if (i == depth) assert(id == depth + 1);
+        assert(*static_cast<unsigned char*>(tensor.data) == id + 1);
+        seen[id] = true;
         receiver.release(id);
     }
     assert(transport.pop_outgoing().message.kind == RANK_DONE);
     transport.push_incoming({FINISHED});
     receiver.close();
+    cudaStreamCreateWithFlags_fn = create_stream;
+    ncclRecv_fn = [](void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) { return ncclSuccess; };
 }
 
 // Reserve both phase-0 slots. The third request can advance only after close
@@ -916,6 +940,35 @@ int main() {
     }
     test_fewest_pending_chunks_first();
     test_tensor_submission_limit();
+    static int splits = 0, destroys = 0, comm_aborts = 0;
+    ncclCommSplit_fn = [](ncclComm_t parent, int color, int key, ncclComm_t *child, ncclConfig_t *config) {
+        assert(parent == reinterpret_cast<void*>(1) && color == 0 && key == 1 && !config);
+        *child = reinterpret_cast<void*>(2);
+        ++splits;
+        return ncclSuccess;
+    };
+    ncclCommDestroy_fn = [](ncclComm_t child) {
+        assert(child == reinterpret_cast<void*>(2));
+        ++destroys;
+        return ncclSuccess;
+    };
+    ncclCommAbort_fn = [](ncclComm_t child) {
+        assert(child == reinterpret_cast<void*>(2));
+        ++comm_aborts;
+        return ncclSuccess;
+    };
+    assert(has_comm_split_api());
+    auto check_missing_api = [](auto &symbol) {
+        const auto saved = symbol;
+        symbol = nullptr;
+        assert(!has_comm_split_api());
+        test_staging_claims();
+        assert(!splits && !destroys && !comm_aborts);
+        symbol = saved;
+    };
+    check_missing_api(ncclCommSplit_fn);
+    check_missing_api(ncclCommDestroy_fn);
+    check_missing_api(ncclCommAbort_fn);
     test_staging_claims();
     test_demand_host_registration();
     inject_error = true;
@@ -930,7 +983,10 @@ int main() {
     assert(aborts > 0 && active == 0);
     test_pipelined_receives();
     test_release_after_close_reclaims_slot();
+    assert(splits == 4 && destroys == splits && !comm_aborts);
     test_failure_during_transfer_poll();
+    assert(splits == 5 && destroys == 4 && comm_aborts == 1);
+    ncclCommSplit_fn = nullptr;
     test_one_sided_forwarding();
     test_one_sided_preflight();
     test_failed_rma_teardown(true);

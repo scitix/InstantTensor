@@ -27,6 +27,7 @@ struct RankTransferTask {
     size_t tensor_id, device_offset;
     int peer_rank;
     bool is_send;
+    int comm_index;
     int64_t operation_id; // Local MSN for two-sided, trace correlation only for one-sided.
     int64_t peer_sequence = 0;
     size_t destination_offset = 0;
@@ -40,7 +41,7 @@ public:
                  int backend, vector<FusedTensor> fused_tensors, bool trace_enabled = false,
                  TransferBackend transfer_backend = TransferBackend::NCCL_TWO_SIDED,
                  TransferPolicy transfer_policy = TransferPolicy::MEMORY_FIRST,
-                 TCPBootstrap tcp = {});
+                 TCPBootstrap tcp = {}, bool enable_comm_split = true);
     ~Loader();
     UserReadyTensor next();
     void release(size_t tensor_id);
@@ -54,6 +55,7 @@ public:
     void fail(const string& message);
     void check_error();
     size_t storage_reads() const { return this->storage_read_tensor_count.load(); }
+    size_t num_comm() const { return this->world_size > 1 ? this->communicators.size() : 0; }
     unique_ptr<tracing::Recorder> take_trace();
     int device() const { return this->io_context.device_idx; }
 
@@ -66,7 +68,11 @@ private:
     vector<size_t> fused_id_by_tensor_id;
     int rank, world_size;
     const vector<int> node_id_by_rank; // Indexed by process-group rank.
-    ncclComm_t communicator;
+    // Slot zero is borrowed from PyTorch. Only the split communicators are owned.
+    vector<ncclComm_t> communicators;
+    size_t num_split_communicators = 0;
+    void init_communicators(bool enable_comm_split);
+    void destroy_communicators();
     TransferBackend transfer_backend;
     TransferPolicy transfer_policy;
     ncclWindow_t transfer_window = nullptr;
@@ -86,7 +92,7 @@ private:
     std::thread tcp_thread;
     vector<int> tcp_peers;
     std::atomic<bool> aborted{false};
-    string abort_error;
+    string communicator_error;
     std::atomic<bool> user_close_requested{false}, pipeline_failed{false}, distributed_loading_finished{false}, worker_stop_requested{false};
     std::atomic<bool> storage_io_drained{false}, device_tensors_drained{false};
     std::atomic<size_t> storage_read_tensor_count{0};

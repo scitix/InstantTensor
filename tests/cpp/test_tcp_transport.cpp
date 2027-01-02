@@ -229,10 +229,10 @@ static void test_disconnect() {
 
 static void test_transfer_packets() {
     ControlMessage grant{TRANSFER_MSN_GRANT, 42, 1, 2};
-    grant.transfer_msn_grant.msn = {11, 5, 7};
+    grant.transfer_msn_grant.msn = {11, 5, 7, 1};
     auto decoded = ControlMessage::unpack(grant.pack(), 0);
     const auto &msn = decoded.transfer_msn_grant.msn;
-    assert(msn.source == 5 && msn.destination == 7 && msn.global == 11);
+    assert(msn.source == 5 && msn.destination == 7 && msn.global == 11 && msn.comm_index == 1);
     ControlMessage put{TRANSFER_READY, 42, 1, 2};
     put.transfer_ready.destination_offset = 4096;
     assert(ControlMessage::unpack(put.pack(), 0).transfer_ready.destination_offset == 4096);

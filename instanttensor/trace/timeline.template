@@ -698,10 +698,10 @@ function inspect(row) {
     section('Control messages',['Message','Path','Transport','Routed','Sent','Send returned','Received','Dispatched','Elapsed (μs)'],
         row.messages.map(m=>[m.kind,messagePath(m),m.src===m.dst?'R'+m.src+' local':'R'+m.src+' → R'+m.dst+' remote',
             ...[m.route,m.tx,m.returned,m.rx,m.dispatch].map(v=>fmt(v,5)),fmt((m.rx-m.tx)*1000,2)]));
-    const sequenceHeaders=oneSided?['Peer sequence']:['Local MSN','Global MSN'];
+    const sequenceHeaders=oneSided?['Peer sequence']:['Comm','Local MSN','Global MSN'];
     section('GPU operations',['Stream','Size','Offset / peer',...sequenceHeaders,'Queued','CPU submit','CPU return','GPU start','GPU stop','CPU observed completion','GPU (μs)'],
         row.gpu.map(o=>['R'+o.rank+' · '+kinds[o.kind][0],bytes(o.size),o.peer==null?o.offset:'R'+o.peer,
-            ...(oneSided?[o.peer_sequence??'—']:[o.local??'—',o.msn??'—']),...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
+            ...(oneSided?[o.peer_sequence??'—']:[o.comm??'—',o.local??'—',o.msn??'—']),...[o.queued,o.submit,o.enqueued,o.start,o.stop,o.observed].map(v=>fmt(v,5)),fmt((o.stop-o.start)*1000,2)]));
     section('Memory and consumption',['Rank','Device allocated','Yielded to caller','Iterator resumed','Consumption end','Device released'],
         ranks.filter(r=>row.events.some(e=>e[0]===r&&e[1]==='device')).map(r=>{
             const event=k=>row.events.find(e=>e[0]===r&&e[1]===k)||[];

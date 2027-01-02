@@ -1,5 +1,6 @@
 """Real NCCL forwarding, subgroup ranks, repeat-open, drain and failure tests."""
 from collections import Counter
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import subprocess
@@ -27,12 +28,14 @@ def test_asymmetric_distributed_loading(mode, tmp_path):
     from instanttensor.trace._collect import CLAIM_RESPONSE, collect, read_session
     sessions = list(tmp_path.iterdir())
     assert sessions
+    if mode == 'two-sided':
+        assert 'Using a single communicator' in result.stderr
     for session in sessions:
         ranks = read_session(session)
         sent = Counter((peer, tuple(packet)) for r in ranks for packet, peer, start, end in r['sent'])
         received = Counter((r['rank'], tuple(packet)) for r in ranks for packet, timestamp in r['received'])
         assert sent and sent == received
-        assert all(len(packet) == 7 for _, packet in sent)
+        assert all(len(packet) == 8 for _, packet in sent)
         assert all(packet[1] == -1 for _, packet in sent if packet[0] == CLAIM_RESPONSE)
         for row in collect(session)['rows']:
             response, = [m for m in row['messages'] if m['kind'] == 'TENSOR_CLAIM_RESPONSE']
@@ -54,6 +57,7 @@ def test_asymmetric_distributed_loading(mode, tmp_path):
                     assert grant['dispatch'] <= forwarded['route'] <= forwarded['dispatch'] <= op['queued']
                     recv, = [e for e in row['gpu'] if e['kind'] == 'recv' and e['msn'] == op['msn']]
                     assert (recv['rank'], recv['peer']) == (op['peer'], op['rank'])
+                    assert recv['comm'] == op['comm'] in (0, 1)
 
 
 def worker():
@@ -77,9 +81,11 @@ def worker():
         path = str(Path(directory) / 'weights.safetensors')
         save_file(data, path)
         # Runtime failure aborts WORLD, so it must be the final scenario.
-        for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'empty-msn-rank',
+        for scenario in ('overlap', 'exclusive', 'empty-coordinator', 'empty-msn-rank', 'no-split',
                          'early-close', 'all-empty', 'subgroup', 'forced-wrap',
                          'memory-first', 'network-first', 'init-failure', 'failure'):
+            if scenario == 'no-split' and transfer_backend != TransferBackend.NCCL_TWO_SIDED:
+                continue
             if scenario == 'subgroup':
                 group = dist.new_group([0, 2], backend='nccl')
             elif scenario == 'init-failure':
@@ -113,19 +119,7 @@ def worker():
                     # Emulate two nodes with real NCCL transfers. An origin on
                     # rank 0 has both a local and a remote forwarding reference.
                     return native_loader(*args[:3], [0, 0, 1], *args[4:])
-                if scenario != 'forced-wrap':
-                    return native_loader(*args)
-                # Rank 0 has no demand. Admit rank 2's claim before rank 1 starts
-                # its transport, guaranteeing a real b0(rank2) -> b1(rank1) hop.
-                if local_rank == 1:
-                    dist.barrier(coordination)
-                    return native_loader(*args)
-                native = native_loader(*args)
-                while local_rank == 2 and not native.storage_reads:
-                    native.check_error()
-                    time.sleep(0.001)
-                dist.barrier(coordination)
-                return native
+                return native_loader(*args)
 
             loader = None
             try:
@@ -135,10 +129,15 @@ def worker():
                     os.environ['INSTANTTENSOR_EXP_TRANSFER_POLICY'] = 'MEMORY_FIRST'
                 else:
                     os.environ.pop('INSTANTTENSOR_EXP_TRANSFER_POLICY', None)
-                loader = safe_open(path, 'pt', rank, process_group=group, tensor_filter=names,
-                    backend=Backend.URING, transfer_backend=transfer_backend, chunk_size=16384, io_depth=3, load_now=False,
-                    copy=scenario not in ('early-close', 'forced-wrap'),
-                    staging_buffer_size=405504, device_buffer_size=1200016 if scenario == 'network-first' else 800016)
+                # A single missing API must disable the collective split on every rank.
+                with patch.object(_C, 'has_comm_split_api', return_value=False) if (
+                        scenario == 'no-split' and local_rank == 1) else nullcontext():
+                    loader = safe_open(path, 'pt', rank, process_group=group, tensor_filter=names,
+                        backend=Backend.URING, transfer_backend=transfer_backend, chunk_size=16384, io_depth=3, load_now=False,
+                        copy=scenario not in ('early-close', 'forced-wrap'),
+                        staging_buffer_size=405504, device_buffer_size=1200016 if scenario == 'network-first' else 800016)
+                if scenario == 'no-split':
+                    assert not loader.enable_comm_split
                 assert loader.transfer_policy.name == ('NETWORK_FIRST' if scenario == 'network-first' else 'MEMORY_FIRST')
                 if scenario == 'init-failure':
                     if local_rank == 0:
@@ -149,6 +148,14 @@ def worker():
                     assert len(loader.transport.endpoints) == world
                     assert loader.transport.backend is group._get_backend(loader.device)
                     assert loader.transport.communicator == loader.transport.backend._comm_ptr()
+                    assert loader.loader_handle.num_comm == (2 if loader.enable_comm_split else 1)
+                    if scenario == 'forced-wrap':
+                        # Split is collective. Hold user releases after open so rank 1
+                        # cannot drain the workload before rank 2 claims a reverse hop.
+                        while local_rank == 2 and not loader.loader_handle.storage_reads:
+                            loader.loader_handle.check_error()
+                            time.sleep(0.001)
+                        dist.barrier(coordination)
                     if scenario == 'failure':
                         dist.barrier(coordination)
                         if local_rank == 0:

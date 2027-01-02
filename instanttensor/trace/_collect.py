@@ -189,13 +189,13 @@ def join_ranks(ranks):
 
         allocated = {}
         transfers = {}
-        for kind, index, timestamp, _, x, y, _ in record['device']:
+        for kind, index, timestamp, _, x, y, comm in record['device']:
             if kind == 'device':
                 allocated[index] = ms(timestamp)
             elif kind == 'free':
                 tensor(index)['events'].append([rank, 'device', allocated.pop(index), ms(timestamp)])
             elif kind in ('send', 'recv', 'put', 'wait'):
-                transfers[x] = (kind, ms(timestamp), y)
+                transfers[x] = (kind, ms(timestamp), y, comm)
         for stream in ('copy', 'transfer'):
             for index, submit, enqueued, start, stop, observed, x, y in record[stream]:
                 row = tensor(index)
@@ -205,12 +205,12 @@ def join_ranks(ranks):
                     kind = 'd2d' if record['config']['backend'] in ('CUFILE', 'FGDS') else 'h2d'
                     info = dict(offset=x, size=y)
                 else:
-                    kind, queued, sequence = transfers[y]
+                    kind, queued, sequence, comm = transfers[y]
                     info = dict(peer=x, queued=queued, size=row['size'])
                     if kind in ('put', 'wait'):
                         info.update(peer_sequence=sequence)
                     else:
-                        info.update(local=y, msn=sequence)
+                        info.update(local=y, msn=sequence, comm=comm)
                 row['gpu'].append(dict(rank=rank, kind=kind, submit=ms(submit), enqueued=ms(enqueued),
                                        start=ms(start), stop=ms(stop), observed=ms(observed), **info))
                 row['events'].append([rank, kind, ms(start), ms(stop), info['size']])

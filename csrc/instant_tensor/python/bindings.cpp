@@ -87,7 +87,7 @@ PYBIND11_MODULE(_C, m) {
                         size_t communicator, size_t staging_size, size_t device_buffer_size,
                         size_t aligned_max_fused_tensor_size, size_t chunk_size, size_t io_depth,
                         int backend, vector<FusedTensor> fused_tensors, bool trace_enabled,
-                        int transfer_backend, int transfer_policy,
+                        int transfer_backend, int transfer_policy, bool enable_comm_split,
                         int listener_fd, int64_t magic, vector<instanttensor::TCPEndpoint> endpoints,
                         std::function<void()> abort) {
             if (node_id_by_rank.size() > 1 && listener_fd < 0) throw std::invalid_argument("Missing TCP listener");
@@ -96,7 +96,7 @@ PYBIND11_MODULE(_C, m) {
                 staging_size, device_buffer_size, aligned_max_fused_tensor_size,
                 chunk_size, io_depth, backend, std::move(fused_tensors), trace_enabled,
                 static_cast<instanttensor::TransferBackend>(transfer_backend),
-                static_cast<instanttensor::TransferPolicy>(transfer_policy), std::move(tcp));
+                static_cast<instanttensor::TransferPolicy>(transfer_policy), std::move(tcp), enable_comm_split);
         }), py::call_guard<py::gil_scoped_release>())
         .def("next", [](Loader &loader) {
             instanttensor::UserReadyTensor result;
@@ -150,9 +150,13 @@ PYBIND11_MODULE(_C, m) {
         .def("check_error", &Loader::check_error)
         .def("fail", &Loader::fail)
         .def_property_readonly("storage_reads", &Loader::storage_reads)
+        .def_property_readonly("num_comm", &Loader::num_comm)
         .def_property_readonly("connected_peers", &Loader::connected_peers)
         .def_property_readonly("communicator_aborted", &Loader::communicator_aborted);
 
+    m.def("has_comm_split_api", [] {
+        return instanttensor::nccl_binding::init() && instanttensor::nccl_binding::has_comm_split_api();
+    });
     m.def("nccl_one_sided_unavailable_reason", &instanttensor::nccl_one_sided_unavailable_reason,
           py::call_guard<py::gil_scoped_release>());
     m.def("transfer_backend_values", []() {

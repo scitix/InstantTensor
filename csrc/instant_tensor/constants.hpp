@@ -18,7 +18,9 @@ inline constexpr std::size_t MIN_CLAIM_LIMIT_BYTES = 128ULL << 20;
 inline constexpr std::size_t MAX_SUBMITTING_FUSED_TENSORS = 8;
 inline constexpr std::size_t STAGING_COPY_DEPTH = 2;
 inline constexpr std::size_t STAGING_COPY_SLICE_SIZE = 16ULL << 20;
-inline constexpr std::int64_t TRANSFER_DEPTH = 2;
+inline constexpr std::size_t TWO_SIDED_COMM_COUNT = 2;
+inline constexpr std::size_t ONE_SIDED_TRANSFER_DEPTH = 2; // Per put/wait stream.
+inline constexpr std::size_t TWO_SIDED_TRANSFER_DEPTH = 8; // Shared across communicators.
 
 // Queues and control transport.
 inline constexpr std::size_t CACHE_LINE_SIZE = 64;

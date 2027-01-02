@@ -14,6 +14,7 @@ inline bool is_rocm = false;
 
 // Minimal types matching nccl.h ABI
 typedef void* ncclComm_t;
+struct ncclConfig_t;
 typedef cuda_binding::cudaStream_t cudaStream_t;
 
 enum ncclResult_t {
@@ -60,6 +61,9 @@ inline ncclResult_t (*ncclAllGather_fn)(const void* sendbuff, void* recvbuff, si
     ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream) = nullptr;
 inline ncclResult_t (*ncclCommUserRank_fn)(const ncclComm_t comm, int* rank) = nullptr;
 inline ncclResult_t (*ncclCommCount_fn)(const ncclComm_t comm, int* count) = nullptr;
+inline ncclResult_t (*ncclCommSplit_fn)(ncclComm_t, int, int, ncclComm_t*, ncclConfig_t*) = nullptr;
+inline ncclResult_t (*ncclCommDestroy_fn)(ncclComm_t) = nullptr;
+inline ncclResult_t (*ncclCommAbort_fn)(ncclComm_t) = nullptr;
 inline ncclResult_t (*ncclSend_fn)(const void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) = nullptr;
 inline ncclResult_t (*ncclRecv_fn)(void*, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) = nullptr;
 inline const char* (*ncclGetErrorString_fn)(ncclResult_t result) = nullptr;
@@ -77,6 +81,9 @@ inline void resolve_symbols() {
     ncclAllGather_fn = resolve_nccl<decltype(ncclAllGather_fn)>("ncclAllGather");
     ncclCommUserRank_fn = resolve_nccl<decltype(ncclCommUserRank_fn)>("ncclCommUserRank");
     ncclCommCount_fn = resolve_nccl<decltype(ncclCommCount_fn)>("ncclCommCount");
+    ncclCommSplit_fn = resolve_nccl<decltype(ncclCommSplit_fn)>("ncclCommSplit", false);
+    ncclCommDestroy_fn = resolve_nccl<decltype(ncclCommDestroy_fn)>("ncclCommDestroy", false);
+    ncclCommAbort_fn = resolve_nccl<decltype(ncclCommAbort_fn)>("ncclCommAbort", false);
     ncclSend_fn = resolve_nccl<decltype(ncclSend_fn)>("ncclSend");
     ncclRecv_fn = resolve_nccl<decltype(ncclRecv_fn)>("ncclRecv");
     ncclGetErrorString_fn = resolve_nccl<decltype(ncclGetErrorString_fn)>("ncclGetErrorString");
@@ -116,6 +123,10 @@ inline bool init() {
         throw;
     }
     return true;
+}
+
+inline bool has_comm_split_api() {
+    return ncclCommSplit_fn && ncclCommDestroy_fn && ncclCommAbort_fn;
 }
 
 inline bool has_host_rma_api() {
@@ -158,6 +169,11 @@ inline ncclResult_t ncclCommUserRank(const ncclComm_t comm, int* rank) {
 inline ncclResult_t ncclCommCount(const ncclComm_t comm, int* count) {
     return ncclCommCount_fn(comm, count);
 }
+inline ncclResult_t ncclCommSplit(ncclComm_t parent, int color, int key, ncclComm_t *child, ncclConfig_t *config) {
+    return ncclCommSplit_fn(parent, color, key, child, config);
+}
+inline ncclResult_t ncclCommDestroy(ncclComm_t comm) { return ncclCommDestroy_fn(comm); }
+inline ncclResult_t ncclCommAbort(ncclComm_t comm) { return ncclCommAbort_fn(comm); }
 inline ncclResult_t ncclSend(const void* sendbuff, size_t count, ncclDataType_t datatype,
     int peer, ncclComm_t comm, cudaStream_t stream) {
     return ncclSend_fn(sendbuff, count, datatype, peer, comm, stream);

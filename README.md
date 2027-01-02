@@ -108,7 +108,16 @@ To require a specific mode, import `TransferBackend` from `instanttensor` and
 set `transfer_backend` to `TransferBackend.NCCL_ONE_SIDED` or
 `TransferBackend.NCCL_TWO_SIDED` on every rank.
 
-By default, one-sided transfers register a symmetric window in the background.
+Two-sided transfers use `ncclCommSplit` to create a second communicator
+with the same rank order. Each communicator uses its own CUDA stream.
+The two streams share a limit of eight in-flight transfers per rank.
+The MSN manager chooses a communicator for each transfer and includes
+its index in the grant to both endpoints. If any rank lacks `ncclCommSplit`,
+`ncclCommDestroy` or `ncclCommAbort`, all ranks use the borrowed communicator
+alone and retain the same in-flight limit.
+
+One-sided transfers allow two operations in flight on each of the put and
+wait streams. By default, they register a symmetric window in the background.
 Registration failures surface during iteration or close, or during open if
 synchronous registration is enabled. The loader attempts to abort the borrowed
 process group on failure. The storage `backend` is independent of the transfer backend.

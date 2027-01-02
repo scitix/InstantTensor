@@ -417,14 +417,33 @@ int main() {
     assert(invalid_mode_rejected);
     unsetenv("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY");
 
+    MessageSequencer single_comm(3, 1);
+    for (int i = 0; i < 12; ++i) assert(single_comm.allocate(i % 3, (i + 1) % 3).comm_index == 0);
+
     // All 720 orders of a three-rank triangle. Later grants may arrive first;
     // execute only when both endpoint windows match their allocated sequence.
     std::vector<std::pair<int,int>> edges{{0,1},{1,0},{0,2},{2,0},{1,2},{2,1}};
     std::vector<int> order(6); std::iota(order.begin(), order.end(), 0);
     do {
-        MessageSequencer allocator(3);
+        MessageSequencer allocator(3, TWO_SIDED_COMM_COUNT);
         std::vector<MessageSequence> msns;
-        for (int i : order) msns.push_back(allocator.allocate(edges[i].first, edges[i].second));
+        for (int i : order) {
+            const auto [src, dst] = edges[i];
+            const auto msn = allocator.allocate(src, dst);
+            assert(msn.global == int64_t(msns.size()));
+            assert(msn.comm_index == 0 || msn.comm_index == 1);
+            // Reference implementation scans the full history for each candidate.
+            int64_t last_conflict[] = {-1, -1};
+            int64_t last_use[] = {-1, -1};
+            for (auto previous : msns) {
+                const auto [from, to] = edges[order[previous.global]];
+                if (to == src || from == dst) last_conflict[previous.comm_index] = previous.global;
+                last_use[previous.comm_index] = previous.global;
+            }
+            const auto score = [&](int comm) { return std::pair{last_conflict[comm], last_use[comm]}; };
+            assert(msn.comm_index == (score(1) < score(0) ? 1 : 0));
+            msns.push_back(msn);
+        }
         int64_t current[3] = {}; bool done[6] = {}; int remaining = 6;
         while (remaining) {
             bool progress = false;

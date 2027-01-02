@@ -45,7 +45,7 @@ class OpenParamsTest(unittest.TestCase):
     def test_transfer_backend_selection(self):
         one, two = impl.TransferBackend.NCCL_ONE_SIDED, impl.TransferBackend.NCCL_TWO_SIDED
 
-        def select(requested, local_reason, remote_status):
+        def select(requested, local_reason, remote_status, remote_split=True):
             loader = make_loader(None, torch.device('cpu'))
             loader.world_size = 2
             loader.process_group = mock.Mock()
@@ -53,13 +53,17 @@ class OpenParamsTest(unittest.TestCase):
 
             def gather(statuses, local_status, group):
                 self.assertEqual(local_status[0].item(), requested.value if requested else 0)
-                statuses[3:] = local_status
-                statuses[4] = remote_status
+                remote = statuses.view(2, -1)[1]
+                remote.copy_(local_status)
+                remote[1] = remote_status
+                remote[3] = remote_split
 
-            with mock.patch.object(impl._C, 'nccl_one_sided_unavailable_reason', side_effect=[local_reason]) as query, \
+            with mock.patch.object(impl._C, 'has_comm_split_api', return_value=True), \
+                 mock.patch.object(impl._C, 'nccl_one_sided_unavailable_reason', side_effect=[local_reason]) as query, \
                  mock.patch.object(dist, 'all_gather_into_tensor', side_effect=gather) as exchange:
                 loader._negotiate_transfer_backend()
                 exchange.assert_called_once()
+                self.assertEqual(loader.enable_comm_split, loader.transfer_backend == two and remote_split)
                 if requested == two:
                     query.assert_not_called()
                 else:
@@ -67,9 +71,12 @@ class OpenParamsTest(unittest.TestCase):
             return loader.transfer_backend
 
         self.assertIs(select(None, '', 1), one)
-        self.assertIs(select(None, '', 0), two)
-        self.assertIs(select(None, 'old NCCL', 1), two)
+        with mock.patch.object(impl, '_emitted_backend_warnings', set()):
+            with self.assertWarnsRegex(RuntimeWarning, 'one-sided.*performance'):
+                self.assertIs(select(None, '', 0), two)
+            self.assertIs(select(None, 'old NCCL', 1), two)
         self.assertIs(select(two, '', 1), two)
+        self.assertIs(select(two, '', 1, remote_split=False), two)
         self.assertIs(select(one, '', 1), one)
         with self.assertRaisesRegex(RuntimeError, 'another rank'):
             select(one, '', 0)

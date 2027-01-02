@@ -843,6 +843,7 @@ class safe_open:
 
     def _negotiate_transfer_backend(self):
         self.transfer_policy = env_exp_transfer_policy()
+        self.enable_comm_split = False
         invalid_policy = "INSTANTTENSOR_EXP_TRANSFER_POLICY must be MEMORY_FIRST or NETWORK_FIRST"
         if self.world_size == 1:
             if self.transfer_policy is None:
@@ -853,42 +854,47 @@ class safe_open:
         requested = self.transfer_backend.value if self.transfer_backend else 0
         local_host_rma = 0
         query_error = None
-        if self.transfer_backend != TransferBackend.NCCL_TWO_SIDED:
-            try:
+        local_comm_split = False
+        try:
+            local_comm_split = _C.has_comm_split_api()
+            if self.transfer_backend != TransferBackend.NCCL_TWO_SIDED:
                 communicator = self.process_group._get_backend(self.device)._comm_ptr()
                 unavailable_reason = _C.nccl_one_sided_unavailable_reason(communicator)
                 local_host_rma = int(not unavailable_reason)
-            except Exception as error:
-                # Report a query failure only after all peers have entered the gather.
-                local_host_rma = -1
-                query_error = error
+        except Exception as error:
+            # Report a query failure only after all peers have entered the gather.
+            local_host_rma = -1
+            query_error = error
 
         # Explicit two-sided requests skip the RMA query but still participate in agreement.
         # Agree before checking the policy-dependent device memory requirement.
-        statuses = torch.empty((self.world_size, 3), dtype=torch.int32, device=self.device)
+        statuses = torch.empty((self.world_size, 4), dtype=torch.int32, device=self.device)
         local_status = statuses[self.rank]
         # Report invalid settings collectively so peers do not hang in the gather.
         local_policy = self.transfer_policy.value if self.transfer_policy is not None else -1
-        local_status.copy_(torch.tensor([requested, local_host_rma, local_policy],
+        local_status.copy_(torch.tensor([requested, local_host_rma, local_policy, local_comm_split],
                                         dtype=torch.int32, device=self.device))
         dist.all_gather_into_tensor(statuses.view(-1), local_status, group=self.process_group)
-        requests, host_rma_by_rank, policies = statuses.T.tolist()
+        requests, host_rma_by_rank, policies, comm_split_by_rank = statuses.T.tolist()
         if any(backend != requested for backend in requests):
             raise ValueError("transfer_backend differs across ranks")
         if -1 in policies:
             raise ValueError(f"{invalid_policy} (invalid on rank {policies.index(-1)})")
         if any(policy != local_policy for policy in policies):
             raise ValueError("INSTANTTENSOR_EXP_TRANSFER_POLICY differs across ranks")
-        if self.transfer_backend == TransferBackend.NCCL_TWO_SIDED:
-            return
         if -1 in host_rma_by_rank:
             rank = host_rma_by_rank.index(-1)
             raise RuntimeError(f"Failed to query NCCL communicator properties on rank {rank}") from query_error
         if self.transfer_backend is None:
             self.transfer_backend = (TransferBackend.NCCL_ONE_SIDED if all(host_rma_by_rank)
                                      else TransferBackend.NCCL_TWO_SIDED)
-        elif not all(host_rma_by_rank):
+            if self.transfer_backend == TransferBackend.NCCL_TWO_SIDED:
+                emit_backend_warning("NCCL one-sided transfers are unsupported on at least one rank. "
+                                     "Falling back to two-sided transfers may reduce performance.")
+        elif self.transfer_backend == TransferBackend.NCCL_ONE_SIDED and not all(host_rma_by_rank):
             raise RuntimeError(unavailable_reason or "NCCL host RMA is unavailable on another rank")
+        # Split is collective, including on ranks with no tensors to transfer.
+        self.enable_comm_split = self.transfer_backend == TransferBackend.NCCL_TWO_SIDED and all(comm_split_by_rank)
 
     @on_loader_device
     def _open(self):
@@ -913,7 +919,7 @@ class safe_open:
                 self.staging_buffer_size, self.device_buffer_size, self.aligned_max_fused_tensor_size,
                 self.chunk_size, self.io_depth, self.backend.value,
                 self.fused_tensors, self.trace is not None,
-                self.transfer_backend.value, self.transfer_policy.value,
+                self.transfer_backend.value, self.transfer_policy.value, self.enable_comm_split,
                 transport.listener.fileno() if transport else -1,
                 transport.magic if transport else 0,
                 transport.endpoints if transport else [],
