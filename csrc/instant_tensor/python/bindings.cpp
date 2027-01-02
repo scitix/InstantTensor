@@ -79,6 +79,9 @@ PYBIND11_MODULE(_C, m) {
         .def_property_readonly("tensor_count", &FusedTensor::tensor_count)
         .def("try_fuse", &FusedTensor::try_fuse);
 
+    m.def("estimate_load_bytes", &instanttensor::TensorTaskPool::estimate_load_bytes,
+          py::call_guard<py::gil_scoped_release>());
+
     py::class_<Loader>(m, "Loader", py::release_gil_before_calling_cpp_dtor{})
         .def(py::init([](const vector<string>& filenames, int device, int rank, vector<int> node_id_by_rank,
                         size_t communicator, size_t staging_size, size_t device_buffer_size,

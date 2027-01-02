@@ -195,19 +195,16 @@ public:
         if (!assignment_policy.empty() && assignment_policy != "SIZE" && assignment_policy != "TARGET_COUNT")
             throw std::invalid_argument("INSTANTTENSOR_EXP_TENSOR_ASSIGN_POLICY must be empty, SIZE or TARGET_COUNT");
 
-        std::vector<size_t> tensor_order;
-        for (size_t tensor_id = 0; tensor_id < tensors.size(); ++tensor_id)
-            if (!tensors[tensor_id].target_ranks.empty()) tensor_order.push_back(tensor_id);
-        std::stable_sort(tensor_order.begin(), tensor_order.end(),
-            [&](size_t a, size_t b) { return tensors[a].size > tensors[b].size; });
-
+        auto tensor_order = selected_by_size(tensors);
         if (assignment_policy.empty()) {
-            this->preassigned_owners = this->preassign(tensors, tensor_order);
+            auto assignment = preassign(tensors, tensor_order, world_size, _env_debug());
+            this->preassigned_owners = std::move(assignment.tensor_owners);
+            for (size_t rank = 0; rank < world_size; ++rank)
+                this->rank_tasks[rank].remaining_preassigned_bytes = assignment.bytes_by_rank[rank];
             if (interleave_enabled) this->redistribute_by_file(tensors, this->preassigned_owners);
             for (size_t tensor_id : tensor_order) {
                 auto &owner = this->rank_tasks.at(this->preassigned_owners[tensor_id]);
                 owner.preassigned_tensor_ids.push_back(tensor_id);
-                owner.remaining_preassigned_bytes += tensors[tensor_id].size;
             }
         } else {
             if (assignment_policy == "TARGET_COUNT") this->sort_by_target_count(tensors, tensor_order);
@@ -224,6 +221,11 @@ public:
             this->task_by_tensor_id[tensor_id] = this->unclaimed_by_order.emplace_hint(
                 this->unclaimed_by_order.end(), order_index, tensor_id);
         }
+    }
+
+    // Interleaving preserves byte totals. Stealing depends on runtime progress.
+    static std::vector<size_t> estimate_load_bytes(const std::vector<FusedTensor>& tensors, size_t world_size) {
+        return preassign(tensors, selected_by_size(tensors), world_size, false).bytes_by_rank;
     }
 
     std::vector<int64_t> claim_batch(int rank, size_t free_staging_bytes) {
@@ -288,6 +290,16 @@ private:
         return task;
     }
 
+    static std::vector<size_t> selected_by_size(const std::vector<FusedTensor>& tensors) {
+        std::vector<size_t> tensor_order;
+        for (size_t tensor_id = 0; tensor_id < tensors.size(); ++tensor_id)
+            if (!tensors[tensor_id].target_ranks.empty()) tensor_order.push_back(tensor_id);
+        std::stable_sort(tensor_order.begin(), tensor_order.end(),
+            [&](size_t a, size_t b) { return tensors[a].size > tensors[b].size; });
+
+        return tensor_order;
+    }
+
     static void sort_by_target_count(const std::vector<FusedTensor>& tensors, std::vector<size_t>& tensor_order) {
         // The input already follows descending size within each target count.
         std::stable_sort(tensor_order.begin(), tensor_order.end(), [&](size_t a, size_t b) {
@@ -295,15 +307,17 @@ private:
         });
     }
 
-    std::vector<int> preassign(const std::vector<FusedTensor>& tensors,
-                               const std::vector<size_t>& size_order) const {
-        struct Assignment {
-            std::vector<int> tensor_owners;
-            size_t maximum_rank_bytes = 0;
-        };
+    struct Assignment {
+        std::vector<int> tensor_owners;
+        std::vector<size_t> bytes_by_rank;
+        size_t maximum_rank_bytes = 0;
+    };
+
+    static Assignment preassign(const std::vector<FusedTensor>& tensors, const std::vector<size_t>& size_order,
+                                size_t world_size, bool log_assignment) {
         auto static_assign_tensors_to_ranks = [&](const std::vector<size_t>& tensor_order) {
-            Assignment candidate{std::vector<int>(tensors.size(), -1)};
-            std::vector<size_t> assigned_bytes_by_rank(this->rank_tasks.size(), 0);
+            Assignment candidate{std::vector<int>(tensors.size(), -1), std::vector<size_t>(world_size)};
+            auto &assigned_bytes_by_rank = candidate.bytes_by_rank;
             for (size_t tensor_id : tensor_order) {
                 const auto& target_ranks = tensors[tensor_id].target_ranks;
                 // target_ranks are sorted, so equal loads favor the lowest rank.
@@ -318,20 +332,20 @@ private:
         };
         auto size_assignment = static_assign_tensors_to_ranks(size_order);
         auto target_count_order = size_order;
-        this->sort_by_target_count(tensors, target_count_order);
+        sort_by_target_count(tensors, target_count_order);
         auto target_count_assignment = static_assign_tensors_to_ranks(target_count_order);
         bool prefer_target_count = target_count_assignment.maximum_rank_bytes < size_assignment.maximum_rank_bytes;
         auto& selected_assignment = prefer_target_count ? target_count_assignment : size_assignment;
-        if (_env_debug()) {
+        if (log_assignment) {
             size_t assigned_bytes = 0;
             for (size_t tensor_id : size_order) assigned_bytes += tensors[tensor_id].size;
-            double average_rank_bytes = static_cast<double>(assigned_bytes) / this->rank_tasks.size();
+            double average_rank_bytes = static_cast<double>(assigned_bytes) / world_size;
             debug_log("Tensor preassignment: strategy=%d (%s), maximum_rank_bytes=%zu, average_rank_bytes=%.2f, max/avg=%.3f, strategy1=%zu, strategy2=%zu",
                 prefer_target_count ? 2 : 1, prefer_target_count ? "target count ascending, size descending" : "size descending",
                 selected_assignment.maximum_rank_bytes, average_rank_bytes, selected_assignment.maximum_rank_bytes / average_rank_bytes,
                 size_assignment.maximum_rank_bytes, target_count_assignment.maximum_rank_bytes);
         }
-        return std::move(selected_assignment.tensor_owners);
+        return std::move(selected_assignment);
     }
 
     static void redistribute_by_file(const std::vector<FusedTensor>& tensors, std::vector<int>& tensor_owners) {

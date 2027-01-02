@@ -512,6 +512,8 @@ class safe_open:
         buffer_size: Deprecated alias for ``device_buffer_size``.
         staging_buffer_size: Byte capacity of the storage IO pool. Defaults
             from fused tensor sizes, chunk size, IO depth and the memory budget.
+            The default is capped at a quarter of this rank's expected IO bytes
+            but must fit the largest page-padded fused tensor.
             Must be page aligned. Uses pinned host memory, or device memory with CUFILE/FGDS.
         device_buffer_size: Byte capacity of the final GPU pool. Must fit two
             aligned maximum-sized fused tensors (three for NETWORK_FIRST) plus
@@ -671,11 +673,12 @@ class safe_open:
             device_limit=config.device_buffer_size if config.device_buffer_size is not None else device_budget,
             reserved_device_buffer_count=reserved_device_buffer_count)
         sizes = resolve_buffer_sizes(
-            self.fused_tensors, page_size=page_size,
+            self.fused_tensors, rank=self.rank, world_size=self.world_size, page_size=page_size,
             chunk_size=self.chunk_size, io_depth=self.io_depth, max_local_world_size=self.max_local_world_size,
             reserved_device_buffer_count=reserved_device_buffer_count,
             staging_budget=staging_budget, device_budget=device_budget,
             staging_size=config.staging_buffer_size, device_size=config.device_buffer_size)
+        self.requested_staging_buffer_size = config.staging_buffer_size
         self.staging_buffer_size = sizes.staging
         self.device_buffer_size = self.buffer_size = sizes.device
         self.aligned_max_fused_tensor_size = sizes.aligned_max_fused_tensor_size
@@ -819,7 +822,8 @@ class safe_open:
         ranges.extend(fused.tensor_count for fused in self.fused_tensors)
         if sys.byteorder != 'little':
             ranges.byteswap()
-        values = [os.sysconf('SC_PAGE_SIZE'), self.device_buffer_size, self.staging_buffer_size,
+        # Automatic staging capacities vary with the local preassigned load.
+        values = [os.sysconf('SC_PAGE_SIZE'), self.device_buffer_size, self.requested_staging_buffer_size or 0,
                   self.aligned_max_fused_tensor_size, self.chunk_size, self.io_depth,
                   self.backend.value, self.transfer_backend.value, self.transfer_policy.value]
         values.extend(struct.unpack('<4q', hashlib.sha256(ranges.tobytes()).digest()))

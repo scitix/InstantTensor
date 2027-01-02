@@ -1,6 +1,8 @@
 """Byte budgets for the independent staging and final-device pools."""
 from dataclasses import dataclass
 
+from instanttensor import _C
+
 from . import constants
 
 
@@ -11,7 +13,7 @@ class BufferSizes:
     aligned_max_fused_tensor_size: int
 
 
-def resolve_buffer_sizes(fused_tensors, *, page_size, chunk_size, io_depth, max_local_world_size,
+def resolve_buffer_sizes(fused_tensors, *, rank, world_size, page_size, chunk_size, io_depth, max_local_world_size,
                          reserved_device_buffer_count, staging_budget, device_budget, staging_size, device_size):
     selected = [(t.file_offset, t.size) for t in fused_tensors if t.target_ranks]
     sizes = sorted(size for _, size in selected)
@@ -35,7 +37,9 @@ def resolve_buffer_sizes(fused_tensors, *, page_size, chunk_size, io_depth, max_
     if staging_size is None:
         if total:
             per_rank_cap = constants.STAGING_CAP_PER_NODE // max_local_world_size // page_size * page_size
-            recommended = max(staging_minimum, min(max(quantile, chunk_size) * io_depth, per_rank_cap))
+            expected_bytes = total if world_size == 1 else _C.estimate_load_bytes(fused_tensors, world_size)[rank]
+            load_cap = int(constants.STAGING_LOAD_FRACTION * expected_bytes) // page_size * page_size
+            recommended = max(staging_minimum, min(max(quantile, chunk_size) * io_depth, per_rank_cap, load_cap))
             staging_size = min((recommended + page_size - 1) // page_size * page_size,
                                staging_budget // page_size * page_size)
         else:

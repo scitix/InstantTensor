@@ -225,6 +225,7 @@ int main() {
     // Size-first gives loads [190, 210], target-count-first [220, 180].
     const std::vector<FusedTensor> size_first_inputs{{0,0,100,{0,1}}, {0,100,90,{0}}, {0,190,80,{1}},
                               {0,270,70,{0,1}}, {0,340,60,{0,1}}};
+    assert((TensorTaskPool::estimate_load_bytes(size_first_inputs, 3) == std::vector<size_t>{190, 210, 0}));
     TensorTaskPool size_first(size_first_inputs, 3);
     assert(claim_one(size_first, 0) == 0);
     assert(claim_one(size_first, 0) == 1);
@@ -238,6 +239,7 @@ int main() {
     // Target-count-first gives [180, 220], size-first [100, 300].
     std::vector<FusedTensor> preassigned_tensors{
         {0,0,100,{0}}, {0,100,90,{1}}, {0,190,80,{0,1}}, {0,270,70,{1}}, {0,340,60,{1}}};
+    assert((TensorTaskPool::estimate_load_bytes(preassigned_tensors, 2) == std::vector<size_t>{180, 220}));
     TensorTaskPool target_count_first(preassigned_tensors, 2);
     assert(claim_one(target_count_first, 0) == 0); // Assigned tasks follow descending size.
     assert(claim_one(target_count_first, 0) == 2);

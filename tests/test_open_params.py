@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -22,6 +23,7 @@ def make_loader(process_group, device):
     loader.filename = ['unused.safetensors']
     loader._invalidated = False
     loader.loader_handle = None
+    loader.requested_staging_buffer_size = None
     loader.staging_buffer_size = 1 << 26
     loader.device_buffer_size = 1 << 26
     loader.aligned_max_fused_tensor_size = 0
@@ -150,6 +152,7 @@ def exercise_distributed(backend):
     dist.init_process_group(backend, timeout=timedelta(seconds=20))
     try:
         loader = make_loader(dist.group.WORLD, device)
+        loader.staging_buffer_size += rank * 4096
         loader.tensor_keep = [rank == 0, rank != 0]
         loader._check_open_params()
         loader.tensor_ranges, loader.tensor_keep = [], []
@@ -194,6 +197,8 @@ def exercise_distributed(backend):
             if rank == 1:
                 if field == 'page_size':
                     page_size = value
+                elif field == 'staging_buffer_size':
+                    loader.requested_staging_buffer_size = value
                 else:
                     setattr(loader, field, value)
             with mock.patch.object(impl.os, 'sysconf', return_value=page_size), \
@@ -206,6 +211,26 @@ def exercise_distributed(backend):
                     raise AssertionError(f'Rank {rank} did not reject {field}')
                 native_open.assert_not_called()
                 assert loader.loader_handle is None
+
+        if backend == 'nccl':
+            from safetensors.torch import save_file
+
+            # The coordinator has no demand. Rank 1 must still be able to claim
+            # more bytes than the coordinator's entire staging pool.
+            page = os.sysconf('SC_PAGE_SIZE')
+            weights = {f'w{i}': torch.full((page,), i, dtype=torch.uint8) for i in range(16)}
+            with tempfile.TemporaryDirectory() as directory:
+                path = str(Path(directory) / 'weights.safetensors')
+                save_file(weights, path)
+                with impl.safe_open(path, 'pt', device, process_group=dist.group.WORLD,
+                                    backend=impl.Backend.MMAP, chunk_size=page, io_depth=8,
+                                    tensor_filter=list(weights) if rank else []) as loader:
+                    assert loader.staging_buffer_size == (4 if rank else 2) * page
+                    seen = set()
+                    for name, tensor in loader.tensors():
+                        assert torch.equal(tensor.cpu(), weights[name])
+                        seen.add(name)
+                    assert seen == (set(weights) if rank else set())
 
         # A single-rank subgroup must skip the check even when its global rank is 1.
         subgroup = dist.new_group([1], backend=backend)

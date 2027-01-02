@@ -1036,7 +1036,8 @@ void Loader::run_coordinator() {
                 case TENSOR_CLAIM_REQUEST: {
                     if (this->rank != claim_rank) throw std::logic_error("tensor claim sent to the wrong rank");
                     int requester = control_message.source_rank;
-                    if (size_t(control_message.tensor_claim_request.bytes) > this->io_context.staging_size)
+                    // Each requester reports its own free capacity, which can exceed this rank's pool.
+                    if (control_message.tensor_claim_request.bytes < 0)
                         throw std::logic_error("invalid claim staging budget");
                     auto ids = global_tensor_tasks->claim_batch(requester, control_message.tensor_claim_request.bytes);
                     route_control_message(requester, ControlMessage::claim_response(claim_rank, requester, std::move(ids)));

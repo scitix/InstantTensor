@@ -271,7 +271,7 @@ argument takes precedence over its corresponding environment variable.
 | Variable | Description | Default |
 | --- | --- | --- |
 | `INSTANTTENSOR_BACKEND` | Comma-separated backend or policy candidates, for example `URING,AIO` or `BUFFERED`. | Automatically select by filesystem type. |
-| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Based on fused tensor sizes, chunk size and IO depth. The default can exceed `40 GiB // max_local_world_size` to fit the largest fused tensor within the staging budget. |
+| `INSTANTTENSOR_STAGING_BUFFER_SIZE` | Storage IO pool size in bytes. | Based on fused tensor sizes, chunk size, IO depth and the estimated load per rank. |
 | `INSTANTTENSOR_DEVICE_BUFFER_SIZE` | Final GPU pool size in bytes, independent of IO depth. | Policy-dependent reserved capacity plus up to 512 MiB shared capacity. |
 | `INSTANTTENSOR_BUFFER_SIZE` | Deprecated alias for the final GPU pool size. | Unset. |
 | `INSTANTTENSOR_CHUNK_SIZE` | Target read size in bytes. A final chunk smaller than half the target joins the previous read up to the 1 GiB limit. | Automatically determined for the selected backend. |
@@ -285,6 +285,12 @@ argument takes precedence over its corresponding environment variable.
 | `INSTANTTENSOR_CACHE_BUFFER` | Set to `1` to reuse host staging buffers across opens. Registered chunks stay pinned while cached. | `0` |
 | `INSTANTTENSOR_TRACE_DIR` | Write one JSON trace per rank into a new session directory on close. | Unset |
 | `INSTANTTENSOR_DEBUG` | Set to `1` to print backend selection, buffer sizes, timing, and throughput diagnostics. | `0` |
+
+The default staging pool is capped at the smaller of `40 GiB // max_local_world_size`
+and one quarter of the rank's estimated storage reads, rounded down to whole pages.
+Each rank must still fit the largest page-padded fused tensor. The estimate uses
+the default preassignment before work stealing, including when experimental
+assignment policies are enabled. Explicit staging sizes bypass both caps.
 
 Host-staging backends cap staging memory by the negotiated host budget and
 final storage by the device budget. CUFILE/FGDS divide the device budget equally
