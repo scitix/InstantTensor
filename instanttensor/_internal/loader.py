@@ -521,7 +521,7 @@ class safe_open:
             Explicit pool sizes limit fusion. Unusable sizes raise an error.
         chunk_size: Target storage read size, rounded up to a page. Adjacent
             tensors with identical target ranks can be fused into groups targeting
-            eight chunks, subject to the buffer budgets. A final
+            one chunk, subject to the buffer budgets. A final
             chunk smaller than half the target joins the previous read if
             the combined size stays within 1 GiB.
         io_depth: Maximum number of outstanding storage reads on this rank.

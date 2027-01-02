@@ -19,14 +19,14 @@ def plan(sizes, *, widths=None, targets=None, staging=1 << 30, device=1 << 30, o
 
 
 def test_full_groups_and_short_remainders():
-    chunk = 8192
-    target = 8 * chunk
-    assert [t.size for t in plan([chunk] * 16)] == [target, target]
-    assert [t.size for t in plan([chunk] * 17)] == [target, target + chunk]
-    assert [t.size for t in plan([3 * chunk] * 6 + [2 * chunk, chunk])] == [9 * chunk, 12 * chunk]
+    target = 8192
+    assert [t.size for t in plan([target, target])] == [target, target]
+    assert [t.size for t in plan([1024] * 16)] == [target, target]
+    assert [t.size for t in plan([1024] * 17)] == [target, target + 1024]
+    assert [t.size for t in plan([3072] * 6 + [2048, 1024])] == [9216, 12288]
     assert [t.size for t in plan([target, 16, target, 16])] == [target + 16, target + 16]
     assert [t.size for t in plan([16, target, target])] == [target + 16, target]
-    # A large tensor can absorb nearly eight chunks on each side.
+    # A large tensor can absorb nearly one chunk on each side.
     sizes = [target - 1, 4 * target, target - 1]
     assert [t.size for t in plan(sizes)] == [sum(sizes)]
 
