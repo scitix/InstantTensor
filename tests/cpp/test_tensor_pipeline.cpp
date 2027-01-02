@@ -831,11 +831,17 @@ static void test_demand_host_registration() {
     test_staging_claims();
     assert(registrations == 1 && releases == 0);
 
-    // Hold the read pending. Its allocation alone must trigger the tail
-    // registration and propagate its failure before any copy is submitted.
-    allow_first = false;
+    // The cached prefix can be copied before registration of the tail fails.
+    // No bytes from the unregistered tail may be submitted.
+    auto original_copy = cudaMemcpyAsync_fn;
+    static size_t copied_bytes = 0;
+    cudaMemcpyAsync_fn = [](void*, const void*, size_t bytes, cudaMemcpyKind, cudaStream_t) {
+        copied_bytes += bytes;
+        return cudaSuccess;
+    };
+    allow_first = true;
     submissions = 0;
-    Loader loader({"unused"}, 0, 0, {0}, 0, capacity, 2 * capacity + 16, capacity, capacity, 2,
+    Loader loader({"unused"}, 0, 0, {0}, 0, capacity, 2 * capacity + 16, capacity, chunk / 4, 2,
                   Backend::MMAP, {{0, 0, capacity, {0}}});
     try {
         loader.next();
@@ -844,6 +850,8 @@ static void test_demand_host_registration() {
         assert(std::string(error.what()).find("injected registration error") != std::string::npos);
     }
     try { loader.close(); } catch (const std::runtime_error&) {}
+    assert(copied_bytes == chunk);
+    cudaMemcpyAsync_fn = original_copy;
     assert(registrations == 2 && releases == 1);
     // The same tail failure during open must release the pinned prefix.
     setenv("INSTANTTENSOR_EXP_HOST_REGISTER_ON_OPEN", "1", 1);

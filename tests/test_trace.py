@@ -401,6 +401,9 @@ def test_h2d_registration_boundary(tmp_path, monkeypatch, on_open):
             assert all(0 <= start <= stop for _, _, _, start, stop, _ in calls)
             if on_open == '1':
                 assert calls[-1][4] <= row['stage']
+            else:
+                assert max(read[3] for read in row['reads']) <= calls[0][3]
+                assert calls[0][4] <= row['gpu'][0]['submit'] < calls[1][3]
         else:
             assert not calls
         offset = 0

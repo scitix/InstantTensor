@@ -439,9 +439,6 @@ void Loader::run_storage_io() {
     auto request_batch = [&]() {
         this->io_to_coordinator_claim_requests.push(staging_allocator.available_bytes());
     };
-    // Start from the cached prefix. Only the copy worker updates registered_bytes
-    // after the first request, so IO tracks subsequent requests locally.
-    size_t requested_registration_end = context.host_staging_buffer_entry.registered_bytes;
     vector<int> free_slot_ids;
     vector<size_t> tensor_id_by_slot_id(context.io_depth);
     std::deque<int> slot_ids_to_retry;
@@ -466,11 +463,6 @@ void Loader::run_storage_io() {
         auto aligned_staging_offset = staging_allocator.allocate(padded_read_size);
         if (!aligned_staging_offset) return io_read_states.end();
         if (this->recorder) this->recorder->io.mark("stage", tensor_id, *aligned_staging_offset, padded_read_size);
-        size_t staging_end = *aligned_staging_offset + padded_read_size;
-        if (this->uses_host_staging && padded_read_size && staging_end > requested_registration_end) {
-            requested_registration_end = staging_end;
-            this->io_to_h2d_registration_requests.push(staging_end);
-        }
         auto state = io_read_states.emplace(tensor_id, IOReadState{*aligned_staging_offset, padded_read_size}).first;
         // Overlap the next claim with reads for the last fused tensor in this batch.
         if (++next_claim_index == claim_batch.size()) request_batch();
@@ -594,7 +586,6 @@ void Loader::run_staging_to_device_copy() {
     std::optional<StagingCopyTask> active_copy;
     auto &host_buffer = this->io_context.host_staging_buffer_entry;
     void *staging_base = this->uses_host_staging ? host_buffer.ptr : this->io_context.aligned_device_staging_buffer;
-    size_t registration_target = host_buffer.registered_bytes;
     size_t slice_staging_offset = 0, submitted_copy_bytes = 0, next_event_index = 0;
     while (!this->worker_stop_requested && !this->pipeline_failed) {
         bool made_progress = false;
@@ -614,12 +605,16 @@ void Loader::run_staging_to_device_copy() {
             slice_staging_offset = queued_copy.logical_staging_offset;
             submitted_copy_bytes = 0;
         }
-        if (active_copy && in_flight_copy_slices.size() < STAGING_COPY_DEPTH &&
-            (!this->uses_host_staging || slice_staging_offset < host_buffer.registered_bytes ||
-             !this->fused_tensors[active_copy->tensor_id].size)) {
+        if (active_copy && in_flight_copy_slices.size() < STAGING_COPY_DEPTH) {
             const auto &tensor = this->fused_tensors[active_copy->tensor_id];
             size_t copy_size = std::min(STAGING_COPY_SLICE_SIZE, tensor.size - submitted_copy_bytes);
             if (this->uses_host_staging) {
+                // Extend the pinned prefix only when the next H2D slice needs it.
+                if (copy_size && slice_staging_offset >= host_buffer.registered_bytes) {
+                    if (in_flight_copy_slices.empty()) host_buffer.register_next_chunk(this->recorder.get());
+                    else if (!made_progress) std::this_thread::yield();
+                    continue;
+                }
                 // One H2D operation must stay within a single cudaHostRegister range,
                 // even when both adjacent ranges are already registered.
                 size_t chunk_size = CUDA_HOST_REGISTRATION_CHUNK_SIZE;
@@ -640,16 +635,6 @@ void Loader::run_staging_to_device_copy() {
             in_flight_copy_slices.push_back({event_slot, is_final_slice, *active_copy});
             if (is_final_slice) active_copy.reset();
             made_progress = true;
-        }
-        if (!made_progress && this->uses_host_staging && in_flight_copy_slices.empty()) {
-            // One registration can cover several requests. Check each target
-            // against the registered prefix before pinning another chunk.
-            if (host_buffer.registered_bytes >= registration_target)
-                made_progress = this->io_to_h2d_registration_requests.pop(registration_target);
-            if (host_buffer.registered_bytes < registration_target) {
-                host_buffer.register_next_chunk(this->recorder.get());
-                made_progress = true;
-            }
         }
         if (!made_progress) std::this_thread::yield();
     }

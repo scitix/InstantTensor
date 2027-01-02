@@ -98,7 +98,6 @@ private:
     Channel<ControlMessage> loader_to_device_manager_control;
     Channel<size_t> io_to_coordinator_claim_requests;
     Channel<vector<int64_t>> coordinator_to_io_claim_batches;
-    Channel<size_t> io_to_h2d_registration_requests;
     Channel<size_t> staging_released_io_buffers;
     Channel<size_t> user_released_tensors;
     Channel<StagingCopyTask> io_completion_queue;
