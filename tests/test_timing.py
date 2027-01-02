@@ -38,7 +38,7 @@ class LoaderTimingTest(unittest.TestCase):
                 side_effect=timed(5, [(None, metadata, 8)])))
             check = stack.enter_context(mock.patch.object(impl.safe_open, "_check_open_params",
                 side_effect=timed(4)))
-            native = mock.Mock()
+            native = mock.Mock(num_comm=0)
             native.close.side_effect = timed(11)
             native.next.side_effect = [(i, torch.zeros(4, dtype=torch.uint8)) for i in range(2)]
             stack.enter_context(mock.patch.object(impl._C, "Loader", side_effect=timed(7, native)))
@@ -54,6 +54,25 @@ class LoaderTimingTest(unittest.TestCase):
 
     def logged_values(self, log, prefix):
         return next(call.args[1:] for call in log.call_args_list if call.args[0].startswith(prefix))
+
+    def test_config_logged_once_on_open(self):
+        for load_now in (True, False):
+            with self.subTest(load_now=load_now), self.timed_loader(load_now) as (loader, log):
+                def configs():
+                    return [call.args[0] % call.args[1:] for call in log.call_args_list
+                            if call.args[0].startswith("Config:")]
+
+                self.assertEqual(len(configs()), int(load_now))
+                with loader:
+                    pass
+                config, = configs()
+                self.assertIn("rank=0/1, device=0, backend=URING", config)
+                self.assertIn("io_depth=1, chunk_size=4096 bytes", config)
+                self.assertIn(f"staging_buffer_size={loader.staging_buffer_size} bytes", config)
+                self.assertIn(f"device_buffer_size={loader.device_buffer_size} bytes", config)
+                self.assertIn(f"copy={loader.copy}", config)
+                self.assertIn("transfer_backend=None", config)
+                self.assertIn("num_comm=0", config)
 
     def test_delayed_entry_and_exception_keep_stage_boundaries(self):
         for load_now in (True, False):

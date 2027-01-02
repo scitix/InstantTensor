@@ -23,6 +23,7 @@ def make_loader(process_group, device):
     loader.filename = ['unused.safetensors']
     loader._invalidated = False
     loader.loader_handle = None
+    loader.copy = False
     loader.requested_staging_buffer_size = None
     loader.staging_buffer_size = 1 << 26
     loader.device_buffer_size = 1 << 26

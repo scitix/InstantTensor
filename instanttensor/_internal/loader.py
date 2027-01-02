@@ -36,7 +36,8 @@ def debug_log(message, *args):
     if env_debug():
         if args:
             message = message % args
-        print(f"[InstantTensor][DEBUG] {message}", file=sys.stderr, flush=True)
+        sys.stderr.write(f"[InstantTensor][DEBUG] {message}\n")
+        sys.stderr.flush()
 
 
 try:
@@ -906,7 +907,6 @@ class safe_open:
         transport = self.transport
         try:
             if transport is not None:
-                debug_log("Using transfer backend %s, policy %s", self.transfer_backend.name, self.transfer_policy.name)
                 debug_log("TCP control listener: %s", transport.endpoints[self.rank])
             if directory := env_trace_dir():
                 from instanttensor.trace._recorder import TraceSession
@@ -924,6 +924,16 @@ class safe_open:
                 transport.magic if transport else 0,
                 transport.endpoints if transport else [],
                 transport.backend.abort if transport else None)
+            debug_log(
+                "Config: rank=%d/%d, device=%s, backend=%s, io_depth=%d, chunk_size=%d bytes, "
+                "staging_buffer_size=%d bytes, device_buffer_size=%d bytes, copy=%s, "
+                "transfer_backend=%s, transfer_policy=%s, communicator=%#x, num_comm=%d",
+                self.rank, self.world_size, self.device_idx, self.backend.name, self.io_depth,
+                self.chunk_size, self.staging_buffer_size, self.device_buffer_size, self.copy,
+                self.transfer_backend.name if transport else None,
+                self.transfer_policy.name if transport else None,
+                transport.communicator if transport else 0, self.loader_handle.num_comm,
+            )
         finally:
             if transport is not None and self.loader_handle is None:
                 transport.listener.close()
